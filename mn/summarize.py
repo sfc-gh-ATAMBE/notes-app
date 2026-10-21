@@ -1,0 +1,242 @@
+"""Summary generation, transcript Q&A and markdown export."""
+import re
+import time
+
+from . import config, db, snow
+
+
+def fmt_ts(sec):
+    sec = int(max(sec or 0, 0))
+    return f"{sec // 3600:d}:{sec % 3600 // 60:02d}:{sec % 60:02d}" if sec >= 3600 else f"{sec // 60:02d}:{sec % 60:02d}"
+
+
+def transcript_text(segs):
+    return "\n".join(f"[{fmt_ts(s['start_s'] if 'start_s' in s else s['start'])}] {s['speaker']}: {s['text']}"
+                     for s in segs)
+
+
+def notes_text(notes):
+    return "\n".join(f"[{fmt_ts(n['offset_s'])}] {n['text']}" for n in notes) or "(none)"
+
+
+SUMMARY_PROMPT = """You are an expert meeting note-taker writing notes for {me}.
+
+Meeting: {title}
+Date: {date}
+Attendees (from calendar): {attendees}
+
+Below are {me}'s own notes taken during the meeting, then the full timestamped transcript.
+{speaker_guidance}
+Transcripts are machine-generated; fix obvious mis-hearings silently, never invent facts, and
+keep timestamps exactly as given.
+
+<my_notes>
+{notes}
+</my_notes>
+
+<transcript>
+{transcript}
+</transcript>
+
+Write the notes in GitHub markdown with exactly these sections:
+
+## Context
+2-4 sentences: purpose of the meeting, who was there, and relevant background.
+
+## Key points
+Bulleted list of the main topics, decisions and conclusions. Cite timestamps like (12:34).
+
+## Important details
+Specific numbers, dates, names, systems, risks, open questions and anything {me} wrote in
+their notes. Cite timestamps.
+
+## Mentions of {me}
+Every place {me} is mentioned by name or directly asked/assigned something: who said it,
+what was said and the timestamp, as a bulleted list. If none, write "None."
+
+## Action items / next steps
+The first line of this section must always be either "**Assigned to {me}:** N item(s)" or
+"**Assigned to {me}:** none". Then a checklist: "- [ ] **Owner** — task (due date if stated) (timestamp)". Always use an unchecked
+box "[ ]": agreeing to do something is not completing it. Put {me}'s own items first and mark
+them with **(me)**; only assign an item to {me} when it is clear {me} is the one committing or
+being asked (see the speaker notes above). Items for a group {me} belongs to ("everyone", "all
+attendees", "we", "the team" when {me} is on it) also count as {me}'s: mark them **(me)** and
+include them in the count. Cite one timestamp per parenthesis, e.g. (00:05) (01:10).
+"""
+
+
+def speaker_guidance(segs, source, cfg):
+    """Explain to the model what the speaker labels mean for this transcript."""
+    me, label = max(cfg["my_names"], key=len), cfg["my_label"]
+    if source == "zoom":
+        return (f"Speaker labels are participant names from Zoom; \"{me}\" is the person these notes are for.")
+    words = lambda who: sum(len(s["text"].split()) for s in segs if (s["speaker"] == label) == who)
+    mic, remote = words(True), words(False)
+    text = (f"Speaker labels come from audio channels, not voice recognition. \"{label}\" means audio picked "
+            f"up by {me}'s laptop microphone: usually {me}, but it can also be other people in the same room "
+            f"(an in-person meeting, a presentation, a talk {me} is attending). \"Others\" is remote audio "
+            f"played on the laptop (call participants or a video). Decide from the content who is most likely "
+            f"speaking: a long monologue, a presenter addressing an audience, several distinct voices or "
+            f"viewpoints, or people addressing {me} by name in the \"{label}\" track mean it is NOT {me}. "
+            f"Do not attribute statements, opinions or commitments to {me} unless it is clearly {me}; when "
+            f"unsure, write \"a speaker\" or \"the presenter\".")
+    if mic + remote and remote / (mic + remote) < 0.15:
+        text += (f" Almost all audio came through the microphone ({mic} vs {remote} words), so this was most "
+                 f"likely an in-person meeting or a presentation; expect most \"{label}\" lines to be other people.")
+    return text
+
+
+def summarize(mid, source=None, cfg=None, progress=None):
+    cfg = cfg or config.load()
+    m = db.get_meeting(mid)
+    source = source or m["transcript_source"] or "local"
+    segs = db.get_segments(mid, source)
+    if not segs:
+        raise RuntimeError(f"no {source} transcript for {mid}")
+    when = m["rec_started_at"] or m["start_ts"] or m["created_at"]
+    me = max(cfg["my_names"], key=len)
+    guidance = speaker_guidance(segs, source, cfg)
+    text = transcript_text(segs)
+    if len(text) > cfg["section_chars"]:
+        # Too long for one pass: condense each section, then summarize the condensed notes.
+        sections = _sections(segs, cfg["section_minutes"] * 60)
+        parts = []
+        for i, sec in enumerate(sections, 1):
+            if progress:
+                progress(f"Summarizing section {i}/{len(sections)}")
+            parts.append(f"### Section {i} ({fmt_ts(sec[0]['start_s'])}–{fmt_ts(sec[-1]['end_s'])})\n" + snow.complete(
+                SECTION_PROMPT.format(guidance=guidance, transcript=transcript_text(sec))).strip())
+        text = "(Long meeting: condensed section notes with original timestamps follow.)\n\n" + "\n\n".join(parts)
+    if progress:
+        progress("Writing summary")
+    prompt = SUMMARY_PROMPT.format(
+        me=me, speaker_guidance=guidance, title=m["title"],
+        date=time.strftime("%A %d %B %Y, %H:%M", time.localtime(when)),
+        attendees=m["attendees"] or "unknown", notes=notes_text(db.get_notes(mid)),
+        transcript=text,
+    )
+    md = snow.complete(prompt).strip()
+    md = re.sub(r"\A#\s[^\n]*\n+(\*\*(Date|Attendees):\*\*[^\n]*\n+)*", "", md)  # header is added on export
+    db.save_summary(mid, source, md, cfg["llm_model"])
+    db.suggest_todos(mid, my_action_items(md, m["title"]))
+    return md
+
+
+TS_PAREN = re.compile(r"\(\s*(\d{1,2}:\d{2}(?::\d{2})?)(?:\s*[-–]\s*\d{1,2}:\d{2}(?::\d{2})?)?\s*\)")
+
+
+GROUP_OWNER = re.compile(r"\s*[-*]\s+\[[ xX]\]\s*\*\*\s*(all|everyone|everybody|all attendees|attendees|all participants|we|us|the team|team|both)\b[^*]*\*\*", re.I)
+
+
+def my_action_items(md, meeting_title=""):
+    """Pull the items marked **(me)** out of a summary's action-items section as (title, body)."""
+    sec = re.search(r"^##\s*Action items[^\n]*\n(.*?)(?=^##\s|\Z)", md, re.S | re.M | re.I)
+    out = []
+    for line in (sec.group(1) if sec else "").splitlines():
+        if not re.match(r"\s*[-*]\s+\[[ xX]\]", line) or not (re.search(r"\(me\)", line, re.I) or GROUP_OWNER.match(line)):
+            continue
+        stamps = [m.group(1) for m in TS_PAREN.finditer(line)]
+        due = re.search(r"\(((?:due|by)[^)]*)\)", line, re.I)
+        t = re.sub(r"^\s*[-*]\s+\[[ xX]\]\s*", "", line)
+        t = re.sub(r"^\*\*[^*]+\*\*\s*(\*\*\(me\)\*\*)?\s*[—:-]\s*", "", t)  # leading owner
+        t = re.sub(r"\*{0,2}\(me\)\*{0,2}", "", t, flags=re.I)
+        t = TS_PAREN.sub("", t)
+        t = re.sub(r"\s+", " ", t.replace("**", "")).strip(" —-")
+        if t:
+            where = f"From \"{meeting_title}\"" + (f" at {', '.join(stamps)}" if stamps else "")
+            out.append((t, where + (f" ({due.group(1)})" if due and due.group(1) not in t else "")))
+    return out
+
+
+SECTION_PROMPT = """Condense this section of a meeting transcript into dense notes for a later summary.
+{guidance}
+Keep every decision, number, date, name, risk, question, commitment and every mention of the
+note-taker by name, each with its original timestamp in the form (mm:ss). Keep who said what
+only as precisely as the speaker notes allow. No preamble.
+
+<transcript>
+{transcript}
+</transcript>
+"""
+
+
+def _sections(segs, seconds):
+    out, cur, start = [], [], None
+    for s in segs:
+        if start is None:
+            start = s["start_s"]
+        if s["start_s"] - start >= seconds and cur:
+            out.append(cur)
+            cur, start = [], s["start_s"]
+        cur.append(s)
+    return out + ([cur] if cur else [])
+
+
+TITLE_PROMPT = """Write a specific title (at most 8 words) for this meeting based on its notes.
+No quotes, no date, no trailing punctuation. Reply with the title only.
+
+{summary}
+"""
+
+
+def generate_title(mid, cfg=None):
+    """Replace a placeholder title with one generated from the summary."""
+    cfg = cfg or config.load()
+    m = db.get_meeting(mid)
+    sums = db.get_summaries(mid)
+    best = sums.get(m["transcript_source"] or "local") or next(iter(sums.values()), None)
+    if not best:
+        return None
+    title = snow.complete(TITLE_PROMPT.format(summary=best["markdown"][:8000]), max_tokens=40)
+    title = re.sub(r"\s+", " ", title.strip().strip('"').strip("#*").strip()).rstrip(".")[:100]
+    if title:
+        db.update_meeting(mid, title=title, title_is_placeholder=0)
+    return title
+
+
+ASK_PROMPT = """Answer the question using only the meeting transcript and notes below.
+Quote briefly and cite timestamps like (12:34). If the answer isn't there, say so.
+{guidance}
+
+Meeting: {title}
+
+<my_notes>
+{notes}
+</my_notes>
+
+<transcript>
+{transcript}
+</transcript>
+
+Question: {question}
+"""
+
+
+def ask(mid, question):
+    cfg = config.load()
+    m = db.get_meeting(mid)
+    segs = db.get_segments(mid)
+    prompt = ASK_PROMPT.format(title=m["title"], notes=notes_text(db.get_notes(mid)),
+                               guidance=speaker_guidance(segs, m["transcript_source"] or "local", cfg),
+                               transcript=transcript_text(segs), question=question)
+    return snow.complete(prompt, max_tokens=2048).strip()
+
+
+def export_markdown(mid, cfg=None):
+    """Write summary.md / transcript.md / notes.md next to the audio so CoCo can read them."""
+    cfg = cfg or config.load()
+    m = db.get_meeting(mid)
+    d = config.meeting_dir(mid)
+    when = m["rec_started_at"] or m["start_ts"] or m["created_at"]
+    header = (f"# {m['title']}\n\n- Meeting ID: `{mid}`\n- Date: {time.strftime('%Y-%m-%d %H:%M', time.localtime(when))}\n"
+              f"- Attendees: {m['attendees'] or 'unknown'}\n- Transcript source: {m['transcript_source'] or 'local'}\n")
+    sums = db.get_summaries(mid)
+    best = sums.get(m["transcript_source"] or "local") or next(iter(sums.values()), None)
+    (d / "summary.md").write_text(header + "\n" + (best["markdown"] if best else "_No summary yet._") + "\n")
+    lines = []
+    for s in db.get_segments(mid):
+        mark = " **[mentions you]**" if s["mentions_me"] else ""
+        lines.append(f"- `[{fmt_ts(s['start_s'])}]` **{s['speaker']}:** {s['text']}{mark}")
+    (d / "transcript.md").write_text(header + "\n## Transcript\n\n" + "\n".join(lines) + "\n")
+    (d / "notes.md").write_text(header + "\n## My notes\n\n" + "\n".join(
+        f"- `[{fmt_ts(n['offset_s'])}]` {n['text']}" for n in db.get_notes(mid)) + "\n")

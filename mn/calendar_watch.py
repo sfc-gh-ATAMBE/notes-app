@@ -1,0 +1,139 @@
+"""Watches the calendar and pops a native macOS reminder before meetings.
+
+Source: the ICS feed if ``ics_url`` is set, otherwise the snapshot that the hourly CoCo Desktop
+automation writes (see calendar_sync). Reminders are keyed by event id + start time, so a moved
+event is reminded at its new time and a removed event is never reminded.
+"""
+import logging
+import re
+import subprocess
+import threading
+import time
+import webbrowser
+from datetime import datetime, timedelta, timezone
+
+import recurring_ical_events
+import requests
+from icalendar import Calendar
+
+from . import calendar_sync, config, db
+from .pipeline import recorder
+
+log = logging.getLogger("mn")
+
+_events_cache = {"at": 0.0, "events": []}
+_reminded: set[str] = set()
+
+DIALOG = """
+on run argv
+  set t to item 1 of argv
+  set w to item 2 of argv
+  set warn to item 3 of argv
+  set startLabel to item 4 of argv
+  try
+    set r to display dialog ("Starting " & w & ":" & return & return & t & warn) with title "Meeting Notes" ¬
+      buttons {"Dismiss", "Open notes", startLabel} default button startLabel giving up after 300
+    if gave up of r then return "Dismiss"
+    if button returned of r is startLabel then return "Start recording"
+    return button returned of r
+  on error
+    return "Dismiss"
+  end try
+end run
+"""
+
+ZOOM_RX = re.compile(r"https://[\w.-]*zoom\.us/[^\s<>\"]+")
+
+
+def fetch_events(force=False):
+    cfg = config.load()
+    if not cfg["ics_url"]:
+        lo = time.time() - 2 * 3600
+        return [e for e in calendar_sync.load() if e["end_ts"] > lo]
+    now = time.time()
+    if not force and now - _events_cache["at"] < 300:
+        return _events_cache["events"]
+    resp = requests.get(cfg["ics_url"], timeout=30)
+    resp.raise_for_status()
+    cal = Calendar.from_ical(resp.content)
+    lo = datetime.now(timezone.utc) - timedelta(hours=2)
+    hi = lo + timedelta(days=2)
+    events = []
+    for ev in recurring_ical_events.of(cal).between(lo, hi):
+        start, end = ev.get("DTSTART").dt, ev.get("DTEND").dt if ev.get("DTEND") else None
+        if not isinstance(start, datetime):  # all-day event
+            continue
+        if _declined(ev):
+            continue
+        attendees = ev.get("ATTENDEE") or []
+        if not isinstance(attendees, list):
+            attendees = [attendees]
+        names = [a.params.get("CN") or str(a).removeprefix("mailto:") for a in attendees]
+        text = f"{ev.get('LOCATION', '')} {ev.get('DESCRIPTION', '')}"
+        zoom = ZOOM_RX.search(text)
+        events.append({
+            "uid": f"{ev.get('UID')}@{start.timestamp():.0f}",
+            "title": str(ev.get("SUMMARY", "Untitled meeting")),
+            "start_ts": start.timestamp(),
+            "end_ts": end.timestamp() if isinstance(end, datetime) else start.timestamp() + 1800,
+            "attendees": ", ".join(names[:40]),
+            "location": zoom.group(0) if zoom else str(ev.get("LOCATION", ""))[:300],
+        })
+    events.sort(key=lambda e: e["start_ts"])
+    _events_cache.update(at=now, events=events)
+    return events
+
+
+def _declined(ev):
+    me = config.load()["my_email"].lower()
+    attendees = ev.get("ATTENDEE") or []
+    if not isinstance(attendees, list):
+        attendees = [attendees]
+    for a in attendees:
+        if str(a).lower().removeprefix("mailto:") == me:
+            return a.params.get("PARTSTAT", "").upper() == "DECLINED"
+    return False
+
+
+def upcoming():
+    now = time.time()
+    return [e for e in fetch_events() if e["end_ts"] > now][:20]
+
+
+def _prompt(ev):
+    cfg = config.load()
+    mins = max(0, round((ev["start_ts"] - time.time()) / 60))
+    when = "now" if mins == 0 else f"in {mins} min"
+    current = recorder.active
+    cur = db.get_meeting(current) if current else None
+    if cur and cur["cal_uid"] != ev["uid"]:
+        warn, label = f"\n\nThis will stop recording: {cur['title']}", "Stop current & record"
+    else:
+        warn, label = "", "Start recording"
+    r = subprocess.run(["osascript", "-e", DIALOG, ev["title"], when, warn, label], capture_output=True, text=True)
+    choice = r.stdout.strip()
+    if choice == "Dismiss":
+        return
+    mid = db.create_meeting(ev["title"], ev["start_ts"], ev["end_ts"], ev["uid"], ev["attendees"], ev["location"])
+    if choice == "Start recording":
+        try:
+            recorder.start(mid)
+        except Exception as e:
+            db.update_meeting(mid, error=str(e))
+    webbrowser.open(f"http://127.0.0.1:{cfg['port']}/#/m/{mid}")
+
+
+def watch():
+    while True:
+        cfg = config.load()
+        try:
+            now = time.time()
+            for ev in fetch_events():
+                lead = ev["start_ts"] - now
+                if ev["uid"] in _reminded or not (-300 < lead <= cfg["remind_minutes_before"] * 60):
+                    continue
+                _reminded.add(ev["uid"])
+                threading.Thread(target=_prompt, args=(ev,), daemon=True).start()
+        except Exception:
+            log.exception("calendar poll failed")
+        time.sleep(cfg["poll_seconds"])

@@ -1,0 +1,23 @@
+#!/bin/sh
+# Builds ~/Applications/Meeting Notes.app (launcher that owns the privacy permissions).
+set -e
+DIR="$(cd "$(dirname "$0")/.." && pwd)"
+APP="$HOME/Applications/Meeting Notes.app"
+mkdir -p "$APP/Contents/MacOS"
+swiftc -O -o "$APP/Contents/MacOS/MeetingNotes" "$DIR/capture/launcher.swift"
+cat > "$APP/Contents/Info.plist" <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>com.atambe.meetingnotes</string>
+  <key>CFBundleName</key><string>Meeting Notes</string>
+  <key>CFBundleExecutable</key><string>MeetingNotes</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleVersion</key><string>2</string>
+  <key>LSUIElement</key><true/>
+  <key>NSMicrophoneUsageDescription</key><string>Meeting Notes records your side of meetings for transcription.</string>
+  <key>NSAudioCaptureUsageDescription</key><string>Meeting Notes records meeting audio for transcription.</string>
+</dict></plist>
+EOF
+codesign --force --sign - --identifier com.atambe.meetingnotes "$APP"
+echo "$APP"

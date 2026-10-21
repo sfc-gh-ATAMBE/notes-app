@@ -1,0 +1,307 @@
+"""Recording control (with silence/auto-stop safeguards) and the post-meeting pipeline."""
+import json
+import logging
+import queue
+import signal
+import subprocess
+import threading
+import time
+
+from . import config, db, snow, summarize, transcribe
+
+log = logging.getLogger("mn")
+CAPTURE_BIN = config.PROJECT_DIR / "bin" / "mn-capture"
+
+PROMPT_SCRIPT = """
+on run argv
+  try
+    set r to display dialog ("No one seems to have spoken for " & item 2 of argv & " minutes in:" & return & return & item 1 of argv & return & return & "Recording stops automatically after " & item 3 of argv & " minutes of silence.") ¬
+      with title "Meeting Notes" buttons {"Keep recording", "Stop recording"} default button "Stop recording" giving up after (item 4 of argv as integer)
+    if gave up of r then return "timeout"
+    return button returned of r
+  on error
+    return "timeout"
+  end try
+end run
+"""
+NOTIFY_SCRIPT = 'on run argv\n display notification (item 2 of argv) with title "Meeting Notes" subtitle (item 1 of argv)\nend run'
+
+
+def notify(title, message):
+    subprocess.Popen(["osascript", "-e", NOTIFY_SCRIPT, title, message],
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def is_speech(sample, cfg):
+    """One per-second sample from mn-capture -> did either track contain obvious speech?"""
+    return any(sample.get(t, 0) >= cfg["speech_active_min"] and sample.get(f"{t}_var", 0) >= cfg["speech_var_db_min"]
+               for t in ("mic", "sys"))
+
+
+class Recorder:
+    """Runs mn-capture for one meeting at a time and watches its speech activity.
+
+    Silence rules (silence = no obvious speech on either track):
+      - silence >= silence_prompt_min and past the calendar end -> stop without asking
+      - silence >= silence_prompt_min -> ask once per silent stretch whether to stop
+      - silence >= silence_stop_min -> stop
+    Starting a different meeting stops (and queues processing for) the current one.
+    """
+
+    def __init__(self):
+        self.proc = None
+        self.meeting_id = None
+        self.lock = threading.RLock()
+        self.last_speech = 0.0
+        self.prompted_for = None  # last_speech value we already prompted about
+        self.speech_recent = False
+
+    def start(self, mid):
+        current = self.active
+        if current == mid:
+            return
+        if current:
+            log.info("switching recording %s -> %s", current, mid)
+            self.stop(reason="Switched to a new meeting")
+        with self.lock:
+            d = config.meeting_dir(mid)
+            sess = 0
+            while (d / f"rec_{sess}").exists():
+                sess += 1
+            sdir = d / f"rec_{sess}"
+            sdir.mkdir(mode=0o700)
+            now = time.time()
+            (sdir / "session.json").write_text(json.dumps({"start_epoch": now}))
+            cfg = config.load()
+            proc = subprocess.Popen([str(CAPTURE_BIN), str(sdir), str(cfg["chunk_seconds"])],
+                                    stdout=subprocess.PIPE, stderr=open(d / "capture.log", "ab"), text=True, bufsize=1)
+            time.sleep(1.5)
+            if proc.poll() is not None:
+                err = (d / "capture.log").read_text()[-500:]
+                raise RuntimeError("capture failed (grant Screen & System Audio Recording and Microphone "
+                                   f"permission to this app in System Settings): {err}")
+            self.proc, self.meeting_id = proc, mid
+            self.last_speech, self.prompted_for = now, None
+            m = db.get_meeting(mid)
+            db.update_meeting(mid, status="recording", error=None, progress=None,
+                              rec_started_at=m["rec_started_at"] or now)
+            threading.Thread(target=self._read_meter, args=(proc,), daemon=True).start()
+
+    def _read_meter(self, proc):
+        cfg = config.load()
+        for line in proc.stdout:
+            try:
+                sample = json.loads(line)
+            except ValueError:
+                continue
+            speech = is_speech(sample, cfg)
+            with self.lock:
+                if self.proc is proc:
+                    self.speech_recent = speech
+                    if speech:
+                        self.last_speech = time.time()
+
+    def stop(self, reason=None):
+        with self.lock:
+            if not self.proc:
+                return None
+            mid, proc = self.meeting_id, self.proc
+            proc.send_signal(signal.SIGINT)
+            try:
+                proc.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+            self.proc = self.meeting_id = None
+        db.update_meeting(mid, status="processing", rec_stopped_at=time.time(), progress="Queued")
+        jobs.put(("process", mid))
+        if reason:
+            notify(db.get_meeting(mid)["title"], f"Recording stopped: {reason}")
+        log.info("stopped %s (%s)", mid, reason or "user")
+        return mid
+
+    def _prompt(self, mid, title, silent_min, wait_s):
+        cfg = config.load()
+        r = subprocess.run(["osascript", "-e", PROMPT_SCRIPT, title, str(silent_min),
+                            str(cfg["silence_stop_min"]), str(max(30, wait_s))], capture_output=True, text=True)
+        choice = r.stdout.strip()
+        if choice == "Stop recording" and self.active == mid:
+            self.stop()
+        elif choice == "Keep recording":
+            with self.lock:
+                if self.meeting_id == mid:
+                    self.last_speech = time.time()
+
+    def check_silence(self, now=None):
+        """Apply the silence rules once; called every few seconds by the monitor thread."""
+        cfg = config.load()
+        now = now or time.time()
+        with self.lock:
+            if self.proc and self.proc.poll() is not None:  # capture crashed: keep what we have
+                dead_mid = self.meeting_id
+                self.proc = self.meeting_id = None
+            else:
+                dead_mid = None
+        if dead_mid:
+            db.update_meeting(dead_mid, status="processing", rec_stopped_at=now, progress="Queued",
+                              error="Audio capture stopped unexpectedly; processed what was recorded.")
+            jobs.put(("process", dead_mid))
+            notify(db.get_meeting(dead_mid)["title"], "Recording stopped unexpectedly")
+            return "crashed"
+        with self.lock:
+            mid = self.active
+            if not mid:
+                return None
+            silent = now - self.last_speech
+            already_prompted = self.prompted_for == self.last_speech
+        m = db.get_meeting(mid)
+        prompt_s, stop_s = cfg["silence_prompt_min"] * 60, cfg["silence_stop_min"] * 60
+        if silent >= stop_s:
+            self.stop(reason=f"no speech for {cfg['silence_stop_min']} minutes")
+            return "stopped"
+        if silent >= prompt_s and m["end_ts"] and now >= m["end_ts"]:
+            self.stop(reason="meeting ended and no one is speaking")
+            return "stopped_end"
+        if silent >= prompt_s and not already_prompted:
+            with self.lock:
+                self.prompted_for = self.last_speech
+            threading.Thread(target=self._prompt, daemon=True,
+                             args=(mid, m["title"], int(silent // 60), int(stop_s - silent))).start()
+            return "prompted"
+        return None
+
+    def monitor(self):
+        while True:
+            try:
+                self.check_silence()
+            except Exception:
+                log.exception("silence check failed")
+            time.sleep(5)
+
+    def shutdown(self):
+        """Server is exiting: finalize the audio files; recover() processes them on next start."""
+        with self.lock:
+            proc, self.proc = self.proc, None
+        if proc and proc.poll() is None:
+            proc.send_signal(signal.SIGINT)
+            try:
+                proc.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+
+    def status(self):
+        with self.lock:
+            mid = self.active
+            return {"meeting_id": mid, "silent_s": round(time.time() - self.last_speech) if mid else None,
+                    "speaking": self.speech_recent if mid else None}
+
+    @property
+    def active(self):
+        with self.lock:
+            return self.meeting_id if self.proc and self.proc.poll() is None else None
+
+
+recorder = Recorder()
+jobs: "queue.Queue[tuple[str, str]]" = queue.Queue()
+
+
+def process(mid):
+    cfg = config.load()
+    m = db.get_meeting(mid)
+    keep_notice = (m["error"] or "").startswith("Audio capture stopped")
+    db.update_meeting(mid, status="processing", error=m["error"] if keep_notice else None)
+    stage = lambda s: db.update_meeting(mid, progress=s)
+    try:
+        segs = transcribe.transcribe_meeting(config.meeting_dir(mid), cfg, m["rec_started_at"], progress=stage)
+        db.replace_segments(mid, "local", segs)
+        if not m["transcript_source"]:
+            db.update_meeting(mid, transcript_source="local")
+        if segs:
+            summarize.summarize(mid, "local", cfg, progress=stage)
+            if db.get_meeting(mid)["title_is_placeholder"]:
+                stage("Generating title")
+                summarize.generate_title(mid, cfg)
+        db.update_meeting(mid, status="done", progress=None)
+        try:
+            try_zoom(mid)
+        except Exception:
+            log.exception("zoom lookup failed for %s (local transcript kept)", mid)
+    except Exception as e:  # keep the error visible in the UI
+        log.exception("processing %s failed", mid)
+        db.update_meeting(mid, status="error", error=str(e)[:2000], progress=None)
+    finally:
+        db.reindex(mid)
+        summarize.export_markdown(mid, cfg)
+
+
+def recover():
+    """On startup, process recordings interrupted by a crash/restart and re-queue stuck jobs."""
+    for m in db.list_meetings(1000):
+        if m["status"] == "recording":
+            d = config.meeting_dir(m["id"])
+            files = list(d.glob("rec_*/*.m4a")) + list(d.glob("*.m4a"))
+            last = max((f.stat().st_mtime for f in files), default=m["rec_started_at"] or time.time())
+            db.update_meeting(m["id"], status="processing", rec_stopped_at=last, progress="Queued",
+                              error="Audio capture stopped when the app restarted; processed what was recorded.")
+            jobs.put(("process", m["id"]))
+            log.info("recovering interrupted recording %s", m["id"])
+        elif m["status"] == "processing":
+            jobs.put(("process", m["id"]))
+
+
+def try_zoom(mid):
+    """If Snowhouse has the Zoom transcript for this meeting, adopt it (named speakers)."""
+    cfg = config.load()
+    m = db.get_meeting(mid)
+    start = m["rec_started_at"] or m["start_ts"]
+    end = m["rec_stopped_at"] or m["end_ts"]
+    db.update_meeting(mid, zoom_checked_at=time.time())
+    found = snow.find_zoom_transcript(start, end, m["title"], cfg["my_names"])
+    if not found:
+        return False
+    zid, segs = found
+    db.replace_segments(mid, "zoom", transcribe.mark_mentions(segs, cfg["my_names"]))
+    db.update_meeting(mid, zoom_meeting_id=zid, transcript_source="zoom")
+    summarize.summarize(mid, "zoom", cfg)
+    native = snow.find_zoom_summary(zid, start)
+    if native:
+        overview, details, next_steps, content = native
+        md = "\n\n".join(str(x) for x in (overview, content or details, next_steps) if x)
+        db.save_summary(mid, "zoom_native", md, "zoom")
+    db.reindex(mid)
+    summarize.export_markdown(mid, cfg)
+    log.info("adopted Zoom transcript %s for %s", zid, mid)
+    return True
+
+
+def zoom_sweep():
+    """Re-check recent local-only meetings for a newly landed Zoom transcript."""
+    now = time.time()
+    for m in db.list_meetings():
+        started = m["rec_started_at"]
+        if (m["status"] == "done" and m["transcript_source"] == "local" and started
+                and now - started < 5 * 86400 and now - (m["zoom_checked_at"] or 0) > 3600):
+            try:
+                try_zoom(m["id"])
+            except Exception:
+                log.exception("zoom check failed for %s", m["id"])
+
+
+def worker():
+    last_sweep = 0.0
+    while True:
+        try:
+            kind, mid = jobs.get(timeout=60)
+            if kind == "process":
+                process(mid)
+            elif kind == "zoom":
+                try_zoom(mid)
+        except queue.Empty:
+            pass
+        except Exception:
+            log.exception("job failed")
+        if time.time() - last_sweep > 3600:
+            last_sweep = time.time()
+            try:
+                zoom_sweep()
+            except Exception:
+                log.exception("zoom sweep failed")

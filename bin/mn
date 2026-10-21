@@ -1,0 +1,4 @@
+#!/bin/sh
+# Wrapper so `mn` works from any shell (and from CoCo) without activating the venv.
+DIR="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$DIR" && exec "$DIR/.venv/bin/python" -m mn.cli "$@"

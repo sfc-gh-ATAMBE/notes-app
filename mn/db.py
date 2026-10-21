@@ -1,0 +1,272 @@
+"""SQLite storage with FTS5 full-text search over transcripts, notes and summaries."""
+import sqlite3
+import time
+import uuid
+from contextlib import contextmanager
+
+from . import config
+
+DB_PATH = config.DATA_DIR / "meetings.db"
+
+SCHEMA = """
+create table if not exists meetings (
+  id text primary key,
+  title text not null,
+  start_ts real,            -- scheduled start (epoch seconds)
+  end_ts real,
+  cal_uid text,             -- calendar event UID + start, for de-duping
+  attendees text,
+  location text,
+  status text not null default 'scheduled', -- scheduled|recording|processing|done|error
+  error text,
+  rec_started_at real,
+  rec_stopped_at real,
+  transcript_source text,   -- local|zoom
+  zoom_meeting_id text,
+  zoom_checked_at real,
+  title_is_placeholder integer not null default 0,
+  progress text,            -- human-readable processing stage
+  created_at real not null
+);
+create unique index if not exists meetings_cal_uid on meetings(cal_uid) where cal_uid is not null;
+
+create table if not exists segments (
+  meeting_id text not null,
+  source text not null,     -- local|zoom
+  idx integer not null,
+  start_s real, end_s real,
+  speaker text, text text,
+  mentions_me integer not null default 0,
+  primary key (meeting_id, source, idx)
+);
+
+create table if not exists notes (
+  id integer primary key autoincrement,
+  meeting_id text not null,
+  offset_s real,            -- seconds since recording start
+  text text not null,
+  created_at real not null
+);
+
+create table if not exists summaries (
+  meeting_id text not null,
+  source text not null,     -- local|zoom|zoom_native
+  markdown text not null,
+  model text,
+  created_at real not null,
+  primary key (meeting_id, source)
+);
+
+create virtual table if not exists search_fts using fts5(
+  meeting_id unindexed, kind unindexed, ref unindexed, speaker, text,
+  tokenize = 'porter unicode61'
+);
+
+create table if not exists todos (
+  id text primary key,
+  title text not null default '',
+  body text not null default '',  -- expandable details
+  done integer not null default 0,
+  status text not null default 'active',  -- active|suggested|dismissed
+  meeting_id text,          -- set for items suggested from a meeting summary
+  position real not null default 0,
+  created_at real not null,
+  updated_at real not null
+);
+"""
+
+
+MIGRATIONS = [
+    "alter table meetings add column title_is_placeholder integer not null default 0",
+    "alter table meetings add column progress text",
+]
+
+
+@contextmanager
+def connect():
+    con = sqlite3.connect(DB_PATH, timeout=30)
+    con.row_factory = sqlite3.Row
+    con.execute("pragma journal_mode=wal")
+    try:
+        yield con
+        con.commit()
+    finally:
+        con.close()
+
+
+def init():
+    config.DATA_DIR.mkdir(parents=True, exist_ok=True)
+    with connect() as con:
+        con.executescript(SCHEMA)
+        cols = {r["name"] for r in con.execute("pragma table_info(meetings)")}
+        for sql in MIGRATIONS:
+            if sql.split("add column ")[1].split()[0] not in cols:
+                con.execute(sql)
+    DB_PATH.chmod(0o600)
+
+
+def placeholder_title(ts):
+    return "Meeting — " + time.strftime("%a %b %d, %-I:%M %p", time.localtime(ts))
+
+
+def create_meeting(title=None, start_ts=None, end_ts=None, cal_uid=None, attendees="", location=""):
+    with connect() as con:
+        if cal_uid:
+            row = con.execute("select id from meetings where cal_uid=?", (cal_uid,)).fetchone()
+            if row:
+                return row["id"]
+        start = start_ts or time.time()
+        title = (title or "").strip()
+        placeholder = not title
+        mid = time.strftime("%Y%m%d-%H%M", time.localtime(start)) + "-" + uuid.uuid4().hex[:6]
+        con.execute(
+            "insert into meetings(id,title,start_ts,end_ts,cal_uid,attendees,location,title_is_placeholder,created_at)"
+            " values(?,?,?,?,?,?,?,?,?)",
+            (mid, placeholder_title(start) if placeholder else title, start_ts, end_ts, cal_uid, attendees, location,
+             int(placeholder), time.time()),
+        )
+        return mid
+
+
+def get_meeting(mid):
+    with connect() as con:
+        r = con.execute("select * from meetings where id=?", (mid,)).fetchone()
+        return dict(r) if r else None
+
+
+def update_meeting(mid, **fields):
+    if not fields:
+        return
+    cols = ", ".join(f"{k}=?" for k in fields)
+    with connect() as con:
+        con.execute(f"update meetings set {cols} where id=?", (*fields.values(), mid))
+
+
+def list_meetings(limit=200):
+    with connect() as con:
+        return [dict(r) for r in con.execute(
+            "select * from meetings order by coalesce(rec_started_at,start_ts,created_at) desc limit ?", (limit,))]
+
+
+def add_note(mid, text, offset_s):
+    with connect() as con:
+        cur = con.execute("insert into notes(meeting_id,offset_s,text,created_at) values(?,?,?,?)",
+                          (mid, offset_s, text, time.time()))
+        return cur.lastrowid
+
+
+def get_notes(mid):
+    with connect() as con:
+        return [dict(r) for r in con.execute("select * from notes where meeting_id=? order by offset_s, id", (mid,))]
+
+
+def replace_segments(mid, source, segs):
+    with connect() as con:
+        con.execute("delete from segments where meeting_id=? and source=?", (mid, source))
+        con.executemany(
+            "insert into segments(meeting_id,source,idx,start_s,end_s,speaker,text,mentions_me) values(?,?,?,?,?,?,?,?)",
+            [(mid, source, i, s["start"], s["end"], s["speaker"], s["text"], int(s.get("mentions_me", False)))
+             for i, s in enumerate(segs)],
+        )
+
+
+def get_segments(mid, source=None):
+    with connect() as con:
+        if source is None:
+            m = con.execute("select transcript_source from meetings where id=?", (mid,)).fetchone()
+            source = (m and m["transcript_source"]) or "local"
+        return [dict(r) for r in con.execute(
+            "select * from segments where meeting_id=? and source=? order by idx", (mid, source))]
+
+
+def save_summary(mid, source, markdown, model):
+    with connect() as con:
+        con.execute("insert or replace into summaries(meeting_id,source,markdown,model,created_at) values(?,?,?,?,?)",
+                    (mid, source, markdown, model, time.time()))
+
+
+def get_summaries(mid):
+    with connect() as con:
+        return {r["source"]: dict(r) for r in con.execute("select * from summaries where meeting_id=?", (mid,))}
+
+
+def reindex(mid):
+    """Rebuild the full-text index rows for one meeting."""
+    with connect() as con:
+        con.execute("delete from search_fts where meeting_id=?", (mid,))
+        for s in con.execute("select * from segments where meeting_id=?", (mid,)):
+            con.execute("insert into search_fts(meeting_id,kind,ref,speaker,text) values(?,?,?,?,?)",
+                        (mid, "segment:" + s["source"], str(s["start_s"]), s["speaker"], s["text"]))
+        for n in con.execute("select * from notes where meeting_id=?", (mid,)):
+            con.execute("insert into search_fts(meeting_id,kind,ref,speaker,text) values(?,?,?,?,?)",
+                        (mid, "note", str(n["offset_s"]), "note", n["text"]))
+        for s in con.execute("select * from summaries where meeting_id=?", (mid,)):
+            con.execute("insert into search_fts(meeting_id,kind,ref,speaker,text) values(?,?,?,?,?)",
+                        (mid, "summary:" + s["source"], "", "", s["markdown"]))
+
+
+def search(query, limit=20):
+    # Quote each term so user input can't inject FTS operators.
+    terms = [t.replace('"', "") for t in query.split() if t.strip('"')]
+    if not terms:
+        return []
+    fts_q = " ".join(f'"{t}"' for t in terms)
+    with connect() as con:
+        return [dict(r) for r in con.execute(
+            """select f.meeting_id, f.kind, f.ref, f.speaker,
+                      snippet(search_fts, 4, '[', ']', ' … ', 24) as snippet,
+                      m.title, m.rec_started_at, m.start_ts
+               from search_fts f join meetings m on m.id = f.meeting_id
+               where search_fts match ? order by bm25(search_fts) limit ?""",
+            (fts_q, limit))]
+
+
+# ---------------------------------------------------------------- todos
+TODO_STATUSES = ("active", "suggested", "dismissed")
+
+
+def list_todos(status):
+    with connect() as con:
+        return [dict(r) for r in con.execute(
+            "select t.*, m.title as meeting_title from todos t left join meetings m on m.id = t.meeting_id"
+            " where t.status=? order by t.position, t.created_at", (status,))]
+
+
+def save_todos(items):
+    """Replace the active TODO document with `items` (ordered); suggestions are untouched."""
+    now = time.time()
+    with connect() as con:
+        keep = [it["id"] for it in items]
+        marks = ",".join("?" * len(keep)) or "''"
+        con.execute(f"delete from todos where status='active' and id not in ({marks})", keep)
+        for pos, it in enumerate(items):
+            con.execute(
+                "insert into todos(id,title,body,done,status,position,created_at,updated_at) values(?,?,?,?,'active',?,?,?)"
+                " on conflict(id) do update set title=excluded.title, body=excluded.body, done=excluded.done,"
+                " status='active', position=excluded.position, updated_at=excluded.updated_at",
+                (it["id"], it["title"], it["body"], int(bool(it["done"])), pos, now, now))
+
+
+def set_todo_status(tid, status):
+    with connect() as con:
+        pos = con.execute("select coalesce(max(position),0)+1 from todos where status='active'").fetchone()[0]
+        n = con.execute("update todos set status=?, position=?, updated_at=? where id=? and status='suggested'",
+                        (status, pos, time.time(), tid)).rowcount
+        return n == 1
+
+
+def suggest_todos(mid, items):
+    """Offer `items` [(title, body)] from a meeting; skip ones already saved or dismissed."""
+    now = time.time()
+    with connect() as con:
+        con.execute("delete from todos where meeting_id=? and status='suggested'", (mid,))
+        seen = {r[0].strip().lower() for r in con.execute("select title from todos where meeting_id=?", (mid,))}
+        added = 0
+        for title, body in items:
+            if title.strip().lower() in seen:
+                continue
+            seen.add(title.strip().lower())
+            con.execute("insert into todos(id,title,body,status,meeting_id,position,created_at,updated_at)"
+                        " values(?,?,?,'suggested',?,?,?,?)", (uuid.uuid4().hex, title, body, mid, added, now, now))
+            added += 1
+        return added

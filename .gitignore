@@ -1,0 +1,16 @@
+# Python
+.venv/
+__pycache__/
+*.pyc
+
+# Built binaries (rebuild with bin/build-app)
+bin/mn-capture
+
+# macOS
+.DS_Store
+
+# Meeting data lives in ~/MeetingNotes and must never be committed
+*.m4a
+*.wav
+*.db
+calendar*.json

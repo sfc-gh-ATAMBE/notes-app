@@ -1,0 +1,59 @@
+:root { --fg:#1d1d1f; --muted:#6e6e73; --line:#e5e5ea; --accent:#29b5e8; --bg:#fafafa; --hl:#fff4c2; --red:#e5484d; }
+* { box-sizing: border-box; }
+body { margin:0; font:15px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; color:var(--fg); background:var(--bg); }
+header { display:flex; gap:16px; align-items:center; padding:12px 24px; background:#fff; border-bottom:1px solid var(--line); position:sticky; top:0; z-index:2; }
+.brand { font-weight:600; color:var(--fg); text-decoration:none; }
+#searchForm { flex:1; max-width:480px; }
+#q { width:100%; padding:7px 12px; border:1px solid var(--line); border-radius:8px; font:inherit; }
+main { max-width:1100px; margin:0 auto; padding:24px; }
+h2 { font-size:17px; margin:24px 0 8px; }
+.card { background:#fff; border:1px solid var(--line); border-radius:12px; padding:16px; margin-bottom:12px; }
+.row { display:flex; gap:12px; align-items:center; justify-content:space-between; }
+.muted { color:var(--muted); font-size:13px; }
+button { font:inherit; border:1px solid var(--line); background:#fff; padding:6px 14px; border-radius:8px; cursor:pointer; }
+button.primary { background:var(--accent); border-color:var(--accent); color:#fff; }
+button.danger { background:var(--red); border-color:var(--red); color:#fff; }
+button:disabled { opacity:.5; cursor:default; }
+.rec { color:var(--red); font-weight:600; }
+.hidden { display:none; }
+.list a { color:inherit; text-decoration:none; display:block; }
+.list .card:hover { border-color:var(--accent); }
+.pill { font-size:12px; padding:2px 8px; border-radius:99px; background:var(--line); }
+.pill.done { background:#d7f5dd; } .pill.error { background:#ffd9d9; } .pill.recording { background:#ffd9d9; } .pill.processing { background:#fff1c2; }
+.grid { display:grid; grid-template-columns: 1fr 1fr; gap:16px; }
+@media (max-width: 900px) { .grid { grid-template-columns: 1fr; } }
+textarea, input.text { width:100%; font:inherit; padding:8px; border:1px solid var(--line); border-radius:8px; }
+textarea { min-height:70px; resize:vertical; }
+.notes li, .seg { margin:4px 0; }
+.ts { font-family: ui-monospace, Menlo, monospace; font-size:12px; color:var(--accent); cursor:pointer; margin-right:6px; }
+.seg .spk { font-weight:600; margin-right:4px; }
+.seg.me-mention { background:var(--hl); border-radius:6px; }
+.seg.flash { outline:2px solid var(--accent); }
+.transcript { max-height:70vh; overflow:auto; }
+.md h2 { font-size:15px; margin:16px 0 4px; }
+.md ul { padding-left:20px; margin:4px 0; }
+.md mark { background:var(--hl); }
+.tabs button.active { background:var(--fg); color:#fff; border-color:var(--fg); }
+.err { color:var(--red); white-space:pre-wrap; }
+.answer { white-space:pre-wrap; margin-top:8px; }
+.bar { height:10px; background:var(--line); border-radius:99px; overflow:hidden; margin:10px 0 6px; }
+.bar .fill { height:100%; background:var(--accent); border-radius:99px; transition: width .6s ease; }
+/* TODO document */
+.todo h2 { margin:0; }
+.todo .grow { flex:1; }
+.todo-status.err { color:var(--red); }
+.todo .items { margin:8px 0 4px; }
+.todo-item { display:grid; grid-template-columns: 22px 20px 1fr 24px; align-items:center; gap:6px; padding:2px 0; }
+.todo-item .tt { border:0; outline:0; font:inherit; padding:4px 2px; background:transparent; width:100%; }
+.todo-item .tt:focus { background:#f2f9fc; border-radius:6px; }
+.todo-item.done .tt { text-decoration:line-through; color:var(--muted); }
+.todo-item .tgl, .todo-item .del { border:0; background:none; padding:0; color:var(--muted); font-size:13px; }
+.todo-item .tgl.has-body { color:var(--accent); }
+.todo-item .del { visibility:hidden; font-size:16px; }
+.todo-item:hover .del, .todo-item:focus-within .del { visibility:visible; }
+.todo-item .tb { grid-column: 3 / 5; }
+.todo-item .tb textarea { min-height:60px; font-size:14px; }
+.todo .empty { padding:6px 0; }
+button.linkish { border:0; background:none; color:var(--accent); padding:4px 0; }
+.sugg-item { display:flex; justify-content:space-between; gap:12px; align-items:center; background:#f2f9fc; border:1px dashed var(--accent); border-radius:8px; padding:8px 12px; margin:6px 0; }
+.sugg-item .actions { display:flex; gap:6px; flex-shrink:0; }

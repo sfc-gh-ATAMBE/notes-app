@@ -1,0 +1,103 @@
+"""Calendar snapshots written by the hourly CoCo Desktop automation.
+
+The automation reads Google Calendar through CoCo's managed MCP tools and writes the full list of
+events in the next window to ``calendar.incoming.json``; ``mn calendar-import`` validates it and
+atomically replaces ``calendar.json``. Every snapshot is complete, so an event that moved shows up
+at its new time and an event that was deleted or declined simply isn't there any more.
+"""
+import json
+import logging
+import os
+import time
+from datetime import datetime
+
+from . import config, db
+
+log = logging.getLogger("mn")
+
+SNAPSHOT = config.DATA_DIR / "calendar.json"
+INCOMING = config.DATA_DIR / "calendar.incoming.json"
+MAX_EVENTS = 500
+
+
+def _ts(value):
+    """ISO 8601 (with offset or Z) -> epoch seconds."""
+    return datetime.fromisoformat(str(value).replace("Z", "+00:00")).timestamp()
+
+
+def _clean(s, n):
+    return " ".join(str(s or "").split())[:n]
+
+
+def normalize(raw):
+    """Validate the automation's JSON and convert it to the watcher's event format."""
+    if not isinstance(raw, dict) or raw.get("ok") is not True or not isinstance(raw.get("events"), list):
+        raise ValueError('expected {"ok": true, "events": [...]}')
+    if len(raw["events"]) > MAX_EVENTS:
+        raise ValueError(f"too many events ({len(raw['events'])})")
+    out = []
+    for e in raw["events"]:
+        if not isinstance(e, dict) or not e.get("id") or not e.get("start"):
+            raise ValueError(f"event missing id/start: {str(e)[:120]}")
+        if e.get("all_day") or e.get("status") == "cancelled":
+            continue
+        if str(e.get("my_response", "")).lower() == "declined":
+            continue
+        start = _ts(e["start"])
+        end = _ts(e["end"]) if e.get("end") else start + 1800
+        attendees = [a for a in (e.get("attendees") or []) if isinstance(a, str)]
+        out.append({
+            "uid": f"{_clean(e['id'], 200)}@{start:.0f}",  # same shape as the ICS watcher's uid
+            "event_id": _clean(e["id"], 200),
+            "title": _clean(e.get("title"), 300) or "Untitled meeting",
+            "start_ts": start,
+            "end_ts": max(end, start + 60),
+            "attendees": ", ".join(_clean(a, 120) for a in attendees[:40]),
+            "location": _clean(e.get("location"), 300),
+        })
+    out.sort(key=lambda x: x["start_ts"])
+    return out
+
+
+def import_snapshot(raw):
+    """Replace the snapshot atomically and sync times of not-yet-finished calendar meetings."""
+    events = normalize(raw)
+    config.DATA_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = SNAPSHOT.with_suffix(".tmp")
+    tmp.write_text(json.dumps({"fetched_at": time.time(), "events": events}, indent=1))
+    tmp.chmod(0o600)
+    os.replace(tmp, SNAPSHOT)
+    moved = _sync_meetings(events)
+    log.info("calendar snapshot: %d events, %d meeting times updated", len(events), moved)
+    return len(events), moved
+
+
+def _sync_meetings(events):
+    """If an event we already created a meeting for was rescheduled, follow its new times.
+
+    Only meetings that haven't finished are touched: 'scheduled' ones get new start and end,
+    a 'recording' one gets the new end so the past-end-time auto-stop uses the right time.
+    """
+    by_event = {e["event_id"]: e for e in events}
+    moved = 0
+    for m in db.list_meetings(200):
+        if m["status"] not in ("scheduled", "recording") or not m["cal_uid"] or "@" not in m["cal_uid"]:
+            continue
+        ev = by_event.get(m["cal_uid"].rsplit("@", 1)[0])
+        if not ev:
+            continue  # event removed: leave it alone; the user decides whether to keep recording
+        fields = {"end_ts": ev["end_ts"]}
+        if m["status"] == "scheduled":
+            fields.update(start_ts=ev["start_ts"], cal_uid=ev["uid"])
+        if any(m[k] != v for k, v in fields.items()):
+            db.update_meeting(m["id"], **fields)
+            moved += 1
+    return moved
+
+
+def load():
+    """Events from the last snapshot ([] if the automation hasn't run yet)."""
+    try:
+        return json.loads(SNAPSHOT.read_text())["events"]
+    except FileNotFoundError:
+        return []
