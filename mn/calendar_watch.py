@@ -125,8 +125,8 @@ def upcoming():
 
 def _prompt(ev):
     cfg = config.load()
-    mins = max(0, round((ev["start_ts"] - time.time()) / 60))
-    when = "now" if mins == 0 else f"in {mins} min"
+    mins = round((ev["start_ts"] - time.time()) / 60)
+    when = "now" if mins == 0 else f"in {mins} min" if mins > 0 else f"started {-mins} min ago"
     current = recorder.active
     cur = db.get_meeting(current) if current else None
     link = join_url(ev.get("location"))
@@ -152,8 +152,11 @@ def watch():
         try:
             now = time.time()
             for ev in fetch_events():
+                # Remind any time from the lead window until the meeting ends, so waking the
+                # laptop mid-meeting still prompts; skip events that already have notes.
                 lead = ev["start_ts"] - now
-                if ev["uid"] in _reminded or not (-300 < lead <= cfg["remind_minutes_before"] * 60):
+                if (ev["uid"] in _reminded or lead > cfg["remind_minutes_before"] * 60
+                        or now >= ev["end_ts"] or db.has_cal_meeting(ev["uid"])):
                     continue
                 _reminded.add(ev["uid"])
                 threading.Thread(target=_prompt, args=(ev,), daemon=True).start()

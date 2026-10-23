@@ -114,6 +114,11 @@ def placeholder_title(ts):
     return "Meeting — " + time.strftime("%a %b %d, %-I:%M %p", time.localtime(ts))
 
 
+def has_cal_meeting(cal_uid):
+    with connect() as con:
+        return con.execute("select 1 from meetings where cal_uid=?", (cal_uid,)).fetchone() is not None
+
+
 def create_meeting(title=None, start_ts=None, end_ts=None, cal_uid=None, attendees="", location=""):
     with connect() as con:
         if cal_uid:
