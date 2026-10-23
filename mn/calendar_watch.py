@@ -43,6 +43,23 @@ end run
 """
 
 ZOOM_RX = re.compile(r"https://[\w.-]*zoom\.us/[^\s<>\"]+")
+# Meeting links we're willing to launch: calendar text is untrusted, so only https links on
+# known video-meeting hosts are ever opened.
+JOIN_RX = re.compile(r"https://(?:[\w-]+\.)*(?:zoom\.us|meet\.google\.com|teams\.microsoft\.com|teams\.live\.com|webex\.com)/[^\s<>\"']+", re.I)
+
+
+def join_url(text):
+    """The first launchable video-meeting link in an event's location/description, or None."""
+    m = JOIN_RX.search(text or "")
+    return m.group(0).rstrip(").,;") if m else None
+
+
+def open_join(url):
+    """Launch the meeting (macOS hands zoom.us/meet links to the Zoom app or browser)."""
+    if url and JOIN_RX.fullmatch(url):
+        subprocess.Popen(["open", url])
+        return True
+    return False
 
 
 def fetch_events(force=False):
@@ -97,7 +114,7 @@ def _declined(ev):
 
 def upcoming():
     now = time.time()
-    return [e for e in fetch_events() if e["end_ts"] > now][:20]
+    return [dict(e, join_url=join_url(e.get("location"))) for e in fetch_events() if e["end_ts"] > now][:20]
 
 
 def _prompt(ev):
@@ -106,16 +123,19 @@ def _prompt(ev):
     when = "now" if mins == 0 else f"in {mins} min"
     current = recorder.active
     cur = db.get_meeting(current) if current else None
+    link = join_url(ev.get("location"))
+    action = "Join & record" if link else "Start recording"
     if cur and cur["cal_uid"] != ev["uid"]:
-        warn, label = f"\n\nThis will stop recording: {cur['title']}", "Stop current & record"
+        warn, label = f"\n\nThis will stop recording: {cur['title']}", "Stop current & " + action.lower()
     else:
-        warn, label = "", "Start recording"
+        warn, label = "", action
     r = subprocess.run(["osascript", "-e", DIALOG, ev["title"], when, warn, label], capture_output=True, text=True)
     choice = r.stdout.strip()
     if choice == "Dismiss":
         return
     mid = db.create_meeting(ev["title"], ev["start_ts"], ev["end_ts"], ev["uid"], ev["attendees"], ev["location"])
-    if choice == "Start recording":
+    if choice == "Start recording":  # the dialog maps the main button to this, whatever its label
+        open_join(link)
         try:
             recorder.start(mid)
         except Exception as e:

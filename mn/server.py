@@ -39,6 +39,12 @@ class NewMeeting(BaseModel):
     start_ts: float | None = None
     end_ts: float | None = None
     attendees: str = ""
+    location: str = ""
+    join: bool = True  # also launch the meeting link, if the invite has one
+
+
+class StartOpts(BaseModel):
+    join: bool = True
 
 
 class Note(BaseModel):
@@ -96,9 +102,9 @@ def state():
 @app.post("/api/meetings")
 def new_meeting(body: NewMeeting):
     mid = db.create_meeting(body.title, body.start_ts or time.time(),
-                            body.end_ts, body.cal_uid, body.attendees)
+                            body.end_ts, body.cal_uid, body.attendees, body.location)
     if body.start_recording:
-        _start(mid)
+        _start(mid, body.join)
     return {"id": mid}
 
 
@@ -108,20 +114,24 @@ def meeting(mid: str):
     return {"meeting": m, "notes": db.get_notes(mid), "segments": db.get_segments(mid),
             "summaries": db.get_summaries(mid), "recording": pipeline.recorder.active == mid,
             "recorder": pipeline.recorder.status(),
-            "folder": str(config.meeting_dir(mid)), "my_names": config.load()["my_names"]}
+            "folder": str(config.meeting_dir(mid)), "my_names": config.load()["my_names"],
+            "join_url": calendar_watch.join_url(m["location"])}
 
 
-def _start(mid):
+def _start(mid, join=False):
+    """Start recording; with join, also launch the meeting's video link (Zoom/Meet/Teams/Webex only)."""
     try:
         pipeline.recorder.start(mid)
     except RuntimeError as e:
         raise HTTPException(409, str(e))
+    if join:
+        calendar_watch.open_join(calendar_watch.join_url((db.get_meeting(mid) or {}).get("location")))
 
 
 @app.post("/api/meetings/{mid}/start")
-def start(mid: str):
+def start(mid: str, opts: StartOpts | None = None):
     _must(mid)
-    _start(mid)
+    _start(mid, (opts or StartOpts()).join)
     return {"ok": True}
 
 

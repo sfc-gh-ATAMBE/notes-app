@@ -243,7 +243,7 @@ async function home() {
   const up = s.upcoming.map((e) => `
     <div class="card row">
       <div><div>${esc(e.title)}</div><div class="muted">${esc(fmtDate(e.start_ts))}${e.location ? " · " + esc(e.location) : ""}</div></div>
-      <button class="primary" data-ev='${esc(JSON.stringify(e))}'>Start recording</button>
+      <button class="primary" data-ev='${esc(JSON.stringify(e))}'>${e.join_url ? "Join &amp; record" : "Start recording"}</button>
     </div>`).join("");
   const past = s.meetings.map((m) => `
     <a href="#/m/${esc(m.id)}"><div class="card row">
@@ -266,7 +266,7 @@ async function home() {
   };
   view.querySelectorAll("button[data-ev]").forEach((b) => (b.onclick = async () => {
     const e = JSON.parse(b.dataset.ev);
-    const { id } = await api("/api/meetings", { method: "POST", body: { title: e.title, cal_uid: e.uid, start_ts: e.start_ts, end_ts: e.end_ts, attendees: e.attendees } }).catch(alertErr);
+    const { id } = await api("/api/meetings", { method: "POST", body: { title: e.title, cal_uid: e.uid, start_ts: e.start_ts, end_ts: e.end_ts, attendees: e.attendees, location: e.location || "", join: true } }).catch(alertErr);
     if (id) location.hash = `#/m/${id}`;
   }));
   timer = setTimeout(home, s.meetings.some((m) => m.status === "processing") ? 4000 : 15000);
@@ -291,7 +291,7 @@ async function meeting(mid) {
       <div>
         <span class="pill ${esc(m.status)}">${esc(m.status)}</span>
         ${d.recording ? `<span class="rec" id="clock">● ${fmtTs(elapsed)}</span> <span class="muted" id="silence"></span> <button class="danger" id="stop">Stop &amp; summarize</button>`
-          : m.status === "scheduled" ? `<button class="primary" id="start">${d.recorder.meeting_id ? "Stop current &amp; record this" : "Start recording"}</button>` : ""}
+          : m.status === "scheduled" ? `<button class="primary" id="start">${d.recorder.meeting_id ? "Stop current &amp; " : ""}${d.join_url ? (d.recorder.meeting_id ? "join &amp; record this" : "Join &amp; record") : (d.recorder.meeting_id ? "record this" : "Start recording")}</button>` : ""}
       </div>
     </div>
     ${m.status === "processing" ? progressBar(m) : ""}
@@ -341,6 +341,10 @@ async function meeting(mid) {
   };
   note.value = sessionStorage.getItem("draft:" + mid) || "";
   note.oninput = () => sessionStorage.setItem("draft:" + mid, note.value);
+  // Keep the notes box at whatever height the user dragged it to, across re-renders.
+  const savedH = localStorage.getItem("noteHeight");
+  if (savedH) note.style.height = savedH;
+  new ResizeObserver(() => { if (note.offsetHeight) localStorage.setItem("noteHeight", note.offsetHeight + "px"); }).observe(note);
 
   const askBtn = $("#askBtn");
   if (askBtn) askBtn.onclick = async () => {
@@ -352,16 +356,25 @@ async function meeting(mid) {
 
   if (d.recording) {
     const clock = $("#clock");
-    const silentAt = Date.now() / 1000 - (d.recorder.silent_s || 0);
-    const tick = setInterval(() => {
+    // The server's speech meter is the source of truth: re-sync the silence clock every 5 s
+    // without re-rendering, so it stays right while the page itself isn't refreshing (e.g. while typing notes).
+    let silentAt = Date.now() / 1000 - (d.recorder.silent_s || 0);
+    let syncing = false;
+    const tick = setInterval(async () => {
       if (!document.body.contains(clock)) return clearInterval(tick);
       clock.textContent = "● " + fmtTs(Date.now() / 1000 - m.rec_started_at);
+      if (!syncing && Math.floor(Date.now() / 1000) % 5 === 0) {
+        syncing = true;
+        try {
+          const r = (await api("/api/state")).recorder;
+          if (r.meeting_id === mid) silentAt = Date.now() / 1000 - (r.silent_s || 0);
+          else { clearInterval(tick); return meeting(mid); }  // stopped or switched: show the new state
+        } catch (e) { /* keep the last known value */ }
+        syncing = false;
+      }
       const silent = Date.now() / 1000 - silentAt;
       $("#silence").textContent = silent >= 60 ? `no speech for ${Math.floor(silent / 60)} min` : "";
     }, 1000);
-    // Pick up auto-stop / switching done by the server.
-    const refresh = () => { if (document.activeElement?.tagName === "TEXTAREA" && $("#note").value) timer = setTimeout(refresh, 10000); else meeting(mid); };
-    timer = setTimeout(refresh, 30000);
   }
   // Keep refreshing while processing, unless the user is typing.
   if (m.status === "processing") timer = setTimeout(() => { if (document.activeElement?.tagName !== "TEXTAREA" && document.activeElement?.tagName !== "INPUT") meeting(mid); else timer = setTimeout(() => meeting(mid), 5000); }, 5000);
