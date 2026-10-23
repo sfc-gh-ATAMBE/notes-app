@@ -1,6 +1,6 @@
-"""Calendar snapshots written by the hourly CoCo Desktop automation.
+"""Calendar snapshots, written by the cloud task (``calendar_cloud``) or the CoCo Desktop automation.
 
-The automation reads Google Calendar through CoCo's managed MCP tools and writes the full list of
+The Desktop automation reads Google Calendar through CoCo's managed MCP tools and writes the full list of
 events in the next window to ``calendar.incoming.json``; ``mn calendar-import`` validates it and
 atomically replaces ``calendar.json``. Every snapshot is complete, so an event that moved shows up
 at its new time and an event that was deleted or declined simply isn't there any more.
@@ -59,12 +59,29 @@ def normalize(raw):
     return out
 
 
-def import_snapshot(raw):
-    """Replace the snapshot atomically and sync times of not-yet-finished calendar meetings."""
+def fetched_at():
+    """Epoch time of the current snapshot's data (0 if none)."""
+    try:
+        return float(json.loads(SNAPSHOT.read_text()).get("fetched_at") or 0)
+    except (FileNotFoundError, ValueError):
+        return 0.0
+
+
+def import_snapshot(raw, stamp=None):
+    """Replace the snapshot atomically and sync times of not-yet-finished calendar meetings.
+
+    Two sources write snapshots (the cloud task and the CoCo Desktop automation); a snapshot
+    older than the current one is ignored so a late or stale source can't roll times back.
+    """
     events = normalize(raw)
+    stamp = stamp or time.time()
+    if stamp < fetched_at():
+        log.info("calendar snapshot ignored: older than current")
+        return len(events), 0
     config.DATA_DIR.mkdir(parents=True, exist_ok=True)
     tmp = SNAPSHOT.with_suffix(".tmp")
-    tmp.write_text(json.dumps({"fetched_at": time.time(), "events": events}, indent=1))
+    tmp.write_text(json.dumps({"fetched_at": stamp, "source": raw.get("source", "desktop"),
+                               "events": events}, indent=1))
     tmp.chmod(0o600)
     os.replace(tmp, SNAPSHOT)
     moved = _sync_meetings(events)
