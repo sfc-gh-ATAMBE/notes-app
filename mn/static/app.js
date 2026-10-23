@@ -205,7 +205,14 @@ async function todoLoad() {
       await api(`/api/todos/${encodeURIComponent(sid)}/${accept ? "accept" : "dismiss"}`, { method: "POST" });
       const t = todo.suggested.find((x) => x.id === sid);
       todo.suggested = todo.suggested.filter((x) => x.id !== sid);
-      if (accept && t) { todo.items.push({ id: t.id, title: t.title, body: t.body, done: false }); todoRenderItems(); }
+      if (accept && t) {
+        // Insert above any trailing blank rows, so the empty "To do…" line stays at the bottom.
+        let at = todo.items.length;
+        while (at > 0 && !todo.items[at - 1].title.trim() && !todo.items[at - 1].body.trim()) at--;
+        todo.items.splice(at, 0, { id: t.id, title: t.title, body: t.body, done: false });
+        todoRenderItems();
+        todoEdited();  // persist the new order
+      }
       todoRenderSuggested();
     } catch (err) { b.disabled = false; alertErr(err); }
   });
