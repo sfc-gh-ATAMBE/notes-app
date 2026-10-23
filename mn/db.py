@@ -73,6 +73,11 @@ create table if not exists todos (
   created_at real not null,
   updated_at real not null
 );
+
+create table if not exists meta (
+  key text primary key,
+  value integer not null
+);
 """
 
 
@@ -232,10 +237,41 @@ def list_todos(status):
             " where t.status=? order by t.position, t.created_at", (status,))]
 
 
-def save_todos(items):
-    """Replace the active TODO document with `items` (ordered); suggestions are untouched."""
+class TodoConflict(Exception):
+    """The active TODO list changed since the version the caller started from."""
+
+    def __init__(self, version):
+        super().__init__(f"TODO list is at version {version}")
+        self.version = version
+
+
+def _todo_version(con):
+    r = con.execute("select value from meta where key='todo_version'").fetchone()
+    return r[0] if r else 0
+
+
+def _bump_todo_version(con):
+    v = _todo_version(con) + 1
+    con.execute("insert into meta(key,value) values('todo_version',?) on conflict(key) do update set value=excluded.value", (v,))
+    return v
+
+
+def todo_version():
+    with connect() as con:
+        return _todo_version(con)
+
+
+def save_todos(items, base_version=None):
+    """Replace the active TODO document with `items` (ordered); suggestions are untouched.
+
+    With base_version, refuse (TodoConflict) if another tab saved since that version, so a stale
+    tab can never overwrite newer edits. Returns the new version.
+    """
     now = time.time()
     with connect() as con:
+        con.execute("begin immediate")  # serialize concurrent saves
+        if base_version is not None and base_version != _todo_version(con):
+            raise TodoConflict(_todo_version(con))
         keep = [it["id"] for it in items]
         marks = ",".join("?" * len(keep)) or "''"
         con.execute(f"delete from todos where status='active' and id not in ({marks})", keep)
@@ -245,14 +281,19 @@ def save_todos(items):
                 " on conflict(id) do update set title=excluded.title, body=excluded.body, done=excluded.done,"
                 " status='active', position=excluded.position, updated_at=excluded.updated_at",
                 (it["id"], it["title"], it["body"], int(bool(it["done"])), pos, now, now))
+        return _bump_todo_version(con)
 
 
 def set_todo_status(tid, status):
+    """Accept or dismiss a suggestion. Returns the TODO version, or None if it wasn't a suggestion."""
     with connect() as con:
+        con.execute("begin immediate")
         pos = con.execute("select coalesce(max(position),0)+1 from todos where status='active'").fetchone()[0]
         n = con.execute("update todos set status=?, position=?, updated_at=? where id=? and status='suggested'",
                         (status, pos, time.time(), tid)).rowcount
-        return n == 1
+        if n != 1:
+            return None
+        return _bump_todo_version(con) if status == "active" else _todo_version(con)
 
 
 def suggest_todos(mid, items):

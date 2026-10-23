@@ -63,6 +63,7 @@ class TodoItem(BaseModel):
 
 
 class TodoDoc(BaseModel):
+    base_version: int | None = None  # version this tab last loaded/saved; stale saves get a 409
     items: list[TodoItem] = Field(max_length=2000)
 
 
@@ -181,7 +182,7 @@ def search(q: str):
 
 @app.get("/api/todos")
 def todos():
-    return {"items": db.list_todos("active"), "suggested": db.list_todos("suggested")}
+    return {"items": db.list_todos("active"), "suggested": db.list_todos("suggested"), "version": db.todo_version()}
 
 
 def _export_todos():
@@ -196,19 +197,25 @@ def _export_todos():
 
 @app.put("/api/todos")
 def save_todos(doc: TodoDoc):
-    db.save_todos([i.model_dump() for i in doc.items])
+    try:
+        version = db.save_todos([i.model_dump() for i in doc.items], doc.base_version)
+    except db.TodoConflict as e:
+        # Another tab saved first: hand back the latest list so this tab can merge its edits.
+        return JSONResponse(status_code=409, content={"conflict": True, "version": e.version,
+                                                      "items": db.list_todos("active")})
     _export_todos()
-    return {"ok": True, "saved_at": time.time()}
+    return {"ok": True, "version": version}
 
 
 @app.post("/api/todos/{tid}/{action}")
 def todo_action(tid: str, action: str):
     if action not in ("accept", "dismiss"):
         raise HTTPException(404)
-    if not db.set_todo_status(tid, "active" if action == "accept" else "dismissed"):
+    version = db.set_todo_status(tid, "active" if action == "accept" else "dismissed")
+    if version is None:
         raise HTTPException(404, "suggestion not found")
     _export_todos()
-    return {"ok": True}
+    return {"ok": True, "version": version}
 
 
 def main():

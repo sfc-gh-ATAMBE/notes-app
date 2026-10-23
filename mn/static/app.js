@@ -15,7 +15,7 @@ const fmtDate = (ts) => (ts ? new Date(ts * 1000).toLocaleString([], { weekday: 
 async function api(path, opts = {}) {
   const r = await fetch(path, { headers: { "Content-Type": "application/json" }, ...opts, body: opts.body ? JSON.stringify(opts.body) : undefined });
   const data = await r.json().catch(() => ({}));
-  if (!r.ok) throw new Error(data.detail || r.statusText);
+  if (!r.ok) throw Object.assign(new Error(data.detail || r.statusText), { status: r.status, data });
   return data;
 }
 
@@ -75,10 +75,15 @@ function progressBar(m) {
 // typing stops (or on Save / Cmd+S), and closing the window with unsaved edits asks first.
 const todo = {
   items: [], suggested: [], loaded: false, ver: 0, savedVer: 0, saving: false, failed: false,
+  version: null, base: [],  // server version and items as of the last load/save (for merging)
   open: new Set(), saveTimer: null, el: document.createElement("section"),
   get dirty() { return this.ver !== this.savedVer; },
 };
 const newId = () => (crypto.randomUUID ? crypto.randomUUID() : Date.now().toString(36) + Math.random().toString(36).slice(2, 10));
+const snap = (items) => items.map(({ id, title, body, done }) => ({ id, title, body, done: !!done }));
+// Other tabs of this app: tell them when something changed so they can refresh.
+const tabs = "BroadcastChannel" in window ? new BroadcastChannel("meeting-notes") : null;
+const announce = (msg) => tabs && tabs.postMessage(msg);
 
 todo.el.className = "card todo";
 todo.el.innerHTML = `
@@ -106,15 +111,74 @@ async function todoSave() {
   if (!todo.dirty) return;
   if (todo.saving) { todo.saveTimer = setTimeout(todoSave, 500); return; }
   const sent = todo.ver;
+  const items = snap(todo.items);
   todo.saving = true; todoStatus();
   try {
-    await api("/api/todos", { method: "PUT", body: { items: todo.items.map(({ id, title, body, done }) => ({ id, title, body, done: !!done })) } });
+    const r = await api("/api/todos", { method: "PUT", body: { items, base_version: todo.version } });
+    todo.version = r.version; todo.base = items;
     todo.savedVer = sent; todo.failed = false;
+    announce({ type: "todos" });
   } catch (e) {
-    todo.failed = true;
-    todo.saveTimer = setTimeout(todoSave, 5000);
+    if (e.status === 409 && e.data?.conflict) {
+      // Another tab saved first: fold our edits into its list, then save the merge.
+      const server = snap(e.data.items);
+      todo.items = todoMerge(todo.base, todo.items, server);
+      todo.base = server; todo.version = e.data.version;
+      todoRenderKeepFocus();
+      todo.saveTimer = setTimeout(todoSave, 0);
+    } else {
+      todo.failed = true;
+      todo.saveTimer = setTimeout(todoSave, 5000);
+    }
   }
   todo.saving = false; todoStatus();
+}
+
+// Three-way merge of the TODO list by item id. Our edits win over the other tab's only for the
+// items we actually changed, so nobody's edits are silently lost.
+function todoMerge(base, local, server) {
+  const same = (a, b) => a && b && a.title === b.title && a.body === b.body && !!a.done === !!b.done;
+  const B = new Map(base.map((t) => [t.id, t])), L = new Map(local.map((t) => [t.id, t]));
+  const S = new Set(server.map((t) => t.id));
+  const out = [];
+  for (const s of server) {
+    const l = L.get(s.id), b = B.get(s.id);
+    if (!l) { if (!(b && same(b, s))) out.push(s); continue; }  // we deleted it: keep only if they changed it
+    out.push(b && !same(l, b) ? l : s);                          // ours if we edited it, else theirs
+  }
+  // Our new items (and ones we edited that the other tab deleted) go after their previous neighbour.
+  local.forEach((l, i) => {
+    if (S.has(l.id)) return;
+    const b = B.get(l.id);
+    if (b && same(l, b)) return;  // they deleted it and we didn't touch it
+    const prev = i > 0 ? out.findIndex((x) => x.id === local[i - 1].id) : -1;
+    out.splice(prev + 1, 0, l);
+  });
+  return out;
+}
+
+// Re-render the list without losing the cursor (used when another tab's changes arrive).
+function todoRenderKeepFocus() {
+  const a = document.activeElement, row = a?.closest?.(".todo-item");
+  const id = row?.dataset.id, cls = a?.classList?.contains("body") ? ".body" : ".tt";
+  const sel = id ? [a.selectionStart, a.selectionEnd] : null;
+  todoRenderItems();
+  if (!id) return;
+  const el = $(`.todo-item[data-id="${CSS.escape(id)}"] ${cls}`, todo.el);
+  if (el) { el.focus(); try { el.setSelectionRange(...sel); } catch (e) { /* ignore */ } }
+}
+
+// Pull the latest list from the server; only replaces items if this tab has no unsaved edits.
+async function todoRefresh() {
+  if (!todo.loaded) return;
+  const d = await api("/api/todos").catch(() => null);
+  if (!d) return;
+  todo.suggested = d.suggested; todoRenderSuggested();
+  if (!todo.dirty && !todo.saving && d.version !== todo.version) {
+    todo.items = d.items; todo.base = snap(d.items); todo.version = d.version;
+    todoRenderKeepFocus();
+  }
+  todoStatus();
 }
 
 function todoRenderItems(focusId, focusEnd = true) {
@@ -156,7 +220,7 @@ function todoInsertAfter(idx) {
 
 async function todoLoad() {
   const d = await api("/api/todos");
-  if (!todo.loaded) { todo.items = d.items; todo.loaded = true; todoRenderItems(); }
+  if (!todo.loaded) { todo.items = d.items; todo.base = snap(d.items); todo.version = d.version; todo.loaded = true; todoRenderItems(); }
   todo.suggested = d.suggested;
   todoRenderSuggested();
   todoStatus();
@@ -202,18 +266,22 @@ async function todoLoad() {
     const sid = s.dataset.id, accept = b.classList.contains("s-accept");
     b.disabled = true;
     try {
-      await api(`/api/todos/${encodeURIComponent(sid)}/${accept ? "accept" : "dismiss"}`, { method: "POST" });
+      const r = await api(`/api/todos/${encodeURIComponent(sid)}/${accept ? "accept" : "dismiss"}`, { method: "POST" });
       const t = todo.suggested.find((x) => x.id === sid);
       todo.suggested = todo.suggested.filter((x) => x.id !== sid);
       if (accept && t) {
+        const item = { id: t.id, title: t.title, body: t.body, done: false };
+        // If nobody else saved in between, the server list is exactly our base plus this item.
+        if (r.version === todo.version + 1) { todo.base = [...todo.base, item]; todo.version = r.version; }
         // Insert above any trailing blank rows, so the empty "To do…" line stays at the bottom.
         let at = todo.items.length;
         while (at > 0 && !todo.items[at - 1].title.trim() && !todo.items[at - 1].body.trim()) at--;
-        todo.items.splice(at, 0, { id: t.id, title: t.title, body: t.body, done: false });
+        todo.items.splice(at, 0, item);
         todoRenderItems();
         todoEdited();  // persist the new order
       }
       todoRenderSuggested();
+      announce({ type: "todos" });
     } catch (err) { b.disabled = false; alertErr(err); }
   });
   el.addEventListener("keydown", (e) => {
@@ -234,6 +302,20 @@ async function todoLoad() {
 window.addEventListener("keydown", (e) => {
   if ((e.metaKey || e.ctrlKey) && e.key === "s" && todo.loaded) { e.preventDefault(); todoSave(); }
 });
+const noteItems = (notes) => notes.map((n) => `<li><span class="ts" data-ts="${fmtTs(n.offset_s)}">${fmtTs(n.offset_s)}</span>${esc(n.text)}</li>`).join("");
+
+// Another tab changed something: refresh just that part, never the box you're typing in.
+if (tabs) tabs.onmessage = async ({ data: msg }) => {
+  if (msg?.type === "todos") return todoRefresh();
+  if (msg?.type === "notes" && [`#/m/${msg.mid}`, `#/m/${encodeURIComponent(msg.mid)}`].includes(location.hash)) {
+    const ul = $("ul.notes");
+    const d = ul && await api(`/api/meetings/${encodeURIComponent(msg.mid)}`).catch(() => null);
+    if (d && document.body.contains(ul)) ul.innerHTML = noteItems(d.notes);
+  }
+};
+// A tab that was in the background (or asleep) may have missed messages: catch up when shown.
+document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") todoRefresh(); });
+
 window.addEventListener("beforeunload", (e) => {
   if (todo.dirty || todo.saving) { todoSave(); e.preventDefault(); e.returnValue = ""; }
 });
@@ -310,7 +392,7 @@ async function meeting(mid) {
       <div>
         <div class="card">
           <div class="row"><strong>My notes</strong><span class="muted">timestamped to the recording</span></div>
-          <ul class="notes">${d.notes.map((n) => `<li><span class="ts" data-ts="${fmtTs(n.offset_s)}">${fmtTs(n.offset_s)}</span>${esc(n.text)}</li>`).join("")}</ul>
+          <ul class="notes">${noteItems(d.notes)}</ul>
           <textarea id="note" placeholder="Type a note, ⌘↩ to add"></textarea>
         </div>
         ${sources.length ? `<div class="card">
@@ -347,6 +429,7 @@ async function meeting(mid) {
     if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && note.value.trim()) {
       await api(`/api/meetings/${encodeURIComponent(mid)}/notes`, { method: "POST", body: { text: note.value } }).catch(alertErr);
       sessionStorage.removeItem("draft:" + mid);
+      announce({ type: "notes", mid });
       meeting(mid).then(() => $("#note").focus());
     }
   };
