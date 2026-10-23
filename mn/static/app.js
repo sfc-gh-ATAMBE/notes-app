@@ -243,7 +243,10 @@ async function home() {
   const up = s.upcoming.map((e) => `
     <div class="card row">
       <div><div>${esc(e.title)}</div><div class="muted">${esc(fmtDate(e.start_ts))}${e.location ? " · " + esc(e.location) : ""}</div></div>
-      <button class="primary" data-ev='${esc(JSON.stringify(e))}'>${e.join_url ? "Join &amp; record" : "Start recording"}</button>
+      <div class="actions">
+        <button data-ev='${esc(JSON.stringify(e))}' data-join="0" class="${e.join_url ? "" : "primary"}">Take notes</button>
+        ${e.join_url ? `<button class="primary" data-ev='${esc(JSON.stringify(e))}' data-join="1">Join &amp; take notes</button>` : ""}
+      </div>
     </div>`).join("");
   const past = s.meetings.map((m) => `
     <a href="#/m/${esc(m.id)}"><div class="card row">
@@ -266,7 +269,7 @@ async function home() {
   };
   view.querySelectorAll("button[data-ev]").forEach((b) => (b.onclick = async () => {
     const e = JSON.parse(b.dataset.ev);
-    const { id } = await api("/api/meetings", { method: "POST", body: { title: e.title, cal_uid: e.uid, start_ts: e.start_ts, end_ts: e.end_ts, attendees: e.attendees, location: e.location || "", join: true } }).catch(alertErr);
+    const { id } = await api("/api/meetings", { method: "POST", body: { title: e.title, cal_uid: e.uid, start_ts: e.start_ts, end_ts: e.end_ts, attendees: e.attendees, location: e.location || "", join: b.dataset.join === "1" } }).catch(alertErr);
     if (id) location.hash = `#/m/${id}`;
   }));
   timer = setTimeout(home, s.meetings.some((m) => m.status === "processing") ? 4000 : 15000);
@@ -291,7 +294,7 @@ async function meeting(mid) {
       <div>
         <span class="pill ${esc(m.status)}">${esc(m.status)}</span>
         ${d.recording ? `<span class="rec" id="clock">● ${fmtTs(elapsed)}</span> <span class="muted" id="silence"></span> <button class="danger" id="stop">Stop &amp; summarize</button>`
-          : m.status === "scheduled" ? `<button class="primary" id="start">${d.recorder.meeting_id ? "Stop current &amp; " : ""}${d.join_url ? (d.recorder.meeting_id ? "join &amp; record this" : "Join &amp; record") : (d.recorder.meeting_id ? "record this" : "Start recording")}</button>` : ""}
+          : m.status === "scheduled" ? `${d.recorder.meeting_id ? `<span class="muted">Stops the current recording →</span> ` : ""}<button id="start" class="${d.join_url ? "" : "primary"}">Take notes</button>${d.join_url ? ` <button class="primary" id="startJoin">Join &amp; take notes</button>` : ""}` : ""}
       </div>
     </div>
     ${m.status === "processing" ? progressBar(m) : ""}
@@ -328,8 +331,9 @@ async function meeting(mid) {
     view.querySelectorAll(".tabs button").forEach((b) => (b.onclick = () => showSummary(b.dataset.src)));
   }
 
-  const act = (id, path) => { const b = $(id); if (b) b.onclick = () => api(`/api/meetings/${encodeURIComponent(mid)}/${path}`, { method: "POST" }).then(() => meeting(mid)).catch(alertErr); };
-  act("#start", "start"); act("#stop", "stop"); act("#reprocess", "reprocess"); act("#zoom", "zoom");
+  const act = (id, path, body) => { const b = $(id); if (b) b.onclick = () => api(`/api/meetings/${encodeURIComponent(mid)}/${path}`, { method: "POST", body }).then(() => meeting(mid)).catch(alertErr); };
+  act("#start", "start", { join: false }); act("#startJoin", "start", { join: true });
+  act("#stop", "stop"); act("#reprocess", "reprocess"); act("#zoom", "zoom");
 
   const note = $("#note");
   note.onkeydown = async (e) => {

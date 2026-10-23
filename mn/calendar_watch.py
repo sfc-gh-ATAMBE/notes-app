@@ -29,12 +29,18 @@ on run argv
   set t to item 1 of argv
   set w to item 2 of argv
   set warn to item 3 of argv
-  set startLabel to item 4 of argv
+  set hasJoin to item 4 of argv
+  if hasJoin is "1" then
+    set btns to {"Dismiss", "Take notes", "Join & take notes"}
+    set def to "Join & take notes"
+  else
+    set btns to {"Dismiss", "Take notes"}
+    set def to "Take notes"
+  end if
   try
     set r to display dialog ("Starting " & w & ":" & return & return & t & warn) with title "Meeting Notes" ¬
-      buttons {"Dismiss", "Open notes", startLabel} default button startLabel giving up after 300
+      buttons btns default button def giving up after 300
     if gave up of r then return "Dismiss"
-    if button returned of r is startLabel then return "Start recording"
     return button returned of r
   on error
     return "Dismiss"
@@ -124,22 +130,19 @@ def _prompt(ev):
     current = recorder.active
     cur = db.get_meeting(current) if current else None
     link = join_url(ev.get("location"))
-    action = "Join & record" if link else "Start recording"
-    if cur and cur["cal_uid"] != ev["uid"]:
-        warn, label = f"\n\nThis will stop recording: {cur['title']}", "Stop current & " + action.lower()
-    else:
-        warn, label = "", action
-    r = subprocess.run(["osascript", "-e", DIALOG, ev["title"], when, warn, label], capture_output=True, text=True)
+    warn = f"\n\nThis will stop recording: {cur['title']}" if cur and cur["cal_uid"] != ev["uid"] else ""
+    r = subprocess.run(["osascript", "-e", DIALOG, ev["title"], when, warn, "1" if link else "0"],
+                       capture_output=True, text=True)
     choice = r.stdout.strip()
-    if choice == "Dismiss":
+    if choice not in ("Take notes", "Join & take notes"):
         return
     mid = db.create_meeting(ev["title"], ev["start_ts"], ev["end_ts"], ev["uid"], ev["attendees"], ev["location"])
-    if choice == "Start recording":  # the dialog maps the main button to this, whatever its label
+    if choice == "Join & take notes":
         open_join(link)
-        try:
-            recorder.start(mid)
-        except Exception as e:
-            db.update_meeting(mid, error=str(e))
+    try:
+        recorder.start(mid)
+    except Exception as e:
+        db.update_meeting(mid, error=str(e))
     webbrowser.open(f"http://127.0.0.1:{cfg['port']}/#/m/{mid}")
 
 

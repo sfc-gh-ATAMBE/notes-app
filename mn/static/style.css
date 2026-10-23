@@ -58,3 +58,4 @@ textarea { min-height:70px; resize:vertical; }
 button.linkish { border:0; background:none; color:var(--accent); padding:4px 0; }
 .sugg-item { display:flex; justify-content:space-between; gap:12px; align-items:center; background:#f2f9fc; border:1px dashed var(--accent); border-radius:8px; padding:8px 12px; margin:6px 0; }
 .sugg-item .actions { display:flex; gap:6px; flex-shrink:0; }
+.actions { display:flex; gap:6px; flex-shrink:0; align-items:center; }

@@ -40,11 +40,11 @@ class NewMeeting(BaseModel):
     end_ts: float | None = None
     attendees: str = ""
     location: str = ""
-    join: bool = True  # also launch the meeting link, if the invite has one
+    join: bool = False  # also launch the meeting link, if the invite has one
 
 
 class StartOpts(BaseModel):
-    join: bool = True
+    join: bool = False
 
 
 class Note(BaseModel):
