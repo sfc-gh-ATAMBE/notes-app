@@ -162,6 +162,12 @@ class LiveSession:
         words = [w for w in whisper_words(read_pcm(t.path, w_start, w_end), self.model, w_start, t.context)
                  if w[1] > t.committed + 0.05]  # drop words already committed (overlap)
         cut = w_end - HOLD
+        if t.name == "mic":
+            # Only finalize mic text the system track has already covered, so speaker bleed into the
+            # mic can be matched against (and removed using) the system transcript at commit time.
+            sys_t = next(x for x in self.tracks if x.name == "system")
+            if sys_t.path.exists():
+                cut = min(cut, sys_t.committed + 0.5)
         final = [w for w in words if w[1] <= cut]
         rest = [w for w in words if w[1] > cut]
         if final:
