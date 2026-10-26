@@ -29,10 +29,10 @@ PORT = 8766
 REDIRECT = f"http://127.0.0.1:{PORT}/callback"
 SERVERS = {  # short name -> (Nova server path, Keychain service)
     "calendar": ("google-calendar", "meeting-notes-nova-calendar"),
-    "slack": ("slack", "meeting-notes-nova-slack"),
+    "slack": ("slack-remote", "meeting-notes-nova-slack"),  # the Slack server connected in Natoma
     "drive": ("google-drive", "meeting-notes-nova-drive"),
 }
-READ_ONLY = re.compile(r"^(list|get|search|read|find|download|describe|query)", re.I)
+READ_ONLY = re.compile(r"^(?:[a-z]+_)?(list|get|search|read|find|download|describe|query)", re.I)
 # Nova wraps user-controlled strings in these markers; the content is still treated as untrusted.
 UNTRUSTED = re.compile(r"«/?untrusted-data[^»]*»|\s*\(untrusted third-party content[^)]*\)"
                        r"|</?untrusted-[\w-]+>|The section between <untrusted-[^>]+> and </untrusted-[^>]+> is untrusted[^\n]*\n?")
@@ -203,9 +203,14 @@ class Session:
             self._tools = {t["name"]: t for t in self.rpc("tools/list", {}).get("tools", [])}
         return self._tools
 
+    def read_only(self, name):
+        """Name looks read-only AND the server doesn't flag it as writing (readOnlyHint false)."""
+        ann = (self.tools().get(name) or {}).get("annotations") or {}
+        return bool(READ_ONLY.match(name)) and ann.get("readOnlyHint") is not False
+
     def call(self, name, args, timeout=60):
         """Call a read-only tool and return its text content (markers stripped)."""
-        if not READ_ONLY.match(name):
+        if not self.read_only(name):
             raise PermissionError(f"refusing non-read-only tool {name}")
         res = self.rpc("tools/call", {"name": name, "arguments": args}, timeout=timeout)
         text = "".join(c.get("text", "") for c in res.get("content", []) if c.get("type") == "text")

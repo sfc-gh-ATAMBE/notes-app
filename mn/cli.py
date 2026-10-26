@@ -88,7 +88,7 @@ def main(argv=None):
         nova.login(a.server)
         s = nova.Session(a.server)
         names = sorted(s.tools())
-        print(f"Connected to {a.server}. Read-only tools available: {', '.join(n for n in names if nova.READ_ONLY.match(n))}")
+        print(f"Connected to {a.server}. Read-only tools available: {', '.join(n for n in names if s.read_only(n))}")
         return
 
     if a.cmd in ("calendar-login", "calendar-pull"):
