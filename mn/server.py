@@ -11,7 +11,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
-from . import calendar_nova, calendar_sync, calendar_watch, config, db, live, pipeline, summarize
+from . import calendar_nova, calendar_sync, calendar_watch, config, db, live, pipeline, prep, summarize
 
 log = logging.getLogger("mn")
 STATIC = Path(__file__).parent / "static"
@@ -155,6 +155,44 @@ def meeting(mid: str):
             "join_url": calendar_watch.join_url(m["location"])}
 
 
+class PrepEdit(BaseModel):
+    bullets: str = Field(max_length=4000)
+
+
+def _prep_event(mid):
+    """Calendar event for a meeting (from the snapshot), or None for ad-hoc meetings."""
+    m = _must(mid)
+    if not m["cal_uid"]:
+        return m, None
+    return m, prep.event(m["cal_uid"])
+
+
+@app.get("/api/meetings/{mid}/prep")
+def get_prep(mid: str):
+    m = _must(mid)
+    p = prep.get(m["cal_uid"]) if m["cal_uid"] else None
+    return {"prep": p, "available": bool(m["cal_uid"]), "signed_in": prep.signed_in()}
+
+
+@app.post("/api/meetings/{mid}/prep")
+def build_prep(mid: str, signin: bool = False):
+    """(Re)build the Background. signin=true may open the Snowflake SSO browser (user clicked)."""
+    m, ev = _prep_event(mid)
+    if not ev:
+        raise HTTPException(409, "This meeting isn't on the calendar (or is too far in the past).")
+    threading.Thread(target=prep.build, args=(ev, signin), daemon=True).start()
+    return {"started": True}
+
+
+@app.put("/api/meetings/{mid}/prep")
+def edit_prep(mid: str, body: PrepEdit):
+    m = _must(mid)
+    if not m["cal_uid"]:
+        raise HTTPException(409, "No calendar event for this meeting.")
+    prep.save_edit(m["cal_uid"], body.bullets)
+    return {"ok": True}
+
+
 def _start(mid, join=False):
     """Start recording; with join, also launch the meeting's video link (Zoom/Meet/Teams/Webex only)."""
     try:
@@ -259,11 +297,13 @@ def main():
     logging.getLogger("snowflake").setLevel(logging.WARNING)
     cfg = config.load()
     db.init()
+    prep.init()
     pipeline.recover()
     threading.Thread(target=pipeline.worker, daemon=True).start()
     threading.Thread(target=pipeline.recorder.monitor, daemon=True).start()
     threading.Thread(target=calendar_watch.watch, daemon=True).start()
     threading.Thread(target=calendar_nova.watch, daemon=True).start()
+    threading.Thread(target=prep.watch, daemon=True).start()
     log.info("Meeting Notes on http://127.0.0.1:%s", cfg["port"])
     uvicorn.run(app, host="127.0.0.1", port=cfg["port"], log_level="warning")
     pipeline.recorder.shutdown()

@@ -70,3 +70,9 @@ button.linkish { border:0; background:none; color:var(--accent); padding:4px 0; 
 .rt:focus { border-color:var(--accent); }
 .rt:empty::before { content:attr(data-placeholder); color:var(--muted); }
 .rt a, .notes a, .md a { color:#1b6f8f; }
+
+/* Background (meeting prep) block: one bullet per line, editable in place */
+.prep-list { min-height: 1.4em; }
+.prep-list > div { position: relative; padding-left: 14px; margin: 3px 0; }
+.prep-list > div::before { content: "•"; position: absolute; left: 2px; color: var(--muted, #888); }
+#prepCard details ul { margin: 6px 0 0; padding-left: 18px; }

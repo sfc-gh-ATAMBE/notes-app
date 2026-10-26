@@ -413,6 +413,51 @@ async function home() {
 
 function alertErr(e) { alert(e.message); }
 
+// Background block: prep bullets built before the meeting. Editable in place (saved on blur); each line is
+// one bullet. Rebuilding keeps the user's edits server-side.
+const PREP_STATUS = { building: "gathering context…", ready: "", empty: "no prior context found",
+  needs_signin: "context gathered; sign in to Snowflake to write it up", error: "couldn't prepare" };
+async function loadPrep(mid, poll = 0) {
+  const card = $("#prepCard");
+  if (!card) return;
+  const base = `/api/meetings/${encodeURIComponent(mid)}/prep`;
+  let d;
+  try { d = await api(base); } catch (e) { return; }
+  if (!document.body.contains(card)) return;  // navigated away
+  const p = d.prep, status = p ? p.status : "none";
+  const editing = document.activeElement && document.activeElement.id === "prepText";
+  if (editing) return;
+  $("#prepStatus").textContent = p ? (PREP_STATUS[status] ?? status) + (p.error ? ` (${p.error})` : "")
+    : "prepared ~15 min before the meeting";
+  const lines = (p && p.bullets ? p.bullets.split("\n") : []).map((l) => l.replace(/^\s*[-*]\s+/, "")).filter(Boolean);
+  const srcs = p ? p.sources : [];
+  const srcName = { meeting: "Past meeting", slack: "Slack", drive: "Drive" };
+  const btn = status === "needs_signin" || (!d.signed_in && status !== "building")
+    ? `<button id="prepGo" data-signin="1">Sign in to prepare</button>`
+    : status === "building" ? "" : `<button id="prepGo">${p ? "Refresh" : "Prepare now"}</button>`;
+  $("#prepBody").innerHTML = `
+    ${lines.length || (p && p.status === "ready") ? `<div id="prepText" class="rt prep-list" contenteditable="true" role="textbox" aria-multiline="true"
+      data-placeholder="Add background bullets, one per line">${lines.map((l) => `<div>${rich(l)}</div>`).join("")}</div>` : ""}
+    <div class="row" style="margin-top:6px">
+      ${srcs.length ? `<details class="muted"><summary>${srcs.length} source${srcs.length > 1 ? "s" : ""}</summary><ul>${srcs.map((s) =>
+        `<li>${esc(srcName[s.source] || s.source)}: ${s.url && (SAFE_URL.test(s.url) || s.url.startsWith("#/"))
+          ? `<a href="${esc(s.url)}" ${s.url.startsWith("#") ? "" : 'target="_blank" rel="noopener noreferrer"'}>${esc(s.title)}</a>` : esc(s.title)}</li>`).join("")}</ul></details>` : "<span></span>"}
+      <span>${btn}</span>
+    </div>`;
+  const t = $("#prepText");
+  if (t) t.onblur = () => {
+    const text = domToRich(t).split("\n").map((l) => l.trim()).filter(Boolean).map((l) => "- " + l).join("\n");
+    if (text !== (p && p.bullets || "")) api(base, { method: "PUT", body: { bullets: text } }).catch(alertErr);
+  };
+  const go = $("#prepGo");
+  if (go) go.onclick = () => {
+    go.disabled = true;
+    api(`${base}?signin=${go.dataset.signin ? "true" : "false"}`, { method: "POST" })
+      .then(() => setTimeout(() => loadPrep(mid, 1), 1500)).catch((e) => { go.disabled = false; alertErr(e); });
+  };
+  if (status === "building" && poll < 120) setTimeout(() => loadPrep(mid, poll + 1), 3000);
+}
+
 // ---------------------------------------------------------------- meeting
 const segHtml = (s) => `<div class="seg ${s.mentions_me ? "me-mention" : ""}" data-start="${s.start_s}"><span class="ts" data-ts="${fmtTs(s.start_s)}">${fmtTs(s.start_s)}</span><span class="spk">${esc(s.speaker)}:</span>${esc(s.text)}</div>`;
 
@@ -464,6 +509,7 @@ async function meeting(mid) {
     ${m.error ? `<div class="card err">${esc(m.error)}</div>` : ""}
     <div class="grid" style="margin-top:16px">
       <div>
+        ${m.cal_uid ? `<div class="card" id="prepCard"><div class="row"><strong>Background</strong><span class="muted" id="prepStatus">…</span></div><div id="prepBody"></div></div>` : ""}
         <div class="card">
           <div class="row"><strong>My notes</strong><span class="muted">timestamped to the recording</span></div>
           <ul class="notes">${noteItems(d.notes)}</ul>
@@ -505,6 +551,7 @@ async function meeting(mid) {
   const act = (id, path, body) => { const b = $(id); if (b) b.onclick = () => api(`/api/meetings/${encodeURIComponent(mid)}/${path}`, { method: "POST", body }).then(() => meeting(mid)).catch(alertErr); };
   act("#start", "start", { join: false }); act("#startJoin", "start", { join: true });
   act("#stop", "stop"); act("#reprocess", "reprocess"); act("#zoom", "zoom");
+  if (m.cal_uid) loadPrep(mid);
 
   const note = $("#note");
   const noteText = () => domToRich(note).replace(/\n{3,}/g, "\n\n").trim();
