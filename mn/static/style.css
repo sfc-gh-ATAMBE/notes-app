@@ -25,7 +25,7 @@ button:disabled { opacity:.5; cursor:default; }
 @media (max-width: 900px) { .grid { grid-template-columns: 1fr; } }
 textarea, input.text { width:100%; font:inherit; padding:8px; border:1px solid var(--line); border-radius:8px; }
 textarea { min-height:70px; resize:vertical; }
-#note { min-height:120px; height:300px; }
+#note.rt { min-height:120px; height:300px; }
 .notes li, .seg { margin:4px 0; }
 .ts { font-family: ui-monospace, Menlo, monospace; font-size:12px; color:var(--accent); cursor:pointer; margin-right:6px; }
 .seg .spk { font-weight:600; margin-right:4px; }
@@ -61,3 +61,12 @@ button.linkish { border:0; background:none; color:var(--accent); padding:4px 0; 
 .sugg-item { display:flex; justify-content:space-between; gap:12px; align-items:center; background:#f2f9fc; border:1px dashed var(--accent); border-radius:8px; padding:8px 12px; margin:6px 0; }
 .sugg-item .actions { display:flex; gap:6px; flex-shrink:0; }
 .actions { display:flex; gap:6px; flex-shrink:0; align-items:center; }
+
+/* Rich-text note editor */
+.rt-bar { display:flex; gap:4px; align-items:center; margin:8px 0 4px; }
+.rt-bar button { padding:2px 9px; font-size:13px; }
+.rt-bar .muted { margin-left:auto; font-size:12px; }
+.rt { border:1px solid var(--line); border-radius:8px; padding:8px 10px; background:#fff; overflow:auto; resize:vertical; white-space:pre-wrap; outline:none; }
+.rt:focus { border-color:var(--accent); }
+.rt:empty::before { content:attr(data-placeholder); color:var(--muted); }
+.rt a, .notes a, .md a { color:#1b6f8f; }

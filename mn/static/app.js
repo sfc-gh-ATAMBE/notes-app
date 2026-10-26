@@ -21,15 +21,54 @@ async function api(path, opts = {}) {
   return data;
 }
 
+// Rich inline text stored as a markdown subset: **bold**, *italic*, ++underline++, [text](url).
+// Escape first, then apply rules; links must be http(s) or mailto, and open in a new tab.
+const SAFE_URL = /^(https?:\/\/|mailto:)/i;
+function rich(t) {
+  const links = [];
+  t = String(t || "").replace(/\[([^\]\n]+)\]\(([^)\s]+)\)/g, (m, text, url) => {
+    if (!SAFE_URL.test(url)) return m;
+    links.push([text, url]);
+    return `\u0000${links.length - 1}\u0000`;
+  });
+  t = esc(t)
+    .replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>")
+    .replace(/\+\+(.+?)\+\+/g, "<u>$1</u>")
+    .replace(/(^|[^*\w])\*(?!\s)([^*\n]+?)\*(?!\w)/g, "$1<em>$2</em>")
+    .replace(/(^|[\s(])(https?:\/\/[^\s<]+[^\s<.,;:!?)'"])/g, (m, pre, url) => `${pre}<a href="${url}" target="_blank" rel="noopener noreferrer">${url}</a>`);
+  return t.replace(/\u0000(\d+)\u0000/g, (m, i) => {
+    const [text, url] = links[+i];
+    return `<a href="${esc(url)}" target="_blank" rel="noopener noreferrer">${rich(text)}</a>`;
+  });
+}
+
+// Editor DOM -> the markdown subset above (anything else is reduced to plain text).
+function domToRich(node) {
+  let out = "";
+  for (const n of node.childNodes) {
+    if (n.nodeType === Node.TEXT_NODE) { out += n.textContent.replace(/\u00a0/g, " "); continue; }
+    if (n.nodeType !== Node.ELEMENT_NODE) continue;
+    const tag = n.tagName, inner = domToRich(n);
+    const bold = tag === "B" || tag === "STRONG" || /font-weight:\s*(bold|[6-9]00)/.test(n.getAttribute("style") || "");
+    if (tag === "BR") out += "\n";
+    else if (tag === "A" && SAFE_URL.test(n.getAttribute("href") || "")) out += inner === n.getAttribute("href") ? inner : `[${inner}](${n.getAttribute("href")})`;
+    else if (bold) out += inner.trim() ? `**${inner}**` : inner;
+    else if (tag === "I" || tag === "EM") out += inner.trim() ? `*${inner}*` : inner;
+    else if (tag === "U") out += inner.trim() ? `++${inner}++` : inner;
+    else if (tag === "DIV" || tag === "P") out += (out && !out.endsWith("\n") ? "\n" : "") + inner;
+    else out += inner;
+  }
+  return out;
+}
+
 // Minimal, safe markdown: escape first, then add a few formatting rules.
 function md(src, names) {
   const nameRx = names && names.length ? new RegExp(`\\b(${names.map((n) => n.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|")})\\b`, "gi") : null;
   const inline = (t) => {
-    t = esc(t)
-      .replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>")
+    t = rich(t)
       .replace(/`([^`]+)`/g, "<code>$1</code>")
       .replace(/\((\d{1,2}:\d{2}(?::\d{2})?)\)/g, (m, ts) => `(<span class="ts" data-ts="${ts}">${ts}</span>)`);
-    return nameRx ? t.replace(nameRx, "<mark>$1</mark>") : t;
+    return nameRx ? t.replace(/(<[^>]+>)|([^<]+)/g, (m, tag, txt) => tag || txt.replace(nameRx, "<mark>$1</mark>")) : t;
   };
   let html = "", inList = false;
   for (const line of String(src || "").split("\n")) {
@@ -47,6 +86,9 @@ function md(src, names) {
   }
   return html + (inList ? "</ul>" : "");
 }
+
+// True while the user is editing text anywhere on the page (don't re-render under them).
+const typing = () => { const a = document.activeElement; return !!a && (a.tagName === "TEXTAREA" || a.tagName === "INPUT" || a.isContentEditable); };
 
 const tsToSec = (ts) => ts.split(":").map(Number).reduce((a, b) => a * 60 + b, 0);
 
@@ -304,7 +346,7 @@ async function todoLoad() {
 window.addEventListener("keydown", (e) => {
   if ((e.metaKey || e.ctrlKey) && e.key === "s" && todo.loaded) { e.preventDefault(); todoSave(); }
 });
-const noteItems = (notes) => notes.map((n) => `<li><span class="ts" data-ts="${fmtTs(n.offset_s)}">${fmtTs(n.offset_s)}</span>${esc(n.text)}</li>`).join("");
+const noteItems = (notes) => notes.map((n) => `<li><span class="ts" data-ts="${fmtTs(n.offset_s)}">${fmtTs(n.offset_s)}</span>${rich(n.text).replace(/\n/g, "<br>")}</li>`).join("");
 
 // Another tab changed something: refresh just that part, never the box you're typing in.
 if (tabs) tabs.onmessage = async ({ data: msg }) => {
@@ -425,7 +467,14 @@ async function meeting(mid) {
         <div class="card">
           <div class="row"><strong>My notes</strong><span class="muted">timestamped to the recording</span></div>
           <ul class="notes">${noteItems(d.notes)}</ul>
-          <textarea id="note" placeholder="Type a note, ⌘↩ to add"></textarea>
+          <div class="rt-bar" id="noteBar">
+            <button type="button" data-cmd="bold" title="Bold (⌘B)"><b>B</b></button>
+            <button type="button" data-cmd="italic" title="Italic (⌘I)"><i>I</i></button>
+            <button type="button" data-cmd="underline" title="Underline (⌘U)"><u>U</u></button>
+            <button type="button" data-cmd="link" title="Link (⌘K)">Link</button>
+            <span class="muted">⌘↩ to add</span>
+          </div>
+          <div id="note" class="rt" contenteditable="true" role="textbox" aria-multiline="true" data-placeholder="Type a note, ⌘↩ to add"></div>
         </div>
         ${sources.length ? `<div class="card">
           <div class="row tabs"><strong>Summary</strong><span>${sources.map((s) => `<button data-src="${esc(s)}">${esc(s === "zoom_native" ? "Zoom AI" : s)}</button>`).join(" ")}</span></div>
@@ -458,16 +507,36 @@ async function meeting(mid) {
   act("#stop", "stop"); act("#reprocess", "reprocess"); act("#zoom", "zoom");
 
   const note = $("#note");
+  const noteText = () => domToRich(note).replace(/\n{3,}/g, "\n\n").trim();
+  const saveDraft = () => sessionStorage.setItem("draft:" + mid, noteText());
+  const addLink = () => {
+    const sel = window.getSelection();
+    const url = prompt("Link URL (https://…)", "https://");
+    if (!url || !SAFE_URL.test(url.trim())) return;
+    note.focus();
+    if (sel && !sel.isCollapsed && note.contains(sel.anchorNode)) document.execCommand("createLink", false, url.trim());
+    else document.execCommand("insertHTML", false, `<a href="${esc(url.trim())}">${esc(url.trim())}</a>&nbsp;`);
+    saveDraft();
+  };
+  view.querySelectorAll("#noteBar [data-cmd]").forEach((b) => {
+    b.onmousedown = (e) => e.preventDefault();  // keep the text selection in the editor
+    b.onclick = () => { if (b.dataset.cmd === "link") addLink(); else { note.focus(); document.execCommand(b.dataset.cmd); saveDraft(); } };
+  });
   note.onkeydown = async (e) => {
-    if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && note.value.trim()) {
-      await api(`/api/meetings/${encodeURIComponent(mid)}/notes`, { method: "POST", body: { text: note.value } }).catch(alertErr);
+    const mod = e.metaKey || e.ctrlKey;
+    if (mod && e.key.toLowerCase() === "k") { e.preventDefault(); return addLink(); }
+    if (e.key === "Enter" && mod && noteText()) {
+      e.preventDefault();
+      await api(`/api/meetings/${encodeURIComponent(mid)}/notes`, { method: "POST", body: { text: noteText() } }).catch(alertErr);
       sessionStorage.removeItem("draft:" + mid);
       announce({ type: "notes", mid });
       meeting(mid).then(() => $("#note").focus());
     }
   };
-  note.value = sessionStorage.getItem("draft:" + mid) || "";
-  note.oninput = () => sessionStorage.setItem("draft:" + mid, note.value);
+  // Paste as plain text (URLs become links when rendered) so foreign styles never get in.
+  note.onpaste = (e) => { e.preventDefault(); document.execCommand("insertText", false, e.clipboardData.getData("text/plain")); };
+  note.innerHTML = rich(sessionStorage.getItem("draft:" + mid) || "").replace(/\n/g, "<br>");
+  note.oninput = saveDraft;
   // Keep the notes box at whatever height the user dragged it to, across re-renders.
   const savedH = localStorage.getItem("noteHeight");
   if (savedH) note.style.height = savedH;
@@ -505,7 +574,7 @@ async function meeting(mid) {
     }, 1000);
   }
   // Keep refreshing while processing, unless the user is typing.
-  if (m.status === "processing") timer = setTimeout(() => { if (document.activeElement?.tagName !== "TEXTAREA" && document.activeElement?.tagName !== "INPUT") meeting(mid); else timer = setTimeout(() => meeting(mid), 5000); }, 5000);
+  if (m.status === "processing") timer = setTimeout(() => { if (!typing()) meeting(mid); else timer = setTimeout(() => meeting(mid), 5000); }, 5000);
 }
 
 // Click any timestamp to jump to that point in the transcript.
