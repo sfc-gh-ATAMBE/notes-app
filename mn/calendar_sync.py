@@ -29,6 +29,17 @@ def _clean(s, n):
     return " ".join(str(s or "").split())[:n]
 
 
+def _people(raw):
+    out = []
+    for p in (raw or [])[:60]:
+        if isinstance(p, dict) and p.get("email"):
+            out.append({"email": _clean(p["email"], 200).lower(), "name": _clean(p.get("name"), 120),
+                        "optional": bool(p.get("optional")), "organizer": bool(p.get("organizer")),
+                        "resource": bool(p.get("resource")), "self": bool(p.get("self")),
+                        "response": _clean(p.get("response"), 20)})
+    return out
+
+
 def normalize(raw):
     """Validate the automation's JSON and convert it to the watcher's event format."""
     if not isinstance(raw, dict) or raw.get("ok") is not True or not isinstance(raw.get("events"), list):
@@ -56,6 +67,11 @@ def normalize(raw):
             "location": _clean(e.get("location"), 300),
             # accepted | tentative | needsAction | "" (no attendee list, e.g. my own event)
             "my_response": _clean(e.get("my_response"), 20),
+            # For meeting prep (all untrusted calendar data):
+            "people": _people(e.get("people")),
+            "organizer_email": _clean(e.get("organizer_email"), 200).lower(),
+            "series_id": _clean(e.get("series_id"), 200),
+            "agenda": _clean(e.get("agenda"), 1000),
         })
     out.sort(key=lambda x: x["start_ts"])
     return out

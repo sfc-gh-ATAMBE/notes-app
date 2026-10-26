@@ -71,14 +71,25 @@ def main(argv=None):
     sub.add_parser("uninstall")
     ci = sub.add_parser("calendar-import", help="import the calendar snapshot written by the CoCo automation")
     ci.add_argument("file", nargs="?", help="JSON file (default ~/MeetingNotes/calendar.incoming.json)")
-    sub.add_parser("calendar-login", help="one-time browser sign-in for direct Google Calendar access (Nova)")
+    sub.add_parser("calendar-login", help="alias for: mn connect calendar")
     sub.add_parser("calendar-pull", help="fetch the calendar from Nova now")
+    cn = sub.add_parser("connect", help="one-time browser sign-in to a Nova server (read-only access)")
+    cn.add_argument("server", choices=["calendar", "slack", "drive"])
     a = p.parse_args(argv)
     if a.cmd == "install":
         return install()
     if a.cmd == "uninstall":
         return uninstall()
     db.init()
+
+    if a.cmd == "connect":
+        from . import nova
+        print(f"Opening your browser to connect {a.server}...")
+        nova.login(a.server)
+        s = nova.Session(a.server)
+        names = sorted(s.tools())
+        print(f"Connected to {a.server}. Read-only tools available: {', '.join(n for n in names if nova.READ_ONLY.match(n))}")
+        return
 
     if a.cmd in ("calendar-login", "calendar-pull"):
         from . import calendar_nova
