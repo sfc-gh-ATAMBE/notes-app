@@ -32,8 +32,19 @@ DESKTOP_APP = "Cortex Code"
 PULL_EVERY = 600       # seconds between regular pulls
 TICK = 30              # loop granularity; a much longer gap between ticks means we slept
 STALE = 20 * 60        # on wake, ask for a fresh cloud run if the cloud file is older than this
+AUTH_BACKOFF = 6 * 3600  # after a failed (browser) login, leave Snowflake alone this long
 
 _lock = threading.Lock()
+_auth_failed_at = 0.0
+
+
+def _auth_error(e):
+    s = str(e)
+    return "SAML" in s or "Browser action" in s or "authenticat" in s.lower()
+
+
+def _cloud_allowed():
+    return time.time() - _auth_failed_at > AUTH_BACKOFF
 
 
 def _cortex():
@@ -72,7 +83,10 @@ def pull():
 
 
 def _on_wake():
+    global _auth_failed_at
     try:
+        if not _cloud_allowed():
+            raise RuntimeError("skipped: Snowflake login failed recently")
         modified = remote_modified()
         if modified is None or time.time() - modified > STALE:
             # Don't wait for the run; the next pull picks up its output.
@@ -80,6 +94,8 @@ def _on_wake():
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             log.info("woke with stale cloud calendar; started a cloud run")
     except Exception as e:
+        if _auth_error(e):
+            _auth_failed_at = time.time()
         log.warning("wake: cloud check failed: %s", e)
     if subprocess.run(["pgrep", "-qf", f"/Contents/MacOS/{DESKTOP_APP}"]).returncode != 0:
         subprocess.run(["open", "-g", "-a", DESKTOP_APP])  # catches up missed Desktop runs
@@ -87,6 +103,7 @@ def _on_wake():
 
 
 def watch():
+    global _auth_failed_at
     last_tick = time.time()
     next_pull = 0.0
     while True:
@@ -96,10 +113,12 @@ def watch():
         if woke:
             _on_wake()
             next_pull = now + 90  # give the cloud run time to finish, then pull
-        if now >= next_pull:
+        if now >= next_pull and _cloud_allowed():
             try:
                 log.info("calendar cloud pull: %s", pull())
             except Exception as e:
+                if _auth_error(e):
+                    _auth_failed_at = time.time()
                 log.warning("calendar cloud pull failed: %s", e)
             next_pull = now + PULL_EVERY
         time.sleep(TICK)
