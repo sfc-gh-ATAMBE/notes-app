@@ -146,6 +146,13 @@ def _prompt(ev):
     webbrowser.open(f"http://127.0.0.1:{cfg['port']}/#/m/{mid}")
 
 
+def _accepted(ev):
+    """Popups only for invites I accepted. Events without an attendee list (my own blocks) count;
+    tentative and not-yet-answered invites don't. Events from the legacy ICS feed have no response
+    field and keep the old behavior."""
+    return ev.get("my_response", "accepted").lower() in ("accepted", "")
+
+
 def watch():
     while True:
         cfg = config.load()
@@ -156,7 +163,7 @@ def watch():
                 # laptop mid-meeting still prompts; skip events that already have notes.
                 lead = ev["start_ts"] - now
                 if (ev["uid"] in _reminded or lead > cfg["remind_minutes_before"] * 60
-                        or now >= ev["end_ts"] or db.has_cal_meeting(ev["uid"])):
+                        or now >= ev["end_ts"] or not _accepted(ev) or db.has_cal_meeting(ev["uid"])):
                     continue
                 _reminded.add(ev["uid"])
                 threading.Thread(target=_prompt, args=(ev,), daemon=True).start()

@@ -54,6 +54,8 @@ def normalize(raw):
             "end_ts": max(end, start + 60),
             "attendees": ", ".join(_clean(a, 120) for a in attendees[:40]),
             "location": _clean(e.get("location"), 300),
+            # accepted | tentative | needsAction | "" (no attendee list, e.g. my own event)
+            "my_response": _clean(e.get("my_response"), 20),
         })
     out.sort(key=lambda x: x["start_ts"])
     return out
