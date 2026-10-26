@@ -94,6 +94,7 @@ class TrackState:
         self.committed = committed   # clock seconds up to which text is final
         self.provisional = []        # segments past the committed point
         self.context = ""            # recent committed text, used as the Whisper prompt
+        self.stuck = 0               # consecutive passes that didn't advance despite a backlog
 
 
 class LiveSession:
@@ -166,20 +167,38 @@ class LiveSession:
             # Only finalize mic text the system track has already covered, so speaker bleed into the
             # mic can be matched against (and removed using) the system transcript at commit time.
             sys_t = next(x for x in self.tracks if x.name == "system")
-            if sys_t.path.exists():
+            # ...unless the system track has fallen well behind, so the mic can never be frozen by it.
+            if sys_t.path.exists() and pcm_seconds(sys_t.path) - sys_t.committed < 2 * MAX_WINDOW:
                 cut = min(cut, sys_t.committed + 0.5)
         final = [w for w in words if w[1] <= cut]
         rest = [w for w in words if w[1] > cut]
+        full = w_end - t.committed >= MAX_WINDOW - 0.5  # window couldn't have grown any further
         if final:
             new_committed = final[-1][1]
         elif not words:
             new_committed = cut  # nothing said in the stable part: advance
+        elif full:
+            # Every word landed in the held-back tail of a full window (e.g. long silence then speech).
+            # Re-reading the same window would give the same result forever, so jump to the speech.
+            new_committed = min(cut, max(t.committed + 1.0, words[0][0] - 0.2))
+            log.warning("live: %s window full with no stable words at %.1fs; advancing to %.1fs",
+                        t.name, t.committed, new_committed)
+            rest = []  # those words get re-transcribed from the new window
         else:
             new_committed = t.committed  # only provisional speech so far
         segs = group(final, t.speaker)
         if segs:
             t.context = (t.context + " " + " ".join(s["text"] for s in segs))[-600:]
             self._commit(t, segs)
+        # Last-resort guard: whatever the cause, never sit on the same spot while audio piles up.
+        if new_committed <= t.committed and avail - t.committed > MAX_WINDOW:
+            t.stuck += 1
+            if t.stuck >= 6:
+                log.warning("live: %s stuck at %.1fs (%.0fs behind); forcing ahead", t.name, t.committed,
+                            avail - t.committed)
+                new_committed, rest = cut, []
+        if new_committed > t.committed:
+            t.stuck = 0
         t.committed = max(t.committed, new_committed)
         t.provisional = group(rest, t.speaker)
         self._save_state()
