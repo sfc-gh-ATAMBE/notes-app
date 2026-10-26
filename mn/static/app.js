@@ -11,6 +11,8 @@ const fmtTs = (sec) => {
   return h ? `${h}:${p(m)}:${p(s)}` : `${p(m)}:${p(s)}`;
 };
 const fmtDate = (ts) => (ts ? new Date(ts * 1000).toLocaleString([], { weekday: "short", month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }) : "");
+// Bright primary only for meetings starting within 2 h or that started under 1 h ago; later ones are muted.
+const startCls = (ts) => { const d = (ts || 0) - Date.now() / 1000; return d <= 7200 && d >= -3600 ? "primary" : "primary later"; };
 
 async function api(path, opts = {}) {
   const r = await fetch(path, { headers: { "Content-Type": "application/json" }, ...opts, body: opts.body ? JSON.stringify(opts.body) : undefined });
@@ -329,14 +331,17 @@ async function home() {
   todoLoad().catch(() => {});
   const s = await api("/api/state");
   $("#recBadge").classList.toggle("hidden", !s.recording);
-  const up = s.upcoming.map((e) => `
+  const up = s.upcoming.map((e) => {
+    const cls = startCls(e.start_ts);
+    return `
     <div class="card row">
       <div><div>${esc(e.title)}</div><div class="muted">${esc(fmtDate(e.start_ts))}${e.location ? " · " + esc(e.location) : ""}</div></div>
       <div class="actions">
-        <button data-ev='${esc(JSON.stringify(e))}' data-join="0" class="${e.join_url ? "" : "primary"}">Take notes</button>
-        ${e.join_url ? `<button class="primary" data-ev='${esc(JSON.stringify(e))}' data-join="1">Join &amp; take notes</button>` : ""}
+        <button data-ev='${esc(JSON.stringify(e))}' data-join="0" class="${e.join_url ? "" : cls}">Take notes</button>
+        ${e.join_url ? `<button class="${cls}" data-ev='${esc(JSON.stringify(e))}' data-join="1">Join &amp; take notes</button>` : ""}
       </div>
-    </div>`).join("");
+    </div>`;
+  }).join("");
   const past = s.meetings.map((m) => `
     <a href="#/m/${esc(m.id)}"><div class="card row">
       <div><div>${esc(m.title)}</div><div class="muted">${esc(fmtDate(m.rec_started_at || m.start_ts))}${m.transcript_source ? " · " + esc(m.transcript_source) + " transcript" : ""}</div></div>
@@ -383,7 +388,7 @@ async function meeting(mid) {
       <div>
         <span class="pill ${esc(m.status)}">${esc(m.status)}</span>
         ${d.recording ? `<span class="rec" id="clock">● ${fmtTs(elapsed)}</span> <span class="muted" id="silence"></span> <button class="danger" id="stop">Stop &amp; summarize</button>`
-          : m.status === "scheduled" ? `${d.recorder.meeting_id ? `<span class="muted">Stops the current recording →</span> ` : ""}<button id="start" class="${d.join_url ? "" : "primary"}">Take notes</button>${d.join_url ? ` <button class="primary" id="startJoin">Join &amp; take notes</button>` : ""}` : ""}
+          : m.status === "scheduled" ? `${d.recorder.meeting_id ? `<span class="muted">Stops the current recording →</span> ` : ""}<button id="start" class="${d.join_url ? "" : startCls(m.start_ts)}">Take notes</button>${d.join_url ? ` <button class="${startCls(m.start_ts)}" id="startJoin">Join &amp; take notes</button>` : ""}` : ""}
       </div>
     </div>
     ${m.status === "processing" ? progressBar(m) : ""}

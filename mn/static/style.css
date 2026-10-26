@@ -12,6 +12,7 @@ h2 { font-size:17px; margin:24px 0 8px; }
 .muted { color:var(--muted); font-size:13px; }
 button { font:inherit; border:1px solid var(--line); background:#fff; padding:6px 14px; border-radius:8px; cursor:pointer; }
 button.primary { background:var(--accent); border-color:var(--accent); color:#fff; }
+button.primary.later { background:#d4eef9; border-color:#b7e3f5; color:#1b6f8f; }
 button.danger { background:var(--red); border-color:var(--red); color:#fff; }
 button:disabled { opacity:.5; cursor:default; }
 .rec { color:var(--red); font-weight:600; }
