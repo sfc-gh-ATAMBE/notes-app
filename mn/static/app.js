@@ -417,13 +417,14 @@ function alertErr(e) { alert(e.message); }
 // one bullet. Rebuilding keeps the user's edits server-side.
 const PREP_STATUS = { building: "gathering context…", ready: "", empty: "no prior context found",
   needs_signin: "context gathered; sign in to Snowflake to write it up", error: "couldn't prepare" };
-async function loadPrep(mid, poll = 0) {
+async function loadPrep(mid, poll = 0, startTs = 0) {
   const card = $("#prepCard");
   if (!card) return;
   const base = `/api/meetings/${encodeURIComponent(mid)}/prep`;
   let d;
   try { d = await api(base); } catch (e) { return; }
   if (!document.body.contains(card)) return;  // navigated away
+  if (!d.prep && startTs && startTs * 1000 < Date.now()) { card.remove(); return; }  // past meeting, never prepared
   const p = d.prep, status = p ? p.status : "none";
   const editing = document.activeElement && document.activeElement.id === "prepText";
   if (editing) return;
@@ -453,9 +454,9 @@ async function loadPrep(mid, poll = 0) {
   if (go) go.onclick = () => {
     go.disabled = true;
     api(`${base}?signin=${go.dataset.signin ? "true" : "false"}`, { method: "POST" })
-      .then(() => setTimeout(() => loadPrep(mid, 1), 1500)).catch((e) => { go.disabled = false; alertErr(e); });
+      .then(() => setTimeout(() => loadPrep(mid, 1, startTs), 1500)).catch((e) => { go.disabled = false; alertErr(e); });
   };
-  if (status === "building" && poll < 120) setTimeout(() => loadPrep(mid, poll + 1), 3000);
+  if (status === "building" && poll < 120) setTimeout(() => loadPrep(mid, poll + 1, startTs), 3000);
 }
 
 // ---------------------------------------------------------------- meeting
@@ -551,7 +552,7 @@ async function meeting(mid) {
   const act = (id, path, body) => { const b = $(id); if (b) b.onclick = () => api(`/api/meetings/${encodeURIComponent(mid)}/${path}`, { method: "POST", body }).then(() => meeting(mid)).catch(alertErr); };
   act("#start", "start", { join: false }); act("#startJoin", "start", { join: true });
   act("#stop", "stop"); act("#reprocess", "reprocess"); act("#zoom", "zoom");
-  if (m.cal_uid) loadPrep(mid);
+  if (m.cal_uid) loadPrep(mid, 0, m.start_ts);
 
   const note = $("#note");
   const noteText = () => domToRich(note).replace(/\n{3,}/g, "\n\n").trim();
