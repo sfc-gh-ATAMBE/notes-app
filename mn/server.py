@@ -9,7 +9,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
 
-from . import calendar_cloud, calendar_sync, calendar_watch, config, db, pipeline, summarize
+from . import calendar_nova, calendar_sync, calendar_watch, config, db, pipeline, summarize
 
 log = logging.getLogger("mn")
 STATIC = Path(__file__).parent / "static"
@@ -93,7 +93,7 @@ def state():
         events = calendar_watch.upcoming()
         cal_error = None
         if not config.load()["ics_url"] and not calendar_sync.SNAPSHOT.exists():
-            cal_error = "Calendar not synced yet: the hourly CoCo Desktop automation \"Meeting Notes calendar sync\" hasn't run."
+            cal_error = "Calendar not connected yet: run `mn calendar-login` once."
     except Exception as e:
         events, cal_error = [], f"Calendar fetch failed: {e}"
     return {"recording": pipeline.recorder.active, "recorder": pipeline.recorder.status(), "upcoming": events,
@@ -227,7 +227,7 @@ def main():
     threading.Thread(target=pipeline.worker, daemon=True).start()
     threading.Thread(target=pipeline.recorder.monitor, daemon=True).start()
     threading.Thread(target=calendar_watch.watch, daemon=True).start()
-    threading.Thread(target=calendar_cloud.watch, daemon=True).start()
+    threading.Thread(target=calendar_nova.watch, daemon=True).start()
     log.info("Meeting Notes on http://127.0.0.1:%s", cfg["port"])
     uvicorn.run(app, host="127.0.0.1", port=cfg["port"], log_level="warning")
     pipeline.recorder.shutdown()

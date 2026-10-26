@@ -71,12 +71,22 @@ def main(argv=None):
     sub.add_parser("uninstall")
     ci = sub.add_parser("calendar-import", help="import the calendar snapshot written by the CoCo automation")
     ci.add_argument("file", nargs="?", help="JSON file (default ~/MeetingNotes/calendar.incoming.json)")
+    sub.add_parser("calendar-login", help="one-time browser sign-in for direct Google Calendar access (Nova)")
+    sub.add_parser("calendar-pull", help="fetch the calendar from Nova now")
     a = p.parse_args(argv)
     if a.cmd == "install":
         return install()
     if a.cmd == "uninstall":
         return uninstall()
     db.init()
+
+    if a.cmd in ("calendar-login", "calendar-pull"):
+        from . import calendar_nova
+        if a.cmd == "calendar-login":
+            print("Opening your browser to connect Google Calendar...")
+            calendar_nova.login()
+        print(calendar_nova.pull())
+        return
 
     if a.cmd == "calendar-import":
         from . import calendar_sync
