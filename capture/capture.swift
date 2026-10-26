@@ -6,6 +6,8 @@
 //   recording start) is appended to <out_dir>/chunks.jsonl.
 //   Prints one JSON line per second to stdout with a speech score per track:
 //     {"t":12,"mic":0.42,"sys":0.0,"mic_db":-38.1,"sys_db":-71.0,"mic_var":6.2,"sys_var":0.4}
+//   Also appends a live 16 kHz mono 16-bit PCM stream per track to <out_dir>/<track>.live.pcm for
+//   live transcription. Byte offset / 32000 = seconds since recording start (gaps are zero-padded).
 // Stops cleanly on SIGINT/SIGTERM.
 
 import AVFoundation
@@ -73,6 +75,43 @@ final class ChunkedTrack {
         closeCurrent()
         finishing.notify(queue: .main, execute: done)
     }
+}
+
+/// Live 16 kHz mono PCM for one track, aligned to the shared recording clock.
+final class LivePCM {
+    static let rate = 16000.0
+    let handle: FileHandle?
+    var written = 0              // samples written so far (== position on the clock)
+    var phase = 0.0, sum: Float = 0, n: Float = 0
+
+    init(name: String) {
+        let url = outDir.appendingPathComponent("\(name).live.pcm")
+        if !FileManager.default.fileExists(atPath: url.path) { FileManager.default.createFile(atPath: url.path, contents: nil) }
+        handle = try? FileHandle(forWritingTo: url)
+        handle?.seekToEndOfFile()
+    }
+
+    func append(_ samples: UnsafeBufferPointer<Float>, rate: Float, pts: CMTime) {
+        guard let h = handle, let origin = recordingStart else { return }
+        var out: [Int16] = []
+        // Pad silence if the track skipped ahead (e.g. nothing was playing), so time stays aligned.
+        let expected = Int(CMTimeGetSeconds(CMTimeSubtract(pts, origin)) * LivePCM.rate)
+        if expected > written + 1600 { out.append(contentsOf: repeatElement(0, count: expected - written)) }
+        // Box-filter decimation to 16 kHz: cheap, and plenty for speech recognition.
+        let ratio = Double(rate) / LivePCM.rate
+        for x in samples {
+            sum += x; n += 1; phase += 1
+            if phase >= ratio {
+                phase -= ratio
+                out.append(Int16(max(-1, min(1, sum / n)) * 32767))
+                sum = 0; n = 0
+            }
+        }
+        written += out.count
+        out.withUnsafeBufferPointer { h.write(Data(buffer: $0)) }
+    }
+
+    func close() { try? handle?.close() }
 }
 
 /// Cheap speech detector: voice-band (300-3400 Hz) energy in 20 ms frames, compared with an
@@ -156,6 +195,8 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate {
     let mic = ChunkedTrack(name: "mic")
     let sysMeter = SpeechMeter()
     let micMeter = SpeechMeter()
+    let sysLive = LivePCM(name: "system")
+    let micLive = LivePCM(name: "mic")
     var stream: SCStream?
     let queue = DispatchQueue(label: "mn.capture.audio")
     var ticker: DispatchSourceTimer?
@@ -200,10 +241,10 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate {
         if recordingStart == nil { recordingStart = sb.presentationTimeStamp }
         if type == .audio {
             system.append(sb)
-            withFloatSamples(sb) { sysMeter.feed($0, rate: $1) }
+            withFloatSamples(sb) { sysMeter.feed($0, rate: $1); sysLive.append($0, rate: $1, pts: sb.presentationTimeStamp) }
         } else {
             mic.append(sb)
-            withFloatSamples(sb) { micMeter.feed($0, rate: $1) }
+            withFloatSamples(sb) { micMeter.feed($0, rate: $1); micLive.append($0, rate: $1, pts: sb.presentationTimeStamp) }
         }
     }
 
@@ -216,6 +257,7 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate {
         let finish = {
             self.queue.async {
                 self.ticker?.cancel()
+                self.sysLive.close(); self.micLive.close()
                 let g = DispatchGroup()
                 g.enter(); self.system.finish { g.leave() }
                 g.enter(); self.mic.finish { g.leave() }

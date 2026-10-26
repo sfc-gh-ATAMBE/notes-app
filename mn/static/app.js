@@ -372,7 +372,34 @@ async function home() {
 function alertErr(e) { alert(e.message); }
 
 // ---------------------------------------------------------------- meeting
+const segHtml = (s) => `<div class="seg ${s.mentions_me ? "me-mention" : ""}" data-start="${s.start_s}"><span class="ts" data-ts="${fmtTs(s.start_s)}">${fmtTs(s.start_s)}</span><span class="spk">${esc(s.speaker)}:</span>${esc(s.text)}</div>`;
+
+// Live transcript while recording: committed segments are appended, the provisional tail
+// (still being re-transcribed) is shown greyed out. Auto-scrolls unless you've scrolled up.
+let liveES = null;
+function liveTranscript(mid, after) {
+  const box = $("#transcript");
+  const atBottom = () => box.scrollHeight - box.scrollTop - box.clientHeight < 40;
+  liveES = new EventSource(`/api/meetings/${encodeURIComponent(mid)}/live?after=${after}`);
+  const es = liveES;
+  es.onmessage = (ev) => {
+    const p = JSON.parse(ev.data);
+    const stick = atBottom();
+    if (p.committed.length) {
+      $("#noSegs")?.remove();
+      $("#segs").insertAdjacentHTML("beforeend", p.committed.map(segHtml).join(""));
+    }
+    $("#prov").innerHTML = p.provisional.map((s) =>
+      `<div class="seg provisional"><span class="ts">${fmtTs(s.start)}</span><span class="spk">${esc(s.speaker)}:</span>${esc(s.text)}</div>`).join("");
+    if (stick) box.scrollTop = box.scrollHeight;
+  };
+  es.addEventListener("end", () => es.close());
+  // Don't let EventSource auto-reconnect with a stale ?after= (it would repeat segments): re-render instead.
+  es.onerror = () => { es.close(); if (liveES === es) { liveES = null; timer = setTimeout(() => meeting(mid), 3000); } };
+}
+
 async function meeting(mid) {
+  if (liveES) { liveES.close(); liveES = null; }
   const d = await api(`/api/meetings/${encodeURIComponent(mid)}`);
   const m = d.meeting;
   $("#recBadge").classList.toggle("hidden", !d.recording);
@@ -410,9 +437,10 @@ async function meeting(mid) {
         <div class="card muted">Files: ${esc(d.folder)}
           <div style="margin-top:8px">${m.status !== "recording" && m.status !== "scheduled" ? `<button id="reprocess">Re-transcribe</button> <button id="zoom">Check Zoom transcript</button>` : ""}</div></div>
       </div>
-      <div class="card transcript">
-        <div class="row"><strong>Transcript</strong><span class="muted">${esc(m.transcript_source || "")}${d.segments.some((s) => s.mentions_me) ? " · highlighted = mentions you" : ""}</span></div>
-        ${d.segments.map((s) => `<div class="seg ${s.mentions_me ? "me-mention" : ""}" data-start="${s.start_s}"><span class="ts" data-ts="${fmtTs(s.start_s)}">${fmtTs(s.start_s)}</span><span class="spk">${esc(s.speaker)}:</span>${esc(s.text)}</div>`).join("") || `<div class="muted">No transcript yet.</div>`}
+      <div class="card transcript" id="transcript">
+        <div class="row"><strong>Transcript</strong><span class="muted">${d.live ? "live" : esc(m.transcript_source || "")}${d.segments.some((s) => s.mentions_me) ? " · highlighted = mentions you" : ""}</span></div>
+        <div id="segs">${d.segments.map(segHtml).join("") || `<div class="muted" id="noSegs">${d.live ? "Listening… text appears a few seconds after people speak." : "No transcript yet."}</div>`}</div>
+        <div id="prov"></div>
       </div>
     </div>`;
 
@@ -454,6 +482,7 @@ async function meeting(mid) {
   };
 
   if (d.recording) {
+    if (d.live) liveTranscript(mid, d.segments.length ? Math.max(...d.segments.map((s) => s.idx)) : -1);
     const clock = $("#clock");
     // The server's speech meter is the source of truth: re-sync the silence clock every 5 s
     // without re-rendering, so it stays right while the page itself isn't refreshing (e.g. while typing notes).
@@ -503,6 +532,7 @@ $("#searchForm").onsubmit = (e) => { e.preventDefault(); const q = $("#q").value
 
 function route() {
   clearTimeout(timer);
+  if (liveES) { liveES.close(); liveES = null; }
   const h = location.hash;
   let m;
   if ((m = h.match(/^#\/m\/(.+)$/))) meeting(decodeURIComponent(m[1])).catch((e) => (view.textContent = e.message));

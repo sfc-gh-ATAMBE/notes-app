@@ -180,6 +180,18 @@ def replace_segments(mid, source, segs):
         )
 
 
+def append_segments(mid, source, segs):
+    """Add segments after the existing ones (live transcription commits)."""
+    with connect() as con:
+        n = con.execute("select coalesce(max(idx)+1, 0) from segments where meeting_id=? and source=?",
+                        (mid, source)).fetchone()[0]
+        con.executemany(
+            "insert into segments(meeting_id,source,idx,start_s,end_s,speaker,text,mentions_me) values(?,?,?,?,?,?,?,?)",
+            [(mid, source, n + i, s["start"], s["end"], s["speaker"], s["text"], int(s.get("mentions_me", False)))
+             for i, s in enumerate(segs)],
+        )
+
+
 def get_segments(mid, source=None):
     with connect() as con:
         if source is None:

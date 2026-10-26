@@ -31,6 +31,7 @@ textarea { min-height:70px; resize:vertical; }
 .seg .spk { font-weight:600; margin-right:4px; }
 .seg.me-mention { background:var(--hl); border-radius:6px; }
 .seg.flash { outline:2px solid var(--accent); }
+.seg.provisional { color:var(--muted); font-style:italic; }
 .transcript { max-height:70vh; overflow:auto; }
 .md h2 { font-size:15px; margin:16px 0 4px; }
 .md ul { padding-left:20px; margin:4px 0; }

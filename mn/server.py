@@ -1,4 +1,6 @@
 """Local web app: recorder + notepad + meeting history. Binds to 127.0.0.1 only."""
+import asyncio
+import json
 import logging
 import threading
 import time
@@ -6,10 +8,10 @@ from pathlib import Path
 
 import uvicorn
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
-from . import calendar_nova, calendar_sync, calendar_watch, config, db, pipeline, summarize
+from . import calendar_nova, calendar_sync, calendar_watch, config, db, live, pipeline, summarize
 
 log = logging.getLogger("mn")
 STATIC = Path(__file__).parent / "static"
@@ -109,10 +111,44 @@ def new_meeting(body: NewMeeting):
     return {"id": mid}
 
 
+@app.get("/api/meetings/{mid}/live")
+async def live_stream(mid: str, after: int = -1):
+    """Server-Sent Events: live transcript while recording.
+
+    Each event: {"committed": [segments with idx > after], "provisional": [...], "recording": bool}.
+    Sent only when something changed; ends shortly after the recording stops.
+    """
+    _must(mid)
+
+    async def events():
+        last_idx, last_ver, idle = after, None, 0
+        while True:
+            sess = live.get(mid)
+            new = [s for s in db.get_segments(mid, "live") if s["idx"] > last_idx]
+            ver = (sess.version if sess else None, len(new))
+            if new or ver != last_ver:
+                if new:
+                    last_idx = new[-1]["idx"]
+                payload = {"committed": new, "provisional": sess.provisional() if sess else [],
+                           "recording": pipeline.recorder.active == mid}
+                yield f"data: {json.dumps(payload)}\n\n"
+                last_ver = ver
+            idle = idle + 1 if not sess else 0
+            if idle > 5:  # recording over and nothing more to send
+                yield "event: end\ndata: {}\n\n"
+                return
+            await asyncio.sleep(1)
+
+    return StreamingResponse(events(), media_type="text/event-stream",
+                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
 @app.get("/api/meetings/{mid}")
 def meeting(mid: str):
     m = _must(mid)
-    return {"meeting": m, "notes": db.get_notes(mid), "segments": db.get_segments(mid),
+    recording = pipeline.recorder.active == mid
+    segs = db.get_segments(mid, "live") if recording else db.get_segments(mid)
+    return {"meeting": m, "notes": db.get_notes(mid), "segments": segs, "live": recording,
             "summaries": db.get_summaries(mid), "recording": pipeline.recorder.active == mid,
             "recorder": pipeline.recorder.status(),
             "folder": str(config.meeting_dir(mid)), "my_names": config.load()["my_names"],

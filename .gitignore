@@ -14,3 +14,4 @@ bin/mn-capture
 *.wav
 *.db
 calendar*.json
+bin/mn-capture.new

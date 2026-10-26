@@ -7,7 +7,7 @@ import subprocess
 import threading
 import time
 
-from . import config, db, snow, summarize, transcribe
+from . import config, db, live, snow, summarize, transcribe
 
 log = logging.getLogger("mn")
 CAPTURE_BIN = config.PROJECT_DIR / "bin" / "mn-capture"
@@ -83,9 +83,11 @@ class Recorder:
             self.proc, self.meeting_id = proc, mid
             self.last_speech, self.prompted_for = now, None
             m = db.get_meeting(mid)
-            db.update_meeting(mid, status="recording", error=None, progress=None,
-                              rec_started_at=m["rec_started_at"] or now)
+            rec_start = m["rec_started_at"] or now
+            db.update_meeting(mid, status="recording", error=None, progress=None, rec_started_at=rec_start)
             threading.Thread(target=self._read_meter, args=(proc,), daemon=True).start()
+            if cfg.get("live_transcription", True):
+                live.start(mid, sdir, now - rec_start)
 
     def _read_meter(self, proc):
         cfg = config.load()
@@ -112,6 +114,7 @@ class Recorder:
             except subprocess.TimeoutExpired:
                 proc.kill()
             self.proc = self.meeting_id = None
+        live.stop(mid)
         db.update_meeting(mid, status="processing", rec_stopped_at=time.time(), progress="Queued")
         jobs.put(("process", mid))
         if reason:
@@ -142,6 +145,7 @@ class Recorder:
             else:
                 dead_mid = None
         if dead_mid:
+            live.stop(dead_mid)
             db.update_meeting(dead_mid, status="processing", rec_stopped_at=now, progress="Queued",
                               error="Audio capture stopped unexpectedly; processed what was recorded.")
             jobs.put(("process", dead_mid))
@@ -211,8 +215,11 @@ def process(mid):
     db.update_meeting(mid, status="processing", error=m["error"] if keep_notice else None)
     stage = lambda s: db.update_meeting(mid, progress=s)
     try:
-        segs = transcribe.transcribe_meeting(config.meeting_dir(mid), cfg, m["rec_started_at"], progress=stage)
+        segs = _transcript(mid, m, cfg, stage)
         db.replace_segments(mid, "local", segs)
+        db.replace_segments(mid, "live", [])
+        for f in config.meeting_dir(mid).glob("rec_*/*.live.pcm"):
+            f.unlink(missing_ok=True)  # the .m4a chunks stay as the durable audio
         if not m["transcript_source"]:
             db.update_meeting(mid, transcript_source="local")
         if segs:
@@ -231,6 +238,27 @@ def process(mid):
     finally:
         db.reindex(mid)
         summarize.export_markdown(mid, cfg)
+
+
+def _transcript(mid, m, cfg, stage):
+    """Final local transcript. Sessions with live PCM reuse the live text and only transcribe the
+    part live mode hadn't committed; other sessions (older recordings, re-transcribe after the PCM
+    was deleted, or final_retranscribe=true) are transcribed from the .m4a chunks."""
+    d = config.meeting_dir(mid)
+    sessions = sorted(d.glob("rec_*"))
+    live_sessions = [] if cfg.get("final_retranscribe") else [
+        s for s in sessions if all((s / f"{t}.live.pcm").exists() for t, _ in live.TRACKS)]
+    batch_sessions = set(sessions) - set(live_sessions) | {d}  # d: v1 recordings in the meeting folder
+    segs = []
+    if live_sessions:
+        segs += [{"start": s["start_s"], "end": s["end_s"], "speaker": s["speaker"], "text": s["text"]}
+                 for s in db.get_segments(mid, "live")]
+        for i, s in enumerate(live_sessions, 1):
+            stage(f"Finishing live transcript {i}/{len(live_sessions)}")
+            segs += live.leftovers(s, m["rec_started_at"], cfg)[0]
+    if batch_sessions - {d} or any(d.glob("*.m4a")):
+        segs += transcribe.transcribe_meeting(d, cfg, m["rec_started_at"], progress=stage, only=batch_sessions)
+    return transcribe.finalize(segs, cfg)
 
 
 def recover():
