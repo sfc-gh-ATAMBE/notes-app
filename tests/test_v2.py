@@ -49,6 +49,7 @@ def check(name, cond):
 
 
 with mock.patch.object(pipeline, "notify"), mock.patch.object(pipeline.subprocess, "run") as run, \
+        mock.patch.object(pipeline, "call_active", return_value=False), \
         mock.patch.object(pipeline.threading, "Thread") as thread:
     thread.return_value.start = lambda: None
     run.return_value.stdout = "Keep recording"

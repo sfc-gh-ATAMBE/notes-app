@@ -43,9 +43,32 @@ def _query(role, sql, params=()):
         cur.close()
 
 
-def complete(prompt: str, model: str | None = None, max_tokens: int = 8192) -> str:
+class SessionRequired(RuntimeError):
+    """Background work must wait for an interactively opened Snowflake session."""
+
+
+def has_session():
+    with _lock:
+        conn = _conns.get(config.load()["snowflake_role"])
+        return conn is not None and not conn.is_closed()
+
+
+def complete_existing(prompt: str, model: str | None = None, max_tokens: int = 8192) -> str:
+    return complete(prompt, model, max_tokens, existing_session_only=True)
+
+
+def complete(prompt: str, model: str | None = None, max_tokens: int = 8192,
+             *, existing_session_only=False) -> str:
     cfg = config.load()
-    rows = _query(
+    if existing_session_only:
+        with _lock:
+            conn = _conns.get(cfg["snowflake_role"])
+            if conn is None or conn.is_closed():
+                raise SessionRequired("Sign in to Snowflake using Prepare now to enable Slack suggestions.")
+        query = lambda role, sql, params: _query_existing(conn, sql, params)
+    else:
+        query = _query
+    rows = query(
         cfg["snowflake_role"],
         "select AI_COMPLETE(model => ?, prompt => ?, model_parameters => parse_json(?))",
         (model or cfg["llm_model"], prompt, f'{{"temperature": 0.2, "max_tokens": {max_tokens}}}'),
@@ -55,6 +78,16 @@ def complete(prompt: str, model: str | None = None, max_tokens: int = 8192) -> s
     if isinstance(out, str) and out.startswith('"'):
         out = json.loads(out)
     return out
+
+
+def _query_existing(conn, sql, params):
+    # Never reconnect here: even an expired session must fail without opening an SSO browser.
+    cur = conn.cursor()
+    try:
+        cur.execute(sql, params)
+        return cur.fetchall()
+    finally:
+        cur.close()
 
 
 # ---------------------------------------------------------------- Zoom transcripts

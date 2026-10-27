@@ -1,4 +1,5 @@
 """SQLite storage with FTS5 full-text search over transcripts, notes and summaries."""
+import json
 import sqlite3
 import time
 import uuid
@@ -74,6 +75,15 @@ create table if not exists todos (
   updated_at real not null
 );
 
+create table if not exists slack_receipts (
+  message_key text primary key,
+  processed_at real not null
+);
+create table if not exists slack_poll_state (
+  key text primary key,
+  value text not null
+);
+
 create table if not exists meta (
   key text primary key,
   value integer not null
@@ -87,6 +97,12 @@ MIGRATIONS = [
     "alter table todos add column in_progress integer not null default 0",
     "alter table todos add column snoozed_until real",
     "alter table todos add column done_at real",
+    "alter table meetings add column audio_deleted_at real",
+    "alter table todos add column source text",
+    "alter table todos add column source_message_key text",
+    "alter table todos add column source_task_index integer",
+    "alter table todos add column source_requester text",
+    "alter table todos add column source_url text",
 ]
 
 
@@ -246,6 +262,48 @@ def search(query, limit=20):
                from search_fts f join meetings m on m.id = f.meeting_id
                where search_fts match ? order by bm25(search_fts) limit ?""",
             (fts_q, limit))]
+
+
+def slack_state(key, default=None):
+    with connect() as con:
+        row = con.execute("select value from slack_poll_state where key=?", (key,)).fetchone()
+        return json.loads(row[0]) if row else default
+
+
+def save_slack_state(key, value):
+    with connect() as con:
+        con.execute("insert into slack_poll_state values (?,?) on conflict(key) do update set value=excluded.value",
+                    (key, json.dumps(value)))
+
+
+def slack_seen(key):
+    with connect() as con:
+        return con.execute("select 1 from slack_receipts where message_key=?", (key,)).fetchone() is not None
+
+
+def suggest_slack(message, items):
+    """Commit all tasks and a durable receipt together, including negative/deduplicated results."""
+    now = time.time()
+    with connect() as con:
+        con.execute("begin immediate")
+        if con.execute("select 1 from slack_receipts where message_key=?", (message["key"],)).fetchone():
+            return 0
+        seen = {r[0].strip().casefold() for r in con.execute(
+            "select title from todos where status in ('active','suggested')")}
+        added = 0
+        for idx, item in enumerate(items):
+            title = item["title"]
+            if title.casefold() in seen:
+                continue
+            seen.add(title.casefold())
+            con.execute("insert into todos(id,title,body,status,source,source_message_key,source_task_index,"
+                        "source_requester,source_url,position,created_at,updated_at)"
+                        " values(?,?,?,'suggested','slack',?,?,?,?,?,?,?)",
+                        (uuid.uuid4().hex, title, item["body"], message["key"], idx,
+                         message["requester"], message["url"], added, now, now))
+            added += 1
+        con.execute("insert into slack_receipts values (?,?)", (message["key"], now))
+        return added
 
 
 # ---------------------------------------------------------------- todos

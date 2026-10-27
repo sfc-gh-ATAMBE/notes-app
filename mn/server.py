@@ -11,7 +11,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
-from . import calendar_nova, calendar_sync, calendar_watch, config, db, live, pipeline, prep, summarize
+from . import audio_retention, calendar_nova, calendar_sync, calendar_watch, config, db, live, pipeline, prep, slack_todos, summarize
 
 log = logging.getLogger("mn")
 STATIC = Path(__file__).parent / "static"
@@ -152,6 +152,7 @@ def meeting(mid: str):
     recording = pipeline.recorder.active == mid
     segs = db.get_segments(mid, "live") if recording else db.get_segments(mid)
     return {"meeting": m, "notes": db.get_notes(mid), "segments": segs, "live": recording,
+            "audio_available": audio_retention.audio_available(m),
             "summaries": db.get_summaries(mid), "recording": pipeline.recorder.active == mid,
             "recorder": pipeline.recorder.status(),
             "folder": str(config.meeting_dir(mid)), "my_names": config.load()["my_names"],
@@ -234,8 +235,15 @@ def note(mid: str, body: Note):
 
 @app.post("/api/meetings/{mid}/reprocess")
 def reprocess(mid: str):
-    _must(mid)
-    pipeline.jobs.put(("process", mid))
+    with pipeline.recorder.lock:
+        m = _must(mid)
+        if m["status"] in ("recording", "processing") or pipeline.recorder.active == mid:
+            raise HTTPException(409, "This meeting is recording or processing.")
+        if not audio_retention.audio_available(m):
+            raise HTTPException(409, "Recording audio expired or is missing. Transcript and notes are preserved.")
+        # Reserve before enqueue so retention cannot select this meeting in between.
+        db.update_meeting(mid, status="processing", progress="Queued")
+        pipeline.jobs.put(("process", mid))
     return {"ok": True}
 
 
@@ -259,7 +267,8 @@ def search(q: str):
 
 @app.get("/api/todos")
 def todos():
-    return {"items": db.list_todos("active"), "suggested": db.list_todos("suggested"), "version": db.todo_version()}
+    return {"items": db.list_todos("active"), "suggested": db.list_todos("suggested"),
+            "version": db.todo_version(), "slack_poll": slack_todos.status()}
 
 
 def _export_todos():

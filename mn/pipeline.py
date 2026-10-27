@@ -8,7 +8,7 @@ import subprocess
 import threading
 import time
 
-from . import config, db, live, snow, summarize, transcribe
+from . import audio_retention, config, db, live, slack_todos, snow, summarize, transcribe
 
 log = logging.getLogger("mn")
 CAPTURE_BIN = config.PROJECT_DIR / "bin" / "mn-capture"
@@ -60,13 +60,19 @@ class Recorder:
         self.call_gone_since = None    # when that call was last seen to have ended
 
     def start(self, mid):
-        current = self.active
-        if current == mid:
-            return
-        if current:
-            log.info("switching recording %s -> %s", current, mid)
-            self.stop(reason="Switched to a new meeting")
         with self.lock:
+            m = db.get_meeting(mid)
+            if m["audio_deleted_at"] is not None:
+                raise RuntimeError("This meeting's audio has expired; recording cannot be resumed. "
+                                   "Transcript, notes and summaries are preserved. Start a new meeting to record.")
+            current = self.active
+            if current == mid:
+                return
+            if m["status"] == "processing":
+                raise RuntimeError("This meeting is still processing.")
+            if current:
+                log.info("switching recording %s -> %s", current, mid)
+                self.stop(reason="Switched to a new meeting")
             d = config.meeting_dir(mid)
             sess = 0
             while (d / f"rec_{sess}").exists():
@@ -254,12 +260,23 @@ jobs: "queue.Queue[tuple[str, str]]" = queue.Queue()
 
 def process(mid):
     cfg = config.load()
-    m = db.get_meeting(mid)
-    keep_notice = (m["error"] or "").startswith("Audio capture stopped")
-    db.update_meeting(mid, status="processing", error=m["error"] if keep_notice else None)
+    with recorder.lock:
+        m = db.get_meeting(mid)
+        if not m or recorder.active == mid or m["status"] == "recording":
+            return False
+        if not audio_retention.audio_available(m):
+            log.info("Skipping transcription: recording audio unavailable for %s", mid)
+            if m["status"] == "processing":
+                db.update_meeting(mid, status="error", progress=None,
+                                  error="Recording audio expired or is missing; existing transcript preserved.")
+            return False
+        keep_notice = (m["error"] or "").startswith("Audio capture stopped")
+        db.update_meeting(mid, status="processing", error=m["error"] if keep_notice else None)
     stage = lambda s: db.update_meeting(mid, progress=s)
     try:
         segs = _transcript(mid, m, cfg, stage)
+        if not audio_retention.audio_available(db.get_meeting(mid)):
+            raise RuntimeError("Recording audio expired or is missing; existing transcript preserved.")
         db.replace_segments(mid, "local", segs)
         db.replace_segments(mid, "live", [])
         for f in config.meeting_dir(mid).glob("rec_*/*.live.pcm"):
@@ -359,7 +376,7 @@ def zoom_sweep():
 
 
 def worker():
-    last_sweep = 0.0
+    last_sweep = last_retention = last_slack = 0.0
     while True:
         try:
             kind, mid = jobs.get(timeout=60)
@@ -371,6 +388,19 @@ def worker():
             pass
         except Exception:
             log.exception("job failed")
+        now = time.time()
+        if now - last_slack >= slack_todos.POLL_SECONDS:
+            last_slack = now
+            try:
+                slack_todos.poll(now)
+            except Exception:
+                log.warning("Slack suggestion poll failed; will retry")
+        if now - last_retention >= 3600:
+            last_retention = now
+            try:
+                audio_retention.sweep(recorder, now)
+            except Exception:
+                log.exception("audio retention sweep failed")
         if time.time() - last_sweep > 3600:
             last_sweep = time.time()
             try:

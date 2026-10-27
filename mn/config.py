@@ -23,6 +23,7 @@ DEFAULTS = {
     "whisper_model": "mlx-community/whisper-large-v3-turbo",
     # Recording safeguards ("silence" = no obvious speech, not absolute silence)
     "chunk_seconds": 300,
+    "audio_retention_days": 5,
     "silence_prompt_min": 5,
     "silence_stop_min": 15,
     "stop_when_call_ends": True,  # stop ~45 s after the Zoom/Meet call seen during recording ends

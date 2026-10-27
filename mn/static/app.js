@@ -124,9 +124,10 @@ const todo = {
   get dirty() { return this.ver !== this.savedVer; },
 };
 const newId = () => (crypto.randomUUID ? crypto.randomUUID() : Date.now().toString(36) + Math.random().toString(36).slice(2, 10));
-const snap = (items) => items.map(({ id, title, body, done, in_progress, snoozed_until, done_at, updated_at }) =>
+const snap = (items) => items.map(({ id, title, body, done, in_progress, snoozed_until, done_at, updated_at,
+                                    source, source_requester, source_url }) =>
   ({ id, title, body, done: !!done, in_progress: !!in_progress, snoozed_until: snoozed_until || null,
-     done_at: done ? done_at || updated_at || null : null }));
+     done_at: done ? done_at || updated_at || null : null, source, source_requester, source_url }));
 const WEEK_S = 7 * 86400;
 const isSnoozed = (t) => !t.done && t.snoozed_until && t.snoozed_until * 1000 > Date.now();
 // Other tabs of this app: tell them when something changed so they can refresh.
@@ -136,6 +137,7 @@ const announce = (msg) => tabs && tabs.postMessage(msg);
 todo.el.className = "card todo";
 todo.el.innerHTML = `
   <div class="row"><h2>TODO</h2><span class="grow"></span><span class="todo-status muted"></span><button class="todo-save">Save</button></div>
+  <div class="slack-status muted"></div>
   <div class="sugg"></div>
   <div class="items"></div>
   <button class="todo-add linkish">+ Add item</button>`;
@@ -223,6 +225,7 @@ async function todoRefresh() {
   if (!todo.loaded) return;
   const d = await api("/api/todos").catch(() => null);
   if (!d) return;
+  todoSlackStatus(d.slack_poll);
   todo.suggested = d.suggested; todoRenderSuggested();
   if (!todo.dirty && !todo.saving && d.version !== todo.version) {
     todo.items = d.items; todo.base = snap(d.items); todo.version = d.version;
@@ -245,7 +248,7 @@ function todoRenderItems(focusId, focusEnd = true) {
       ${t.done ? "<span></span><span></span>" : `<button class="prog${t.in_progress ? " on" : ""}" title="${t.in_progress ? "Mark not started" : "Mark in progress"}">${t.in_progress ? "In progress" : "Start"}</button>
       <button class="snz" title="${snz ? "Bring back now" : "Hide for one week"}">${snz ? `Until ${esc(until)} ×` : "Snooze 1w"}</button>`}
       <button class="del" title="Delete">×</button>
-      <div class="tb${todo.open.has(t.id) ? "" : " hidden"}"><textarea class="body" placeholder="Details, links, sub-steps…"></textarea></div>
+      <div class="tb${todo.open.has(t.id) ? "" : " hidden"}">${slackProvenance(t)}<textarea class="body" placeholder="Details, links, sub-steps…"></textarea></div>
     </div>`;
   };
   const shown = todo.items.filter((t) => !t.done && !isSnoozed(t)), snoozed = todo.items.filter(isSnoozed);
@@ -266,11 +269,26 @@ function todoRenderItems(focusId, focusEnd = true) {
   }
 }
 
+function todoSlackStatus(state) {
+  $(".slack-status", todo.el).textContent = state?.error || "";
+}
+
+function slackProvenance(t) {
+  if (t.source !== "slack") return "";
+  let url = "";
+  try {
+    const parsed = new URL(t.source_url);
+    if (parsed.protocol === "https:" && parsed.hostname.endsWith(".slack.com")
+        && !parsed.username && !parsed.password && parsed.pathname.startsWith("/archives/")) url = parsed.href;
+  } catch (e) { /* missing or invalid evidence link */ }
+  return `<div class="muted">From Slack${t.source_requester ? `: ${esc(t.source_requester)}` : ""}${url ? ` · <a href="${esc(url)}" target="_blank" rel="noopener noreferrer">open request</a>` : ""}</div>`;
+}
+
 function todoRenderSuggested() {
   const box = $(".sugg", todo.el);
-  box.innerHTML = todo.suggested.length ? `<div class="muted">Suggested from your meetings (your action items):</div>` + todo.suggested.map((t) => `
+  box.innerHTML = todo.suggested.length ? `<div class="muted">Suggested for review (meetings and Slack):</div>` + todo.suggested.map((t) => `
     <div class="sugg-item" data-id="${esc(t.id)}">
-      <div><div>${esc(t.title)}</div><div class="muted">${esc(t.body)}${t.meeting_id ? ` · <a href="#/m/${esc(t.meeting_id)}">open meeting</a>` : ""}</div></div>
+      <div><div>${esc(t.title)}</div><div class="muted">${esc(t.body)}${t.meeting_id ? ` · <a href="#/m/${esc(t.meeting_id)}">open meeting</a>` : ""}</div>${slackProvenance(t)}</div>
       <div class="actions"><button class="primary s-accept">Save</button><button class="s-dismiss">Dismiss</button></div>
     </div>`).join("") : "";
 }
@@ -285,6 +303,7 @@ function todoInsertAfter(idx) {
 async function todoLoad() {
   const d = await api("/api/todos");
   if (!todo.loaded) { todo.items = d.items; todo.base = snap(d.items); todo.version = d.version; todo.loaded = true; todoRenderItems(); }
+  todoSlackStatus(d.slack_poll);
   todo.suggested = d.suggested;
   todoRenderSuggested();
   todoStatus();
@@ -388,7 +407,7 @@ async function todoLoad() {
       const t = todo.suggested.find((x) => x.id === sid);
       todo.suggested = todo.suggested.filter((x) => x.id !== sid);
       if (accept && t) {
-        const item = { id: t.id, title: t.title, body: t.body, done: false, in_progress: false, snoozed_until: null, done_at: null };
+        const item = { ...t, done: false, in_progress: false, snoozed_until: null, done_at: null };
         // If nobody else saved in between, the server list is exactly our base plus this item.
         if (r.version === todo.version + 1) { todo.base = [...todo.base, item]; todo.version = r.version; }
         // Insert above any trailing blank rows, so the empty "To do…" line stays at the bottom.
@@ -611,7 +630,7 @@ async function meeting(mid) {
           <div class="row" style="margin-top:8px"><input id="question" class="text" placeholder="e.g. What did we decide about the budget?"><button id="askBtn">Ask</button></div>
           <div class="answer md" id="answer"></div></div>` : ""}
         <div class="card muted">Files: ${esc(d.folder)}
-          <div style="margin-top:8px">${m.status !== "recording" && m.status !== "scheduled" ? `<button id="reprocess">Re-transcribe</button> <button id="zoom">Check Zoom transcript</button>` : ""}</div></div>
+          <div style="margin-top:8px">${m.status !== "recording" && m.status !== "scheduled" ? `${d.audio_available && m.status !== "processing" ? `<button id="reprocess">Re-transcribe</button> ` : `<span>${m.audio_deleted_at ? "Audio expired; transcript and notes are preserved." : "Audio unavailable or processing."}</span> `}<button id="zoom">Check Zoom transcript</button>` : ""}</div></div>
       </div>
       <div class="card transcript" id="transcript">
         <div class="row"><strong>Transcript</strong><span class="muted">${d.live ? "live" : esc(m.transcript_source || "")}${d.segments.some((s) => s.mentions_me) ? " · highlighted = mentions you" : ""}</span></div>
