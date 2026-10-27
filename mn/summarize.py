@@ -256,9 +256,16 @@ TITLE_MAX = 55  # fits one line of the TODO list (next to its buttons) without s
 TODO_PROMPT = """Decide which action items from this meeting belong to {me}, and write them as TODOs.
 
 Only include an item if the meeting clearly puts it on {me}: someone asks or assigns {me} by name ("{first},
-can you...", "{first} will..."), or {me} volunteers ("I'll...", "let me...") in a line that is clearly {me}
-speaking. Do NOT include: items owned by someone else, things "the team"/"we" should do with no clear owner,
-vague suggestions, or anything {me} was not part of. When unsure, leave it out. It is normal to return none.
+can you...", "{first} will..."), or {me} volunteers or describes their own concrete plan in a line that is
+clearly {me} speaking. Personal plans count even without "I'll": "my approach is...", "I'm thinking of
+approaching it by...", "I'd like to speak to...", "first ... then ...", and "my next/third step would be...".
+Extract each distinct actionable step of that plan, including planned research, comparisons, reviews,
+and setting up evaluations. Preserve prerequisites or conditions in details; do not turn a conditional
+later step into an unconditional immediate commitment. For example, "compare customer needs to existing
+capabilities, then revisit the PRD" and "my third step would be establishing evals" are personal TODOs.
+Do NOT include: items owned by someone else, things "the team"/"we" should do with no clear owner,
+abstract opinions or hypothetical ideas that {me} does not adopt as their plan, or anything {me} was not
+part of. When unsure about ownership, leave it out. It is normal to return none.
 {speech}
 Also leave out anything already covered by one of {me}'s existing TODOs below, even if worded differently
 (same task, same people), and merge duplicates within this meeting.
@@ -269,7 +276,7 @@ For each item write:
   ("in order to", "understand", "regarding"); put everything else in details. No owner prefix.
 - "details": 1-3 short sentences: what exactly, why, any deadline, who is involved, and the
   decision/context someone would need weeks later.
-- "evidence": the transcript line (with its timestamp) that assigns it to {me}.
+- "evidence": the transcript line (with its timestamp) assigning it to {me} or stating their personal plan.
 - "ts": that timestamp, mm:ss.
 
 Reply with only JSON: {{"items": [{{"title": "...", "details": "...", "evidence": "...", "ts": "..."}}]}}
@@ -316,7 +323,7 @@ def extract_my_todos(mid, md, segs, source, cfg, m):
         return []  # barely spoke and nobody addressed me: nothing was assigned to me
     speech = (f"{me} spoke {my_w} of {total} words. " +
               ("The microphone picked up the room, so the \"" + first + "\" label is not reliably " + me + "; "
-               "rely on people addressing " + me + " by name or clear first-person commitments."
+               "rely on people addressing " + me + " by name or personal commitments/plans clearly spoken by them."
                if in_person else
                "If " + me + " said little, it is very unlikely anything was assigned to them."))
     keep = {id(s) for s in mentioned}
@@ -343,7 +350,7 @@ def extract_my_todos(mid, md, segs, source, cfg, m):
         ts = str(it.get("ts") or "").strip()
         body = "\n".join(x for x in (
             str(it.get("details") or "").strip(),
-            f"Assigned: \u201c{str(it.get('evidence') or '').strip()[:300]}\u201d" if it.get("evidence") else "",
+            f"Evidence: \u201c{str(it.get('evidence') or '').strip()[:300]}\u201d" if it.get("evidence") else "",
             f"From \"{m['title']}\"" + (f" at {ts}" if ts else "")) if x)
         items.append((title, body))
     return items
