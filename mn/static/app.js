@@ -238,6 +238,7 @@ function todoRenderItems(focusId, focusEnd = true) {
     const until = snz ? new Date(t.snoozed_until * 1000).toLocaleDateString(undefined, { month: "short", day: "numeric" }) : "";
     return `
     <div class="todo-item${t.done ? " done" : ""}${t.in_progress && !t.done ? " wip" : ""}" data-id="${esc(t.id)}">
+      <span class="drag" title="Drag to reorder">${!t.done && !snz ? "⋮⋮" : ""}</span>
       <button class="tgl${t.body ? " has-body" : ""}" title="Details">${todo.open.has(t.id) ? "▾" : "▸"}</button>
       <input type="checkbox" class="chk" ${t.done ? "checked" : ""}>
       <input class="tt" placeholder="To do…">
@@ -291,6 +292,39 @@ async function todoLoad() {
 
 (function wireTodo() {
   const el = todo.el;
+  // Drag to reorder (open items only), by the grip so text stays selectable.
+  let dragId = null;
+  const clearMarks = () => el.querySelectorAll(".drop-before,.drop-after").forEach((r) => r.classList.remove("drop-before", "drop-after"));
+  el.addEventListener("pointerdown", (e) => {
+    const g = e.target.closest(".drag"); if (!g || !g.textContent) return;
+    g.closest(".todo-item").draggable = true;
+  });
+  el.addEventListener("dragstart", (e) => {
+    const row = e.target.closest?.(".todo-item"); if (!row || !row.draggable) return;
+    dragId = row.dataset.id; row.classList.add("dragging");
+    e.dataTransfer.effectAllowed = "move"; e.dataTransfer.setData("text/plain", "");
+  });
+  el.addEventListener("dragover", (e) => {
+    const row = e.target.closest(".items > .todo-item"); if (!dragId || !row || row.dataset.id === dragId) return;
+    e.preventDefault();
+    const r = row.getBoundingClientRect(), after = e.clientY > r.top + r.height / 2;
+    clearMarks(); row.classList.add(after ? "drop-after" : "drop-before");
+  });
+  el.addEventListener("drop", (e) => {
+    const row = e.target.closest(".items > .todo-item"); if (!dragId || !row) return;
+    e.preventDefault();
+    const after = row.classList.contains("drop-after");
+    const from = todo.items.findIndex((x) => x.id === dragId);
+    const [moved] = todo.items.splice(from, 1);
+    let to = todo.items.findIndex((x) => x.id === row.dataset.id);
+    todo.items.splice(after ? to + 1 : to, 0, moved);
+    dragId = null; todoRenderItems(); todoEdited();
+  });
+  el.addEventListener("dragend", (e) => {
+    const row = e.target.closest?.(".todo-item");
+    if (row) { row.draggable = false; row.classList.remove("dragging"); }
+    dragId = null; clearMarks();
+  });
   const itemOf = (e) => { const row = e.target.closest(".todo-item"); return row && [row, todo.items.findIndex((x) => x.id === row.dataset.id)]; };
   el.addEventListener("input", (e) => {
     const hit = itemOf(e); if (!hit) return;
