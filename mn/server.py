@@ -62,6 +62,8 @@ class TodoItem(BaseModel):
     title: str = Field("", max_length=2000)
     body: str = Field("", max_length=20000)
     done: bool = False
+    in_progress: bool = False
+    snoozed_until: float | None = None  # epoch seconds; hidden from the main list until then
 
 
 class TodoDoc(BaseModel):
@@ -262,7 +264,10 @@ def todos():
 def _export_todos():
     lines = ["# TODO", ""]
     for t in db.list_todos("active"):
-        lines.append(f"- [{'x' if t['done'] else ' '}] {t['title']}")
+        lines.append(f"- [{'x' if t['done'] else ' '}] {t['title']}"
+                     + (" (in progress)" if t.get("in_progress") and not t["done"] else "")
+                     + (f" (snoozed until {time.strftime('%b %d', time.localtime(t['snoozed_until']))})"
+                        if (t.get("snoozed_until") or 0) > time.time() else ""))
         lines += [f"  {b}" for b in t["body"].splitlines() if b.strip()]
     p = config.DATA_DIR / "todos.md"
     p.write_text("\n".join(lines) + "\n")

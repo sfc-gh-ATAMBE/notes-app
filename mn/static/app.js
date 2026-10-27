@@ -124,7 +124,10 @@ const todo = {
   get dirty() { return this.ver !== this.savedVer; },
 };
 const newId = () => (crypto.randomUUID ? crypto.randomUUID() : Date.now().toString(36) + Math.random().toString(36).slice(2, 10));
-const snap = (items) => items.map(({ id, title, body, done }) => ({ id, title, body, done: !!done }));
+const snap = (items) => items.map(({ id, title, body, done, in_progress, snoozed_until }) =>
+  ({ id, title, body, done: !!done, in_progress: !!in_progress, snoozed_until: snoozed_until || null }));
+const WEEK_S = 7 * 86400;
+const isSnoozed = (t) => !t.done && t.snoozed_until && t.snoozed_until * 1000 > Date.now();
 // Other tabs of this app: tell them when something changed so they can refresh.
 const tabs = "BroadcastChannel" in window ? new BroadcastChannel("meeting-notes") : null;
 const announce = (msg) => tabs && tabs.postMessage(msg);
@@ -181,7 +184,8 @@ async function todoSave() {
 // Three-way merge of the TODO list by item id. Our edits win over the other tab's only for the
 // items we actually changed, so nobody's edits are silently lost.
 function todoMerge(base, local, server) {
-  const same = (a, b) => a && b && a.title === b.title && a.body === b.body && !!a.done === !!b.done;
+  const same = (a, b) => a && b && a.title === b.title && a.body === b.body && !!a.done === !!b.done
+    && !!a.in_progress === !!b.in_progress && (a.snoozed_until || null) === (b.snoozed_until || null);
   const B = new Map(base.map((t) => [t.id, t])), L = new Map(local.map((t) => [t.id, t]));
   const S = new Set(server.map((t) => t.id));
   const out = [];
@@ -227,14 +231,24 @@ async function todoRefresh() {
 
 function todoRenderItems(focusId, focusEnd = true) {
   const box = $(".items", todo.el);
-  box.innerHTML = todo.items.map((t) => `
-    <div class="todo-item${t.done ? " done" : ""}" data-id="${esc(t.id)}">
+  const row = (t) => {
+    const snz = isSnoozed(t);
+    const until = snz ? new Date(t.snoozed_until * 1000).toLocaleDateString(undefined, { month: "short", day: "numeric" }) : "";
+    return `
+    <div class="todo-item${t.done ? " done" : ""}${t.in_progress && !t.done ? " wip" : ""}" data-id="${esc(t.id)}">
       <button class="tgl${t.body ? " has-body" : ""}" title="Details">${todo.open.has(t.id) ? "▾" : "▸"}</button>
       <input type="checkbox" class="chk" ${t.done ? "checked" : ""}>
       <input class="tt" placeholder="To do…">
+      ${t.done ? "<span></span><span></span>" : `<button class="prog${t.in_progress ? " on" : ""}" title="${t.in_progress ? "Mark not started" : "Mark in progress"}">${t.in_progress ? "In progress" : "Start"}</button>
+      <button class="snz" title="${snz ? "Bring back now" : "Hide for one week"}">${snz ? `Until ${esc(until)} ×` : "Snooze 1w"}</button>`}
       <button class="del" title="Delete">×</button>
       <div class="tb${todo.open.has(t.id) ? "" : " hidden"}"><textarea class="body" placeholder="Details, links, sub-steps…"></textarea></div>
-    </div>`).join("") || `<div class="muted empty">Nothing here yet. Click “Add item” or save a suggestion.</div>`;
+    </div>`;
+  };
+  const shown = todo.items.filter((t) => !isSnoozed(t)), snoozed = todo.items.filter(isSnoozed);
+  const wasOpen = $("details.snoozed", box)?.open;
+  box.innerHTML = (shown.map(row).join("") || `<div class="muted empty">Nothing here yet. Click “Add item” or save a suggestion.</div>`)
+    + (snoozed.length ? `<details class="snoozed"${wasOpen ? " open" : ""}><summary class="muted">Snoozed (${snoozed.length})</summary>${snoozed.map(row).join("")}</details>` : "");
   box.querySelectorAll(".todo-item").forEach((row) => {
     const t = todo.items.find((x) => x.id === row.dataset.id);
     $(".tt", row).value = t.title;  // set as values, never as HTML
@@ -256,7 +270,7 @@ function todoRenderSuggested() {
 }
 
 function todoInsertAfter(idx) {
-  const t = { id: newId(), title: "", body: "", done: false };
+  const t = { id: newId(), title: "", body: "", done: false, in_progress: false, snoozed_until: null };
   todo.items.splice(idx + 1, 0, t);
   todoRenderItems(t.id);
   todoEdited();
@@ -306,6 +320,17 @@ async function todoLoad() {
     if (hit && b.classList.contains("del")) {
       todo.items.splice(hit[1], 1); todoRenderItems(); todoEdited(); return;
     }
+    if (hit && b.classList.contains("prog")) {
+      const t = todo.items[hit[1]];
+      t.in_progress = !t.in_progress;
+      if (t.in_progress) t.snoozed_until = null;  // starting it brings it back
+      todoRenderItems(); todoEdited(); return;
+    }
+    if (hit && b.classList.contains("snz")) {
+      const t = todo.items[hit[1]];
+      t.snoozed_until = isSnoozed(t) ? null : Math.round(Date.now() / 1000) + WEEK_S;
+      todoRenderItems(); todoEdited(); return;
+    }
     const s = e.target.closest(".sugg-item"); if (!s) return;
     const sid = s.dataset.id, accept = b.classList.contains("s-accept");
     b.disabled = true;
@@ -314,7 +339,7 @@ async function todoLoad() {
       const t = todo.suggested.find((x) => x.id === sid);
       todo.suggested = todo.suggested.filter((x) => x.id !== sid);
       if (accept && t) {
-        const item = { id: t.id, title: t.title, body: t.body, done: false };
+        const item = { id: t.id, title: t.title, body: t.body, done: false, in_progress: false, snoozed_until: null };
         // If nobody else saved in between, the server list is exactly our base plus this item.
         if (r.version === todo.version + 1) { todo.base = [...todo.base, item]; todo.version = r.version; }
         // Insert above any trailing blank rows, so the empty "To do…" line stays at the bottom.
@@ -658,3 +683,9 @@ function route() {
 }
 window.addEventListener("hashchange", route);
 route();
+
+// Snoozed TODOs come back on their own: re-check every 10 minutes (no-op unless one expired).
+setInterval(() => {
+  if (todo.loaded && todo.items.some((t) => t.snoozed_until && t.snoozed_until * 1000 <= Date.now()
+      && $(`details.snoozed .todo-item[data-id="${CSS.escape(t.id)}"]`, todo.el))) todoRenderKeepFocus();
+}, 600000);

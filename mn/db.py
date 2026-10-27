@@ -84,6 +84,8 @@ create table if not exists meta (
 MIGRATIONS = [
     "alter table meetings add column title_is_placeholder integer not null default 0",
     "alter table meetings add column progress text",
+    "alter table todos add column in_progress integer not null default 0",
+    "alter table todos add column snoozed_until real",
 ]
 
 
@@ -104,8 +106,10 @@ def init():
     with connect() as con:
         con.executescript(SCHEMA)
         cols = {r["name"] for r in con.execute("pragma table_info(meetings)")}
+        tcols = {r["name"] for r in con.execute("pragma table_info(todos)")}
         for sql in MIGRATIONS:
-            if sql.split("add column ")[1].split()[0] not in cols:
+            have = tcols if " todos " in sql else cols
+            if sql.split("add column ")[1].split()[0] not in have:
                 con.execute(sql)
     DB_PATH.chmod(0o600)
 
@@ -294,10 +298,13 @@ def save_todos(items, base_version=None):
         con.execute(f"delete from todos where status='active' and id not in ({marks})", keep)
         for pos, it in enumerate(items):
             con.execute(
-                "insert into todos(id,title,body,done,status,position,created_at,updated_at) values(?,?,?,?,'active',?,?,?)"
+                "insert into todos(id,title,body,done,in_progress,snoozed_until,status,position,created_at,updated_at)"
+                " values(?,?,?,?,?,?,'active',?,?,?)"
                 " on conflict(id) do update set title=excluded.title, body=excluded.body, done=excluded.done,"
+                " in_progress=excluded.in_progress, snoozed_until=excluded.snoozed_until,"
                 " status='active', position=excluded.position, updated_at=excluded.updated_at",
-                (it["id"], it["title"], it["body"], int(bool(it["done"])), pos, now, now))
+                (it["id"], it["title"], it["body"], int(bool(it["done"])), int(bool(it.get("in_progress"))),
+                 it.get("snoozed_until"), pos, now, now))
         return _bump_todo_version(con)
 
 

@@ -25,6 +25,7 @@ DEFAULTS = {
     "chunk_seconds": 300,
     "silence_prompt_min": 5,
     "silence_stop_min": 15,
+    "stop_when_call_ends": True,  # stop ~45 s after the Zoom/Meet call seen during recording ends
     "speech_active_min": 0.2,   # fraction of 20 ms frames above noise floor
     "speech_var_db_min": 3.0,   # frame-to-frame variation; steady fans/hum stay below this
     # Long meetings: summarize in sections above this transcript size

@@ -1,6 +1,7 @@
 """Recording control (with silence/auto-stop safeguards) and the post-meeting pipeline."""
 import json
 import logging
+import re
 import queue
 import signal
 import subprocess
@@ -55,6 +56,8 @@ class Recorder:
         self.last_speech = 0.0
         self.prompted_for = None  # last_speech value we already prompted about
         self.speech_recent = False
+        self.call_seen = False         # a Zoom/Meet call was detected during this recording
+        self.call_gone_since = None    # when that call was last seen to have ended
 
     def start(self, mid):
         current = self.active
@@ -82,6 +85,7 @@ class Recorder:
                                    f"permission to this app in System Settings): {err}")
             self.proc, self.meeting_id = proc, mid
             self.last_speech, self.prompted_for = now, None
+            self.call_seen, self.call_gone_since = False, None
             m = db.get_meeting(mid)
             rec_start = m["rec_started_at"] or now
             db.update_meeting(mid, status="recording", error=None, progress=None, rec_started_at=rec_start)
@@ -158,6 +162,16 @@ class Recorder:
             silent = now - self.last_speech
             already_prompted = self.prompted_for == self.last_speech
         m = db.get_meeting(mid)
+        if cfg.get("stop_when_call_ends", True):
+            on_call = call_active()
+            if on_call:
+                self.call_seen, self.call_gone_since = True, None
+            elif self.call_seen:
+                self.call_gone_since = self.call_gone_since or now
+                if now - self.call_gone_since >= CALL_END_GRACE_S:
+                    self.stop(reason="the call ended")
+                    notify(m["title"], "Call ended, so recording stopped")
+                    return "stopped_call"
         prompt_s, stop_s = cfg["silence_prompt_min"] * 60, cfg["silence_stop_min"] * 60
         if silent >= stop_s:
             self.stop(reason=f"no speech for {cfg['silence_stop_min']} minutes")
@@ -202,6 +216,36 @@ class Recorder:
     def active(self):
         with self.lock:
             return self.meeting_id if self.proc and self.proc.poll() is None else None
+
+
+# ------------------------------------------------------------------------------------- call detection
+# Recording stops when a call that was seen during the recording goes away for this long (covers
+# brief reconnects and switching from Meet to Zoom). In-person recordings never see a call, so they
+# only use the silence rules.
+CALL_END_GRACE_S = 45
+_MEET_RX = re.compile(r"https://meet\.google\.com/[a-z]{3}-[a-z]{4}-[a-z]{3}")
+_BROWSERS = ("Google Chrome", "Arc", "Brave Browser", "Microsoft Edge")
+
+
+def _running(pattern):
+    return subprocess.run(["pgrep", "-f", pattern], capture_output=True).returncode == 0
+
+
+def call_active():
+    """True while a Zoom meeting (its CptHost process) or a Google Meet meeting tab is open."""
+    if _running("CptHost"):
+        return True
+    for app in _BROWSERS:
+        if not _running(f"{app}.app/Contents/MacOS"):
+            continue  # don't launch a browser by asking it for tabs
+        try:
+            out = subprocess.run(["osascript", "-e", f'tell application "{app}" to get URL of tabs of windows'],
+                                 capture_output=True, text=True, timeout=5).stdout
+        except subprocess.TimeoutExpired:
+            continue
+        if _MEET_RX.search(out):
+            return True
+    return False
 
 
 recorder = Recorder()
