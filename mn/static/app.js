@@ -124,8 +124,9 @@ const todo = {
   get dirty() { return this.ver !== this.savedVer; },
 };
 const newId = () => (crypto.randomUUID ? crypto.randomUUID() : Date.now().toString(36) + Math.random().toString(36).slice(2, 10));
-const snap = (items) => items.map(({ id, title, body, done, in_progress, snoozed_until }) =>
-  ({ id, title, body, done: !!done, in_progress: !!in_progress, snoozed_until: snoozed_until || null }));
+const snap = (items) => items.map(({ id, title, body, done, in_progress, snoozed_until, done_at, updated_at }) =>
+  ({ id, title, body, done: !!done, in_progress: !!in_progress, snoozed_until: snoozed_until || null,
+     done_at: done ? done_at || updated_at || null : null }));
 const WEEK_S = 7 * 86400;
 const isSnoozed = (t) => !t.done && t.snoozed_until && t.snoozed_until * 1000 > Date.now();
 // Other tabs of this app: tell them when something changed so they can refresh.
@@ -185,7 +186,8 @@ async function todoSave() {
 // items we actually changed, so nobody's edits are silently lost.
 function todoMerge(base, local, server) {
   const same = (a, b) => a && b && a.title === b.title && a.body === b.body && !!a.done === !!b.done
-    && !!a.in_progress === !!b.in_progress && (a.snoozed_until || null) === (b.snoozed_until || null);
+    && !!a.in_progress === !!b.in_progress && (a.snoozed_until || null) === (b.snoozed_until || null)
+    && (a.done_at || null) === (b.done_at || null);
   const B = new Map(base.map((t) => [t.id, t])), L = new Map(local.map((t) => [t.id, t]));
   const S = new Set(server.map((t) => t.id));
   const out = [];
@@ -245,10 +247,13 @@ function todoRenderItems(focusId, focusEnd = true) {
       <div class="tb${todo.open.has(t.id) ? "" : " hidden"}"><textarea class="body" placeholder="Details, links, sub-steps…"></textarea></div>
     </div>`;
   };
-  const shown = todo.items.filter((t) => !isSnoozed(t)), snoozed = todo.items.filter(isSnoozed);
-  const wasOpen = $("details.snoozed", box)?.open;
+  const shown = todo.items.filter((t) => !t.done && !isSnoozed(t)), snoozed = todo.items.filter(isSnoozed);
+  const completed = todo.items.filter((t) => t.done).sort((a, b) => (b.done_at || 0) - (a.done_at || 0));
+  const wasOpen = $("details.snoozed", box)?.open, doneOpen = $("details.completed", box)?.open;
   box.innerHTML = (shown.map(row).join("") || `<div class="muted empty">Nothing here yet. Click “Add item” or save a suggestion.</div>`)
-    + (snoozed.length ? `<details class="snoozed"${wasOpen ? " open" : ""}><summary class="muted">Snoozed (${snoozed.length})</summary>${snoozed.map(row).join("")}</details>` : "");
+    + (snoozed.length ? `<details class="snoozed"${wasOpen ? " open" : ""}><summary class="muted">Snoozed (${snoozed.length})</summary>${snoozed.map(row).join("")}</details>` : "")
+    + (todo.full && completed.length ? `<details class="completed"${doneOpen ? " open" : ""}><summary class="muted">Completed (${completed.length})</summary>${completed.map((t) =>
+        row(t).replace("<span></span><span></span>", `<span></span><span class="muted done-when">${t.done_at ? esc(fmtDate(t.done_at)) : ""}</span>`)).join("")}</details>` : "");
   box.querySelectorAll(".todo-item").forEach((row) => {
     const t = todo.items.find((x) => x.id === row.dataset.id);
     $(".tt", row).value = t.title;  // set as values, never as HTML
@@ -270,7 +275,7 @@ function todoRenderSuggested() {
 }
 
 function todoInsertAfter(idx) {
-  const t = { id: newId(), title: "", body: "", done: false, in_progress: false, snoozed_until: null };
+  const t = { id: newId(), title: "", body: "", done: false, in_progress: false, snoozed_until: null, done_at: null };
   todo.items.splice(idx + 1, 0, t);
   todoRenderItems(t.id);
   todoEdited();
@@ -300,8 +305,12 @@ async function todoLoad() {
   el.addEventListener("change", (e) => {
     if (!e.target.classList.contains("chk")) return;
     const [row, i] = itemOf(e);
-    todo.items[i].done = e.target.checked;
-    row.classList.toggle("done", e.target.checked);
+    const t = todo.items[i];
+    t.done = e.target.checked;
+    t.done_at = t.done ? Math.round(Date.now() / 1000) : null;
+    if (t.done) t.in_progress = false;
+    row.classList.toggle("done", t.done);
+    setTimeout(() => { todoRenderItems(); }, 400);  // brief beat so the check registers, then it moves away
     todoEdited();
   });
   el.addEventListener("click", async (e) => {
@@ -323,7 +332,13 @@ async function todoLoad() {
     if (hit && b.classList.contains("prog")) {
       const t = todo.items[hit[1]];
       t.in_progress = !t.in_progress;
-      if (t.in_progress) t.snoozed_until = null;  // starting it brings it back
+      if (t.in_progress) {
+        t.snoozed_until = null;  // starting it brings it back
+        todo.items.splice(hit[1], 1);  // and moves it to the bottom (above any blank rows)
+        let at = todo.items.length;
+        while (at > 0 && !todo.items[at - 1].title.trim() && !todo.items[at - 1].body.trim()) at--;
+        todo.items.splice(at, 0, t);
+      }
       todoRenderItems(); todoEdited(); return;
     }
     if (hit && b.classList.contains("snz")) {
@@ -339,7 +354,7 @@ async function todoLoad() {
       const t = todo.suggested.find((x) => x.id === sid);
       todo.suggested = todo.suggested.filter((x) => x.id !== sid);
       if (accept && t) {
-        const item = { id: t.id, title: t.title, body: t.body, done: false, in_progress: false, snoozed_until: null };
+        const item = { id: t.id, title: t.title, body: t.body, done: false, in_progress: false, snoozed_until: null, done_at: null };
         // If nobody else saved in between, the server list is exactly our base plus this item.
         if (r.version === todo.version + 1) { todo.base = [...todo.base, item]; todo.version = r.version; }
         // Insert above any trailing blank rows, so the empty "To do…" line stays at the bottom.
@@ -390,12 +405,17 @@ window.addEventListener("beforeunload", (e) => {
 });
 
 // ---------------------------------------------------------------- home
-async function home() {
-  if (!view.contains(todo.el)) {
+// Tabs: home = TODO + Upcoming; todos = full TODO list (with Completed) + meeting notes; upcoming = calendar.
+async function home(tab = "home") {
+  document.querySelectorAll("#tabs a").forEach((a) => a.classList.toggle("active", a.dataset.tab === tab));
+  const wantTodo = tab !== "upcoming", full = tab === "todos";
+  if (view.dataset.tab !== tab || !view.querySelector("#homeRest") || (wantTodo && !view.contains(todo.el))) {
+    view.dataset.tab = tab;
     view.innerHTML = '<div id="homeRest"></div>';
-    view.prepend(todo.el);  // kept across refreshes so typing is never interrupted
+    if (wantTodo) view.prepend(todo.el);  // kept across refreshes so typing is never interrupted
   }
-  todoLoad().catch(() => {});
+  if (todo.full !== full) { todo.full = full; if (todo.loaded) todoRenderKeepFocus(); }
+  if (wantTodo) todoLoad().catch(() => {});
   const s = await api("/api/state");
   $("#recBadge").classList.toggle("hidden", !s.recording);
   const up = s.upcoming.map((e) => {
@@ -414,16 +434,17 @@ async function home() {
       <div><div>${esc(m.title)}</div><div class="muted">${esc(fmtDate(m.rec_started_at || m.start_ts))}${m.transcript_source ? " · " + esc(m.transcript_source) + " transcript" : ""}</div></div>
       <span class="pill ${esc(m.status)}">${m.status === "processing" ? `processing ${progressPct(m.progress)}%` : esc(m.status)}</span>
     </div></a>`).join("");
+  const upHtml = `<h2>Upcoming</h2>
+    ${s.calendar_error ? `<div class="card muted">${esc(s.calendar_error)}</div>` : up || `<div class="muted">No upcoming meetings.</div>`}`;
+  const pastHtml = `<h2>Meetings &amp; notes</h2>
+    <div class="list">${past || `<div class="muted">No meetings yet.</div>`}</div>`;
   $("#homeRest").innerHTML = `
     ${s.recording ? `<div class="card row"><span class="rec">● Recording in progress</span><a href="#/m/${esc(s.recording)}">Open notes →</a></div>` : ""}
     <div class="card row">
       <input id="adhoc" class="text" placeholder="Meeting title (optional — generated from the discussion if blank)">
       <button id="adhocBtn" class="primary">${s.recording ? "Stop current &amp; record new" : "Record now"}</button>
     </div>
-    <h2>Upcoming</h2>
-    ${s.calendar_error ? `<div class="card muted">${esc(s.calendar_error)}</div>` : up || `<div class="muted">No upcoming meetings.</div>`}
-    <h2>Meetings</h2>
-    <div class="list">${past || `<div class="muted">No meetings yet.</div>`}</div>`;
+    ${tab === "todos" ? pastHtml : upHtml}`;
   $("#adhocBtn").onclick = async () => {
     const { id } = await api("/api/meetings", { method: "POST", body: { title: $("#adhoc").value } }).catch(alertErr);
     if (id) location.hash = `#/m/${id}`;
@@ -433,7 +454,7 @@ async function home() {
     const { id } = await api("/api/meetings", { method: "POST", body: { title: e.title, cal_uid: e.uid, start_ts: e.start_ts, end_ts: e.end_ts, attendees: e.attendees, location: e.location || "", join: b.dataset.join === "1" } }).catch(alertErr);
     if (id) location.hash = `#/m/${id}`;
   }));
-  timer = setTimeout(home, s.meetings.some((m) => m.status === "processing") ? 4000 : 15000);
+  timer = setTimeout(() => home(tab), s.meetings.some((m) => m.status === "processing") ? 4000 : 15000);
 }
 
 function alertErr(e) { alert(e.message); }
@@ -679,6 +700,8 @@ function route() {
   let m;
   if ((m = h.match(/^#\/m\/(.+)$/))) meeting(decodeURIComponent(m[1])).catch((e) => (view.textContent = e.message));
   else if ((m = h.match(/^#\/search\/(.+)$/))) search(decodeURIComponent(m[1])).catch((e) => (view.textContent = e.message));
+  else if (h === "#/todos") home("todos").catch((e) => (view.textContent = e.message));
+  else if (h === "#/upcoming") home("upcoming").catch((e) => (view.textContent = e.message));
   else home().catch((e) => (view.textContent = e.message));
 }
 window.addEventListener("hashchange", route);

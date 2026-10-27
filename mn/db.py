@@ -86,6 +86,7 @@ MIGRATIONS = [
     "alter table meetings add column progress text",
     "alter table todos add column in_progress integer not null default 0",
     "alter table todos add column snoozed_until real",
+    "alter table todos add column done_at real",
 ]
 
 
@@ -298,13 +299,13 @@ def save_todos(items, base_version=None):
         con.execute(f"delete from todos where status='active' and id not in ({marks})", keep)
         for pos, it in enumerate(items):
             con.execute(
-                "insert into todos(id,title,body,done,in_progress,snoozed_until,status,position,created_at,updated_at)"
-                " values(?,?,?,?,?,?,'active',?,?,?)"
+                "insert into todos(id,title,body,done,in_progress,snoozed_until,done_at,status,position,created_at,updated_at)"
+                " values(?,?,?,?,?,?,?,'active',?,?,?)"
                 " on conflict(id) do update set title=excluded.title, body=excluded.body, done=excluded.done,"
-                " in_progress=excluded.in_progress, snoozed_until=excluded.snoozed_until,"
+                " in_progress=excluded.in_progress, snoozed_until=excluded.snoozed_until, done_at=excluded.done_at,"
                 " status='active', position=excluded.position, updated_at=excluded.updated_at",
                 (it["id"], it["title"], it["body"], int(bool(it["done"])), int(bool(it.get("in_progress"))),
-                 it.get("snoozed_until"), pos, now, now))
+                 it.get("snoozed_until"), it.get("done_at") if it["done"] else None, pos, now, now))
         return _bump_todo_version(con)
 
 

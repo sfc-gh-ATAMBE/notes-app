@@ -64,6 +64,7 @@ class TodoItem(BaseModel):
     done: bool = False
     in_progress: bool = False
     snoozed_until: float | None = None  # epoch seconds; hidden from the main list until then
+    done_at: float | None = None        # when it was checked off (sorts the Completed section)
 
 
 class TodoDoc(BaseModel):

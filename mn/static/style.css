@@ -84,3 +84,11 @@ button.linkish { border:0; background:none; color:var(--accent); padding:4px 0; 
 .todo-item.wip .tt { font-weight: 500; }
 .todo details.snoozed { margin-top: 10px; }
 .todo details.snoozed .todo-item { opacity: .7; }
+
+/* Top tabs */
+#tabs { display: flex; gap: 4px; }
+#tabs a { padding: 6px 12px; border-radius: 8px; color: var(--muted, #666); text-decoration: none; white-space: nowrap; }
+#tabs a:hover { background: #f0f0f0; }
+#tabs a.active { background: #1a1a1a; color: #fff; }
+.todo details.completed { margin-top: 10px; }
+.todo details.completed .done-when { font-size: 12px; white-space: nowrap; }
