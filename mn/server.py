@@ -44,11 +44,15 @@ class NewMeeting(BaseModel):
     end_ts: float | None = None
     attendees: str = ""
     location: str = ""
-    join: bool = False  # also launch the meeting link, if the invite has one
+    join: bool = False  # reserve launch until the notes page acknowledges readiness
 
 
 class StartOpts(BaseModel):
     join: bool = False
+
+
+class NotesReady(BaseModel):
+    join_token: str = Field(min_length=1, max_length=128)
 
 
 class Note(BaseModel):
@@ -122,9 +126,8 @@ def calendar_insight_status():
 def new_meeting(body: NewMeeting):
     mid = db.create_meeting(body.title, body.start_ts or time.time(),
                             body.end_ts, body.cal_uid, body.attendees, body.location)
-    if body.start_recording:
-        _start(mid, body.join)
-    return {"id": mid}
+    token = _start(mid, body.join) if body.start_recording else None
+    return {"id": mid, **({"join_token": token} if token else {})}
 
 
 @app.get("/api/meetings/{mid}/live")
@@ -211,20 +214,34 @@ def edit_prep(mid: str, body: PrepEdit):
 
 
 def _start(mid, join=False):
-    """Start recording; with join, also launch the meeting's video link (Zoom/Meet/Teams/Webex only)."""
+    """Start recording; joining waits for the client to render the notes editor."""
     try:
         pipeline.recorder.start(mid)
     except RuntimeError as e:
         raise HTTPException(409, str(e))
     if join:
-        calendar_watch.open_join(calendar_watch.join_url((db.get_meeting(mid) or {}).get("location")))
+        return calendar_watch.pending_join(mid, calendar_watch.join_url((db.get_meeting(mid) or {}).get("location")))
 
 
 @app.post("/api/meetings/{mid}/start")
 def start(mid: str, opts: StartOpts | None = None):
     _must(mid)
-    _start(mid, (opts or StartOpts()).join)
-    return {"ok": True}
+    token = _start(mid, (opts or StartOpts()).join)
+    return {"ok": True, **({"join_token": token} if token else {})}
+
+
+@app.post("/api/meetings/{mid}/notes-ready")
+def notes_ready(mid: str, body: NotesReady):
+    _must(mid)
+    try:
+        joined = calendar_watch.join_notes_ready(mid, body.join_token)
+    except ValueError as e:
+        raise HTTPException(409, str(e))
+    except Exception as e:
+        # The notes and recording remain available even if macOS rejects the launch.
+        log.exception("meeting launch failed")
+        raise HTTPException(502, "Could not launch meeting; notes and recording are preserved.") from e
+    return {"ok": True, "joined": joined}
 
 
 @app.post("/api/meetings/{mid}/stop")

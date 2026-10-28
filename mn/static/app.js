@@ -566,8 +566,14 @@ async function home(tab = "home") {
   };
   view.querySelectorAll("button[data-ev]").forEach((b) => (b.onclick = async () => {
     const e = JSON.parse(b.dataset.ev);
-    const { id } = await api("/api/meetings", { method: "POST", body: { title: e.title, cal_uid: e.uid, start_ts: e.start_ts, end_ts: e.end_ts, attendees: e.attendees, location: e.location || "", join: b.dataset.join === "1" } }).catch(alertErr);
-    if (id) location.hash = `#/m/${id}`;
+    b.disabled = true;
+    const requestedFrom = location.hash;
+    try {
+      const result = await api("/api/meetings", { method: "POST", body: { title: e.title, cal_uid: e.uid, start_ts: e.start_ts, end_ts: e.end_ts, attendees: e.attendees, location: e.location || "", join: b.dataset.join === "1" } });
+      if (location.hash !== requestedFrom) throw new Error("Notes navigation changed; meeting was not joined.");
+      await openNotes(result.id, result.join_token);
+    } catch (err) { alertErr(err); }
+    finally { b.disabled = false; }
   }));
   timer = setTimeout(() => home(tab), s.meetings.some((m) => m.status === "processing") ? 4000 : 15000);
 }
@@ -621,6 +627,33 @@ async function loadPrep(mid, poll = 0, startTs = 0) {
 }
 
 // ---------------------------------------------------------------- meeting
+// Two animation frames provide a paint opportunity, not a guessed elapsed-time delay.
+async function renderNotesThenJoin(mid, token) {
+  clearTimeout(timer);
+  await meeting(mid);
+  if (!token) return;
+  const note = $("#note");
+  await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+  if (location.hash !== `#/m/${encodeURIComponent(mid)}` || !note || $("#note") !== note
+      || !note.isConnected || document.visibilityState !== "visible") {
+    throw new Error("Notes are no longer ready; meeting was not joined.");
+  }
+  note.focus();
+  await api(`/api/meetings/${encodeURIComponent(mid)}/notes-ready`, { method: "POST", body: { join_token: token } });
+}
+
+async function openNotes(mid, token) {
+  history.pushState(null, "", `#/m/${encodeURIComponent(mid)}`);
+  await renderNotesThenJoin(mid, token);
+}
+
+async function startNotes(mid, join) {
+  const requestedFrom = location.hash;
+  const result = await api(`/api/meetings/${encodeURIComponent(mid)}/start`, { method: "POST", body: { join } });
+  if (location.hash !== requestedFrom) throw new Error("Notes navigation changed; meeting was not joined.");
+  await openNotes(mid, result.join_token);
+}
+
 const segHtml = (s) => `<div class="seg ${s.mentions_me ? "me-mention" : ""}" data-start="${s.start_s}"><span class="ts" data-ts="${fmtTs(s.start_s)}">${fmtTs(s.start_s)}</span><span class="spk">${esc(s.speaker)}:</span>${esc(s.text)}</div>`;
 
 // Live transcript while recording: committed segments are appended, the provisional tail
@@ -649,7 +682,9 @@ function liveTranscript(mid, after) {
 
 async function meeting(mid) {
   if (liveES) { liveES.close(); liveES = null; }
+  const notesHash = location.hash;
   const d = await api(`/api/meetings/${encodeURIComponent(mid)}`);
+  if (location.hash !== notesHash) throw new Error("Notes navigation changed; meeting was not joined.");
   const m = d.meeting;
   $("#recBadge").classList.toggle("hidden", !d.recording);
   const names = [...d.my_names].sort((a, b) => b.length - a.length);
@@ -711,7 +746,15 @@ async function meeting(mid) {
   }
 
   const act = (id, path, body) => { const b = $(id); if (b) b.onclick = () => api(`/api/meetings/${encodeURIComponent(mid)}/${path}`, { method: "POST", body }).then(() => meeting(mid)).catch(alertErr); };
-  act("#start", "start", { join: false }); act("#startJoin", "start", { join: true });
+  for (const [selector, join] of [["#start", false], ["#startJoin", true]]) {
+    const button = $(selector);
+    if (button) button.onclick = async () => {
+      button.disabled = true;
+      try { await startNotes(mid, join); }
+      catch (err) { alertErr(err); }
+      finally { button.disabled = false; }
+    };
+  }
   act("#stop", "stop"); act("#reprocess", "reprocess"); act("#zoom", "zoom");
   if (m.cal_uid) loadPrep(mid, 0, m.start_ts);
 
@@ -813,7 +856,12 @@ function route() {
   if (liveES) { liveES.close(); liveES = null; }
   const h = location.hash;
   let m;
-  if ((m = h.match(/^#\/m\/(.+)$/))) meeting(decodeURIComponent(m[1])).catch((e) => (view.textContent = e.message));
+  if ((m = h.match(/^#\/m\/([^?]+)(?:\?join=([A-Za-z0-9_-]+))?$/))) {
+    const mid = decodeURIComponent(m[1]), token = m[2];
+    // Remove the one-shot token before any refresh; only this navigation may consume it.
+    if (token) history.replaceState(null, "", `#/m/${encodeURIComponent(mid)}`);
+    renderNotesThenJoin(mid, token).catch(alertErr);
+  }
   else if ((m = h.match(/^#\/search\/(.+)$/))) search(decodeURIComponent(m[1])).catch((e) => (view.textContent = e.message));
   else if (h === "#/todos") home("todos").catch((e) => (view.textContent = e.message));
   else if (h === "#/upcoming") home("upcoming").catch((e) => (view.textContent = e.message));

@@ -6,6 +6,7 @@ event is reminded at its new time and a removed event is never reminded.
 """
 import logging
 import re
+import secrets
 import subprocess
 import threading
 import time
@@ -23,6 +24,44 @@ log = logging.getLogger("mn")
 
 _events_cache = {"at": 0.0, "events": []}
 _reminded: set[str] = set()
+_pending_joins = {}
+_join_lock = threading.Lock()
+JOIN_READY_SECONDS = 120
+
+
+def pending_join(mid, url):
+    """Reserve a single-use launch; only the rendered notes page may acknowledge it."""
+    if not url or not JOIN_RX.fullmatch(url):
+        return None
+    with _join_lock:
+        now = time.monotonic()
+        for token, pending in list(_pending_joins.items()):
+            if pending[2] <= now or pending[0] == mid:
+                del _pending_joins[token]
+        token = secrets.token_urlsafe(32)
+        _pending_joins[token] = (mid, url, now + JOIN_READY_SECONDS)
+        return token
+
+
+def cancel_join(token):
+    with _join_lock:
+        _pending_joins.pop(token, None)
+
+
+def join_notes_ready(mid, token):
+    """Consume before dispatch, including on failure: retries must never launch twice."""
+    with _join_lock:
+        pending = _pending_joins.get(token)
+        if not pending or pending[0] != mid:
+            raise ValueError("No pending join for this notes page.")
+        del _pending_joins[token]
+    if pending[2] <= time.monotonic():
+        raise ValueError("Join request expired. Use Join & take notes again.")
+    with recorder.lock:
+        if recorder.active != mid:
+            raise ValueError("Recording stopped or switched; meeting was not joined.")
+        return open_join(pending[1])
+
 
 DIALOG = """
 on run argv
@@ -63,7 +102,7 @@ def join_url(text):
 def open_join(url):
     """Launch the meeting (macOS hands zoom.us/meet links to the Zoom app or browser)."""
     if url and JOIN_RX.fullmatch(url):
-        subprocess.Popen(["open", url])
+        subprocess.run(["open", url], check=True, timeout=15)
         return True
     return False
 
@@ -137,13 +176,23 @@ def _prompt(ev):
     if choice not in ("Take notes", "Join & take notes"):
         return
     mid = db.create_meeting(ev["title"], ev["start_ts"], ev["end_ts"], ev["uid"], ev["attendees"], ev["location"])
-    if choice == "Join & take notes":
-        open_join(link)
+    token = None
     try:
         recorder.start(mid)
+        if choice == "Join & take notes":
+            token = pending_join(mid, link)
     except Exception as e:
         db.update_meeting(mid, error=str(e))
-    webbrowser.open(f"http://127.0.0.1:{cfg['port']}/#/m/{mid}")
+    notes_url = f"http://127.0.0.1:{cfg['port']}/#/m/{mid}"
+    if token:
+        notes_url += f"?join={token}"
+    try:
+        if not webbrowser.open(notes_url):
+            raise RuntimeError("Could not open notes; meeting was not joined.")
+    except Exception as e:
+        cancel_join(token)
+        db.update_meeting(mid, error=str(e))
+        log.exception("opening calendar notes failed")
 
 
 def _accepted(ev):
