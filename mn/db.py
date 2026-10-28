@@ -85,6 +85,11 @@ create table if not exists slack_poll_state (
   value text not null
 );
 
+create table if not exists calendar_insight_state (
+  key text primary key,
+  value text not null
+);
+
 create table if not exists meta (
   key text primary key,
   value integer not null

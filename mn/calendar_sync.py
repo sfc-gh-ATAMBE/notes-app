@@ -40,7 +40,18 @@ def _people(raw):
     return out
 
 
-def normalize(raw):
+def _working_location(raw):
+    if not isinstance(raw, dict):
+        return {}
+    office = raw.get("officeLocation") or {}
+    custom = raw.get("customLocation") or {}
+    return {"type": _clean(raw.get("type"), 40),
+            "office": {k: _clean(office.get(k), 200) for k in
+                       ("label", "buildingId", "floorId", "deskId")} if isinstance(office, dict) else {},
+            "custom": _clean(custom.get("label"), 200) if isinstance(custom, dict) else ""}
+
+
+def normalize(raw, include_notices=False):
     """Validate the automation's JSON and convert it to the watcher's event format."""
     if not isinstance(raw, dict) or raw.get("ok") is not True or not isinstance(raw.get("events"), list):
         raise ValueError('expected {"ok": true, "events": [...]}')
@@ -50,7 +61,7 @@ def normalize(raw):
     for e in raw["events"]:
         if not isinstance(e, dict) or not e.get("id") or not e.get("start"):
             raise ValueError(f"event missing id/start: {str(e)[:120]}")
-        if e.get("all_day") or e.get("status") == "cancelled":
+        if (e.get("all_day") and not include_notices) or e.get("status") == "cancelled":
             continue
         if str(e.get("my_response", "")).lower() == "declined":
             continue
@@ -63,6 +74,14 @@ def normalize(raw):
             "title": _clean(e.get("title"), 300) or "Untitled meeting",
             "start_ts": start,
             "end_ts": max(end, start + 60),
+            "insight_end_ts": end if e.get("end") else start,  # insights never invent duration for invalid intervals
+            "all_day": bool(e.get("all_day")),
+            "status": _clean(e.get("status"), 30),
+            "transparency": _clean(e.get("transparency"), 30),
+            "event_type": _clean(e.get("event_type"), 40),
+            "physical_location": _clean(e.get("physical_location", e.get("location")), 300),
+            "organizer_self": bool(e.get("organizer_self")),
+            "working_location": _working_location(e.get("working_location")),
             "attendees": ", ".join(_clean(a, 120) for a in attendees[:40]),
             "location": _clean(e.get("location"), 300),
             # accepted | tentative | needsAction | "" (no attendee list, e.g. my own event)
@@ -99,7 +118,7 @@ def import_snapshot(raw, stamp=None):
     config.DATA_DIR.mkdir(parents=True, exist_ok=True)
     tmp = SNAPSHOT.with_suffix(".tmp")
     tmp.write_text(json.dumps({"fetched_at": stamp, "source": raw.get("source", "desktop"),
-                               "events": events}, indent=1))
+                               "events": events, "insight_events": normalize(raw, include_notices=True)}, indent=1))
     tmp.chmod(0o600)
     os.replace(tmp, SNAPSHOT)
     moved = _sync_meetings(events)

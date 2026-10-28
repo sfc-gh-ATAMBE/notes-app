@@ -41,6 +41,11 @@ textarea { min-height:70px; resize:vertical; }
 .answer { white-space:pre-wrap; margin-top:8px; }
 .bar { height:10px; background:var(--line); border-radius:99px; overflow:hidden; margin:10px 0 6px; }
 .bar .fill { height:100%; background:var(--accent); border-radius:99px; transition: width .6s ease; }
+/* Calendar insights are isolated from the persistent TODO editor. */
+.calendar-insights { overflow-wrap:anywhere; }
+.calendar-insights h2 { margin:0 0 8px; }
+.calendar-insights ul { padding-left:20px; }
+.calendar-insights li { margin:8px 0; }
 /* TODO document */
 .todo h2 { margin:0; }
 .todo .grow { flex:1; }

@@ -13,7 +13,7 @@ from pydantic import BaseModel, Field, field_validator
 
 from .deadlines import validate_due_date
 
-from . import audio_retention, calendar_nova, calendar_sync, calendar_watch, config, db, live, pipeline, prep, slack_todos, summarize
+from . import audio_retention, calendar_insights, calendar_nova, calendar_sync, calendar_watch, config, db, live, pipeline, prep, slack_todos, summarize
 
 log = logging.getLogger("mn")
 STATIC = Path(__file__).parent / "static"
@@ -111,6 +111,11 @@ def state():
         events, cal_error = [], f"Calendar fetch failed: {e}"
     return {"recording": pipeline.recorder.active, "recorder": pipeline.recorder.status(), "upcoming": events,
             "calendar_error": cal_error, "meetings": db.list_meetings(100)}
+
+
+@app.get("/api/calendar/insights")
+def calendar_insight_status():
+    return calendar_insights.current()
 
 
 @app.post("/api/meetings")

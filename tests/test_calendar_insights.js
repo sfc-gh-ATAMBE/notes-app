@@ -1,0 +1,32 @@
+// Test the actual renderer without a browser, network, or live calendar.
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const vm = require('node:vm');
+const path = require('node:path');
+const source = fs.readFileSync(path.join(__dirname, '../mn/static/app.js'), 'utf8');
+const context = vm.createContext({});
+const between = (start, end) => source.slice(source.indexOf(start), source.indexOf(end, source.indexOf(start)));
+vm.runInContext(between('const esc =', '// Bright primary') + '\n' + between('function calendarInsightsHtml(', '// Tabs:'), context);
+const render = data => vm.runInContext(`calendarInsightsHtml(${JSON.stringify(data)})`, context);
+const base = {day: '2026-10-28', status: 'ready', freshness: {fetched_at: 1793199600}, conflicts: [], notices: []};
+assert.equal(render(base), '');
+assert.match(render(null), /unavailable/);
+assert.match(render({...base, status: 'stale'}), /not an all-clear/);
+assert.match(render({...base, status: 'unavailable'}), /waiting for a successful refresh/);
+const event = {title: '<img src=x onerror="bad()">', start_ts: 1793199600, end_ts: 1793203200};
+const populated = {...base, conflicts: [{kind: 'potential', events: [event, event]}],
+  notices: [{kind: 'Office', evidence: ['<script>bad()</script>'], source: {...event, all_day: true}}]};
+const html = render(populated);
+assert.match(html, /Potential conflict/);
+assert.match(html, /all day/);
+assert.match(html, /Source:/);
+assert.match(html, /&lt;img/);
+assert.match(html, /&lt;script/);
+assert.doesNotMatch(html, /<img|<script/);
+assert.match(html, /aria-labelledby="calendarInsightHeading"/);
+assert.match(render({...populated, conflicts: [{kind: 'definite', events: [event, event]}]}), /<strong>Overlap/);
+assert.match(source, /id="calendarInsights"><\/div><div id="homeRest"/);
+assert.match(source, /\$\("#calendarInsights"\)\.after\(todo\.el\)/);
+assert.match(source, /\$\("#calendarInsights"\)\.innerHTML = tab === "todos"/);
+assert.match(source, /api\("\/api\/calendar\/insights"\)/);
+console.log('PASS insights escaping, accessible card, evidence/times, stale state and isolated TODO placement');

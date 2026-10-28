@@ -13,7 +13,7 @@ import threading
 import time
 from datetime import datetime, timedelta, timezone
 
-from . import calendar_sync, nova
+from . import calendar_insights, calendar_sync, nova
 
 log = logging.getLogger("mn")
 
@@ -57,6 +57,11 @@ def _convert(e):
         "all_day": "dateTime" not in start,
         "status": e.get("status", ""),
         "my_response": me.get("response", ""),
+        "organizer_self": bool((e.get("organizer") or {}).get("self")),
+        "physical_location": e.get("location") or "",
+        "transparency": e.get("transparency", "opaque"),
+        "event_type": e.get("eventType", "default"),
+        "working_location": e.get("workingLocationProperties") or {},
         "attendees": [p["name"] or p["email"] for p in people][:40],
         "people": people[:60],
         "organizer_email": ((e.get("organizer") or {}).get("email") or "").lower(),
@@ -70,22 +75,34 @@ def fetch_raw():
     s = nova.Session("calendar")
     now = datetime.now(timezone.utc)
     args = {"calendarId": "primary", "singleEvents": True, "orderBy": "startTime", "maxResults": 250,
-            "timeMin": (now - timedelta(hours=2)).isoformat(), "timeMax": (now + timedelta(hours=48)).isoformat()}
+            "timeMin": datetime.combine(datetime.now().date(), datetime.min.time()).astimezone().isoformat(), "timeMax": (now + timedelta(hours=48)).isoformat()}
     events, pages = [], 0
     while True:
         page = s.call_json("list_events", args)
+        if not isinstance(page, dict) or not any(isinstance(page.get(key), list) for key in ("events", "items")):
+            raise ValueError("calendar fetch incomplete: missing event list")
         events += page.get("events") or page.get("items") or []
         pages += 1
         token = page.get("nextPageToken")
-        if not token or pages >= 10:
+        if not token:
             break
+        if pages >= 10:
+            raise ValueError("calendar fetch incomplete: pagination limit reached")
         args = dict(args, pageToken=token)
-    return {"ok": True, "source": "nova", "events": [_convert(e) for e in events if e.get("id")]}
+    active = [event for event in events if isinstance(event, dict) and event.get("status") != "cancelled"]
+    if any(not isinstance(event, dict) for event in events) or any(not event.get("id") for event in active):
+        raise ValueError("calendar fetch incomplete: malformed event")
+    return {"ok": True, "source": "nova", "events": [_convert(event) for event in active]}
 
 
 def pull():
     with _lock:
-        n, moved = calendar_sync.import_snapshot(fetch_raw())
+        try:
+            n, moved = calendar_sync.import_snapshot(fetch_raw())
+            calendar_insights.current(notify=True)
+        except Exception:
+            calendar_insights.failed()
+            raise
         return f"imported {n} events from Nova ({moved} meeting times updated)"
 
 

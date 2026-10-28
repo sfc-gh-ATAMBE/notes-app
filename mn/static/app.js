@@ -505,18 +505,33 @@ window.addEventListener("beforeunload", (e) => {
 });
 
 // ---------------------------------------------------------------- home
+function calendarInsightsHtml(data) {
+  if (!data) return '<section class="card calendar-insights" aria-label="Calendar insights"><p>Calendar insights unavailable. Waiting for a successful refresh.</p></section>';
+  const stale = data.status !== "ready";
+  if (!stale && !data.conflicts.length && !data.notices.length) return "";
+  const source = (ev) => `${esc(ev.title)} (${ev.all_day ? "all day" : esc(fmtDate(ev.start_ts)) + " - " + esc(fmtDate(ev.end_ts))})`;
+  return `<section class="card calendar-insights" aria-labelledby="calendarInsightHeading">
+    <h2 id="calendarInsightHeading">Calendar &amp; location: ${esc(data.day)}</h2>
+    ${stale ? `<p class="muted">${data.status === "stale" ? "Stale calendar data" : "Calendar insights unavailable"}. Last fetched: ${esc(fmtDate(data.freshness.fetched_at)) || "unknown"}. This is not an all-clear; waiting for a successful refresh.</p>` : ""}
+    ${data.conflicts.length ? `<ul>${data.conflicts.map((conflict) => `<li><strong>${conflict.kind === "definite" ? "Overlap" : "Potential conflict (tentative / unanswered)"}</strong>: ${conflict.events.map(source).join(" and ")}</li>`).join("")}</ul>` : ""}
+    ${data.notices.length ? `<ul>${data.notices.map((notice) => `<li><strong>${esc(notice.kind)}${notice.potential ? " (potential)" : ""}</strong>: ${notice.evidence.map(esc).join("; ")}<div class="muted">Source: ${source(notice.source)}</div></li>`).join("")}</ul>` : ""}
+  </section>`;
+}
+
 // Tabs: home = TODO + Upcoming; todos = full TODO list (with Completed) + meeting notes; upcoming = calendar.
 async function home(tab = "home") {
   document.querySelectorAll("#tabs a").forEach((a) => a.classList.toggle("active", a.dataset.tab === tab));
   const wantTodo = tab !== "upcoming", full = tab === "todos";
   if (view.dataset.tab !== tab || !view.querySelector("#homeRest") || (wantTodo && !view.contains(todo.el))) {
     view.dataset.tab = tab;
-    view.innerHTML = '<div id="homeRest"></div>';
-    if (wantTodo) view.prepend(todo.el);  // kept across refreshes so typing is never interrupted
+    view.innerHTML = '<div id="calendarInsights"></div><div id="homeRest"></div>';
+    if (wantTodo) $("#calendarInsights").after(todo.el);  // kept across refreshes so typing is never interrupted
   }
   if (todo.full !== full) { todo.full = full; if (todo.loaded) todoRenderKeepFocus(); }
   if (wantTodo) todoLoad().catch(() => {});
-  const s = await api("/api/state");
+  const [s, insights] = await Promise.all([api("/api/state"), api("/api/calendar/insights").catch(() => null)]);
+  if (view.dataset.tab !== tab || !$("#calendarInsights")) return;
+  $("#calendarInsights").innerHTML = tab === "todos" ? "" : calendarInsightsHtml(insights);
   $("#recBadge").classList.toggle("hidden", !s.recording);
   const up = s.upcoming.map((e) => {
     const cls = startCls(e.start_ts);

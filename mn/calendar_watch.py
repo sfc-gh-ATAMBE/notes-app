@@ -150,7 +150,9 @@ def _accepted(ev):
     """Popups only for invites I accepted. Events without an attendee list (my own blocks) count;
     tentative and not-yet-answered invites don't. Events from the legacy ICS feed have no response
     field and keep the old behavior."""
-    return ev.get("my_response", "accepted").lower() in ("accepted", "")
+    return (ev.get("my_response", "accepted").lower() in ("accepted", "")
+            and ev.get("event_type") not in ("workingLocation", "outOfOffice", "focusTime")
+            and ev.get("transparency", "").lower() not in ("transparent", "free"))
 
 
 def watch():
