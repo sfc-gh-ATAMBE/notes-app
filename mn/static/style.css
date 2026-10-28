@@ -56,6 +56,15 @@ textarea { min-height:70px; resize:vertical; }
 .todo-item:hover .del, .todo-item:focus-within .del { visibility:visible; }
 .todo-item .tb { grid-column: 4 / 8; }
 .todo-item .tb textarea { min-height:60px; font-size:14px; }
+.todo-item .due-label { grid-column:4 / 8; }
+.deadline-editor { display:flex; flex-wrap:wrap; align-items:center; gap:12px; margin:4px 0 8px; }
+.deadline-editor label { font-size:13px; color:var(--muted); }
+.deadline-editor input { font:inherit; padding:3px 6px; border:1px solid var(--line); border-radius:6px; }
+.todo-item .tt { min-width:0; }
+@media (max-width:600px) {
+  .todo-item { grid-template-columns:14px 22px 20px minmax(0,1fr) auto auto 24px; }
+  .todo-item .prog, .todo-item .snz { padding:2px 4px; font-size:11px; }
+}
 .todo .empty { padding:6px 0; }
 button.linkish { border:0; background:none; color:var(--accent); padding:4px 0; }
 .sugg-item { display:flex; justify-content:space-between; gap:12px; align-items:center; background:#f2f9fc; border:1px dashed var(--accent); border-radius:8px; padding:8px 12px; margin:6px 0; }

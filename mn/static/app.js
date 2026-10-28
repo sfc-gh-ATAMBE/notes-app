@@ -125,9 +125,42 @@ const todo = {
 };
 const newId = () => (crypto.randomUUID ? crypto.randomUUID() : Date.now().toString(36) + Math.random().toString(36).slice(2, 10));
 const snap = (items) => items.map(({ id, title, body, done, in_progress, snoozed_until, done_at, updated_at,
-                                    source, source_requester, source_url }) =>
+                                    source, source_requester, source_url, due_date }) =>
   ({ id, title, body, done: !!done, in_progress: !!in_progress, snoozed_until: snoozed_until || null,
-     done_at: done ? done_at || updated_at || null : null, source, source_requester, source_url }));
+     done_at: done ? done_at || updated_at || null : null, due_date: due_date || null, source, source_requester, source_url }));
+// Build ordinal days from local calendar components, never elapsed hours across DST.
+function calendarDay(year, month, day) {
+  const date = new Date(0);
+  date.setUTCFullYear(year, month - 1, day); date.setUTCHours(0, 0, 0, 0);
+  return date.getTime() / 86400000;
+}
+function deadlineLabel(value, now = new Date()) {
+  if (!value) return "";
+  const [year, month, day] = value.split("-").map(Number);
+  const days = calendarDay(year, month, day) - calendarDay(now.getFullYear(), now.getMonth() + 1, now.getDate());
+  if (days < 0) return `Overdue ${-days} day${days === -1 ? "" : "s"}`;
+  if (days === 0) return "Due today";
+  if (days === 1) return "Due tomorrow";
+  if (days < 14) return `Due in ${days} days`;
+  return `Due ${value}`;
+}
+const localDateString = (now = new Date()) => `${String(now.getFullYear()).padStart(4, "0")}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
+const deadlineBucket = (t) => t.due_date || "";
+const canReorder = (a, b) => !!a && !!b && !a.done && !b.done && !isSnoozed(a) && !isSnoozed(b)
+  && deadlineBucket(a) === deadlineBucket(b);
+const urgencyOrder = (items) => [...items].sort((a, b) => (a.due_date || "9999-99-99").localeCompare(b.due_date || "9999-99-99"));
+function startTodo(items, index) {
+  const task = items[index];
+  task.in_progress = !task.in_progress;
+  if (!task.in_progress) return;
+  task.snoozed_until = null;
+  items.splice(index, 1);
+  let at = index;
+  items.forEach((other, position) => {
+    if (canReorder(task, other) && (other.title.trim() || other.body.trim())) at = position + 1;
+  });
+  items.splice(at, 0, task);
+}
 const WEEK_S = 7 * 86400;
 const isSnoozed = (t) => !t.done && t.snoozed_until && t.snoozed_until * 1000 > Date.now();
 // Other tabs of this app: tell them when something changed so they can refresh.
@@ -189,14 +222,20 @@ async function todoSave() {
 function todoMerge(base, local, server) {
   const same = (a, b) => a && b && a.title === b.title && a.body === b.body && !!a.done === !!b.done
     && !!a.in_progress === !!b.in_progress && (a.snoozed_until || null) === (b.snoozed_until || null)
-    && (a.done_at || null) === (b.done_at || null);
+    && (a.done_at || null) === (b.done_at || null) && (a.due_date || null) === (b.due_date || null);
   const B = new Map(base.map((t) => [t.id, t])), L = new Map(local.map((t) => [t.id, t]));
   const S = new Set(server.map((t) => t.id));
   const out = [];
   for (const s of server) {
     const l = L.get(s.id), b = B.get(s.id);
     if (!l) { if (!(b && same(b, s))) out.push(s); continue; }  // we deleted it: keep only if they changed it
-    out.push(b && !same(l, b) ? l : s);                          // ours if we edited it, else theirs
+    // Merge editable fields individually so a local deadline does not erase remote text/provenance.
+    const merged = { ...s };
+    if (b) for (const key of ["title", "body", "done", "in_progress", "snoozed_until", "done_at", "due_date"]) {
+      const norm = (value) => ["done", "in_progress"].includes(key) ? !!value : value ?? null;
+      if (norm(l[key]) !== norm(b[key])) merged[key] = l[key];
+    }
+    out.push(b ? merged : l);
   }
   // Our new items (and ones we edited that the other tab deleted) go after their previous neighbour.
   local.forEach((l, i) => {
@@ -212,7 +251,7 @@ function todoMerge(base, local, server) {
 // Re-render the list without losing the cursor (used when another tab's changes arrive).
 function todoRenderKeepFocus() {
   const a = document.activeElement, row = a?.closest?.(".todo-item");
-  const id = row?.dataset.id, cls = a?.classList?.contains("body") ? ".body" : ".tt";
+  const id = row?.dataset.id, cls = a?.classList?.contains("body") ? ".body" : a?.classList?.contains("due-date") ? ".due-date" : ".tt";
   const sel = id ? [a.selectionStart, a.selectionEnd] : null;
   todoRenderItems();
   if (!id) return;
@@ -241,17 +280,18 @@ function todoRenderItems(focusId, focusEnd = true) {
     const until = snz ? new Date(t.snoozed_until * 1000).toLocaleDateString(undefined, { month: "short", day: "numeric" }) : "";
     return `
     <div class="todo-item${t.done ? " done" : ""}${t.in_progress && !t.done ? " wip" : ""}" data-id="${esc(t.id)}">
-      <span class="drag" title="Drag to reorder">${!t.done && !snz ? "⋮⋮" : ""}</span>
+      <span class="drag" title="Drag within the same deadline (or undated items)">${!t.done && !snz ? "⋮⋮" : ""}</span>
       <button class="tgl${t.body ? " has-body" : ""}" title="Details">${todo.open.has(t.id) ? "▾" : "▸"}</button>
       <input type="checkbox" class="chk" ${t.done ? "checked" : ""}>
       <input class="tt" placeholder="To do…">
       ${t.done ? "<span></span><span></span>" : `<button class="prog${t.in_progress ? " on" : ""}" title="${t.in_progress ? "Mark not started" : "Mark in progress"}">${t.in_progress ? "In progress" : "Start"}</button>
       <button class="snz" title="${snz ? "Bring back now" : "Hide for one week"}">${snz ? `Until ${esc(until)} ×` : "Snooze 1w"}</button>`}
       <button class="del" title="Delete">×</button>
-      <div class="tb${todo.open.has(t.id) ? "" : " hidden"}">${slackProvenance(t)}<textarea class="body" placeholder="Details, links, sub-steps…"></textarea></div>
+      ${t.due_date ? `<span class="due-label muted${!t.done && t.due_date < localDateString() ? " err" : ""}">${esc(deadlineLabel(t.due_date))}</span>` : ""}
+      <div class="tb${todo.open.has(t.id) ? "" : " hidden"}">${slackProvenance(t)}<div class="deadline-editor"><label>Deadline <input type="date" class="due-date" value="${esc(t.due_date || "")}"></label><button class="due-clear linkish" ${t.due_date ? "" : "disabled"}>Clear deadline</button></div><textarea class="body" placeholder="Details, links, sub-steps…"></textarea></div>
     </div>`;
   };
-  const shown = todo.items.filter((t) => !t.done && !isSnoozed(t)), snoozed = todo.items.filter(isSnoozed);
+  const shown = urgencyOrder(todo.items.filter((t) => !t.done && !isSnoozed(t))), snoozed = todo.items.filter(isSnoozed);
   const completed = todo.items.filter((t) => t.done).sort((a, b) => (b.done_at || 0) - (a.done_at || 0));
   const wasOpen = $("details.snoozed", box)?.open, doneOpen = $("details.completed", box)?.open;
   box.innerHTML = (shown.map(row).join("") || `<div class="muted empty">Nothing here yet. Click “Add item” or save a suggestion.</div>`)
@@ -288,13 +328,13 @@ function todoRenderSuggested() {
   const box = $(".sugg", todo.el);
   box.innerHTML = todo.suggested.length ? `<div class="muted">Suggested for review (meetings and Slack):</div>` + todo.suggested.map((t) => `
     <div class="sugg-item" data-id="${esc(t.id)}">
-      <div><div>${esc(t.title)}</div><div class="muted">${esc(t.body)}${t.meeting_id ? ` · <a href="#/m/${esc(t.meeting_id)}">open meeting</a>` : ""}</div>${slackProvenance(t)}</div>
+      <div><div>${esc(t.title)}</div>${t.due_date ? `<div class="muted">${esc(deadlineLabel(t.due_date))}</div>` : ""}<div class="muted">${esc(t.body)}${t.meeting_id ? ` · <a href="#/m/${esc(t.meeting_id)}">open meeting</a>` : ""}</div>${slackProvenance(t)}</div>
       <div class="actions"><button class="primary s-accept">Save</button><button class="s-dismiss">Dismiss</button></div>
     </div>`).join("") : "";
 }
 
 function todoInsertAfter(idx) {
-  const t = { id: newId(), title: "", body: "", done: false, in_progress: false, snoozed_until: null, done_at: null };
+  const t = { id: newId(), title: "", body: "", done: false, in_progress: false, snoozed_until: null, done_at: null, due_date: null };
   todo.items.splice(idx + 1, 0, t);
   todoRenderItems(t.id);
   todoEdited();
@@ -325,12 +365,15 @@ async function todoLoad() {
   });
   el.addEventListener("dragover", (e) => {
     const row = e.target.closest(".items > .todo-item"); if (!dragId || !row || row.dataset.id === dragId) return;
+    clearMarks();
+    if (!canReorder(todo.items.find((t) => t.id === dragId), todo.items.find((t) => t.id === row.dataset.id))) return;
     e.preventDefault();
     const r = row.getBoundingClientRect(), after = e.clientY > r.top + r.height / 2;
     clearMarks(); row.classList.add(after ? "drop-after" : "drop-before");
   });
   el.addEventListener("drop", (e) => {
     const row = e.target.closest(".items > .todo-item"); if (!dragId || !row) return;
+    if (row.dataset.id === dragId || !canReorder(todo.items.find((t) => t.id === dragId), todo.items.find((t) => t.id === row.dataset.id))) return;
     e.preventDefault();
     const after = row.classList.contains("drop-after");
     const from = todo.items.findIndex((x) => x.id === dragId);
@@ -356,6 +399,11 @@ async function todoLoad() {
     todoEdited();
   });
   el.addEventListener("change", (e) => {
+    if (e.target.classList.contains("due-date")) {
+      const hit = itemOf(e); if (!hit || !e.target.validity.valid) return;
+      todo.items[hit[1]].due_date = e.target.value || null;
+      todoEdited(); todoRenderKeepFocus(); return;
+    }
     if (!e.target.classList.contains("chk")) return;
     const [row, i] = itemOf(e);
     const t = todo.items[i];
@@ -379,19 +427,15 @@ async function todoLoad() {
       if (todo.open.has(id)) $(".body", row).focus();
       return;
     }
+    if (hit && b.classList.contains("due-clear")) {
+      todo.items[hit[1]].due_date = null; todoRenderItems(); todoEdited(); return;
+    }
     if (hit && b.classList.contains("del")) {
       todo.items.splice(hit[1], 1); todoRenderItems(); todoEdited(); return;
     }
     if (hit && b.classList.contains("prog")) {
-      const t = todo.items[hit[1]];
-      t.in_progress = !t.in_progress;
-      if (t.in_progress) {
-        t.snoozed_until = null;  // starting it brings it back
-        todo.items.splice(hit[1], 1);  // and moves it to the bottom (above any blank rows)
-        let at = todo.items.length;
-        while (at > 0 && !todo.items[at - 1].title.trim() && !todo.items[at - 1].body.trim()) at--;
-        todo.items.splice(at, 0, t);
-      }
+      // Starting brings it back and moves it only within its urgency group.
+      startTodo(todo.items, hit[1]);
       todoRenderItems(); todoEdited(); return;
     }
     if (hit && b.classList.contains("snz")) {
@@ -431,8 +475,11 @@ async function todoLoad() {
       todo.items.splice(i, 1);
       todoRenderItems(todo.items[Math.max(0, i - 1)]?.id);
       todoEdited();
-    } else if (e.key === "ArrowUp" && i > 0) { e.preventDefault(); $(`.todo-item[data-id="${CSS.escape(todo.items[i - 1].id)}"] .tt`, el).focus(); }
-    else if (e.key === "ArrowDown" && i < todo.items.length - 1) { e.preventDefault(); $(`.todo-item[data-id="${CSS.escape(todo.items[i + 1].id)}"] .tt`, el).focus(); }
+    } else if (e.key === "ArrowUp" || e.key === "ArrowDown") {
+      const inputs = [...el.querySelectorAll(".items > .todo-item .tt")];
+      const index = inputs.indexOf(e.target), target = inputs[index + (e.key === "ArrowUp" ? -1 : 1)];
+      if (target) { e.preventDefault(); target.focus(); }
+    }
   });
 })();
 
@@ -760,8 +807,13 @@ function route() {
 window.addEventListener("hashchange", route);
 route();
 
-// Snoozed TODOs come back on their own: re-check every 10 minutes (no-op unless one expired).
+// Refresh calendar labels after midnight and snoozed TODOs when they expire.
+let todoDay = localDateString();
 setInterval(() => {
+  const day = localDateString();
+  if (todo.loaded && day !== todoDay && !typing()) {
+    todoDay = day; todoRenderKeepFocus();
+  }
   if (todo.loaded && todo.items.some((t) => t.snoozed_until && t.snoozed_until * 1000 <= Date.now()
       && $(`details.snoozed .todo-item[data-id="${CSS.escape(t.id)}"]`, todo.el))) todoRenderKeepFocus();
 }, 600000);

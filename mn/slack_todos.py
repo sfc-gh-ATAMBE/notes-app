@@ -5,6 +5,7 @@ import time
 from urllib.parse import urlparse
 
 from . import db, nova, snow
+from .deadlines import DEADLINE_POLICY, extracted_due_date, source_date
 
 POLL_SECONDS = 600
 LOOKBACK = 86400
@@ -108,22 +109,25 @@ not enough by itself: exclude FYIs, others' work, vague group asks, resolved/com
 scheduling chatter without an outstanding action. For replies, require explicit ownership supported
 by the conversation. Never invent responsibilities, collaborators or deadlines.
 Return ONLY JSON {"tasks":[{"title":"...", "body":"...", "ownership_evidence":"exact quote",
-"owned_by_current_user":true, "duplicate_of":null}]} or {"tasks":[]}.
+"owned_by_current_user":true, "duplicate_of":null, "due_date":null, "deadline_evidence":null}]} or {"tasks":[]}.
 Title: concise action, max 55 characters. Body: useful contextual details, requester, collaborators
 and deadline if evidenced; plain text only, no markdown or HTML. Extract multiple distinct tasks
 when appropriate. Compare meaning against ALL existing active/suggested TODOs and each other;
 if the same task already exists, put its id in duplicate_of (even if worded differently).
 ownership_evidence must be an exact nonempty quote from the message or context showing this
 user is responsible. Do not output source links; those are attached locally from tool evidence.
+source_date applies to the current message timestamp. deadline_evidence must come from the
+current message text, not a context reply with a different timestamp.
 Data:
 """
 
 
 def extract(message, identity):
     existing = [t for status in ("active", "suggested") for t in db.list_todos(status)]
-    data = {"current_user": identity, "message": message,
+    reference = source_date(message["ts"])
+    data = {"source_date": reference.isoformat(), "current_user": identity, "message": message,
             "existing_todos": [{"id": t["id"], "title": t["title"], "body": t["body"]} for t in existing]}
-    out = payload(snow.complete_existing(PROMPT + json.dumps(data), max_tokens=2000))
+    out = payload(snow.complete_existing(PROMPT + DEADLINE_POLICY + json.dumps(data), max_tokens=2000))
     tasks = out.get("tasks")
     if not isinstance(tasks, list):
         raise ValueError("Invalid suggestion response; message will be retried")
@@ -142,7 +146,12 @@ def extract(message, identity):
             raise ValueError("Task title/body must be text")
         title = " ".join(title.split())[:55]
         if title:
-            items.append({"title": title, "body": body.strip()[:6000] + "\n\nOwnership evidence:\n" + quote})
+            due_date = extracted_due_date(task, reference, message["text"])
+            deadline = task.get("deadline_evidence")
+            context = body.strip()[:6000] + "\n\nOwnership evidence:\n" + quote
+            if isinstance(deadline, str) and deadline in evidence and deadline != quote:
+                context += "\nDeadline evidence:\n" + deadline
+            items.append({"title": title, "body": context, "due_date": due_date})
     return items
 
 

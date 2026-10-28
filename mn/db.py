@@ -6,6 +6,7 @@ import uuid
 from contextlib import contextmanager
 
 from . import config
+from .deadlines import validate_due_date
 
 DB_PATH = config.DATA_DIR / "meetings.db"
 
@@ -97,6 +98,7 @@ MIGRATIONS = [
     "alter table todos add column in_progress integer not null default 0",
     "alter table todos add column snoozed_until real",
     "alter table todos add column done_at real",
+    "alter table todos add column due_date text",
     "alter table meetings add column audio_deleted_at real",
     "alter table todos add column source text",
     "alter table todos add column source_message_key text",
@@ -297,10 +299,10 @@ def suggest_slack(message, items):
                 continue
             seen.add(title.casefold())
             con.execute("insert into todos(id,title,body,status,source,source_message_key,source_task_index,"
-                        "source_requester,source_url,position,created_at,updated_at)"
-                        " values(?,?,?,'suggested','slack',?,?,?,?,?,?,?)",
+                        "source_requester,source_url,position,created_at,updated_at,due_date)"
+                        " values(?,?,?,'suggested','slack',?,?,?,?,?,?,?,?)",
                         (uuid.uuid4().hex, title, item["body"], message["key"], idx,
-                         message["requester"], message["url"], added, now, now))
+                         message["requester"], message["url"], added, now, now, validate_due_date(item.get("due_date"))))
             added += 1
         con.execute("insert into slack_receipts values (?,?)", (message["key"], now))
         return added
@@ -347,6 +349,8 @@ def save_todos(items, base_version=None):
     With base_version, refuse (TodoConflict) if another tab saved since that version, so a stale
     tab can never overwrite newer edits. Returns the new version.
     """
+    for item in items:
+        validate_due_date(item.get("due_date"))
     now = time.time()
     with connect() as con:
         con.execute("begin immediate")  # serialize concurrent saves
@@ -357,13 +361,13 @@ def save_todos(items, base_version=None):
         con.execute(f"delete from todos where status='active' and id not in ({marks})", keep)
         for pos, it in enumerate(items):
             con.execute(
-                "insert into todos(id,title,body,done,in_progress,snoozed_until,done_at,status,position,created_at,updated_at)"
-                " values(?,?,?,?,?,?,?,'active',?,?,?)"
+                "insert into todos(id,title,body,done,in_progress,snoozed_until,done_at,due_date,status,position,created_at,updated_at)"
+                " values(?,?,?,?,?,?,?,?,'active',?,?,?)"
                 " on conflict(id) do update set title=excluded.title, body=excluded.body, done=excluded.done,"
                 " in_progress=excluded.in_progress, snoozed_until=excluded.snoozed_until, done_at=excluded.done_at,"
-                " status='active', position=excluded.position, updated_at=excluded.updated_at",
+                " due_date=excluded.due_date, status='active', position=excluded.position, updated_at=excluded.updated_at",
                 (it["id"], it["title"], it["body"], int(bool(it["done"])), int(bool(it.get("in_progress"))),
-                 it.get("snoozed_until"), it.get("done_at") if it["done"] else None, pos, now, now))
+                 it.get("snoozed_until"), it.get("done_at") if it["done"] else None, it.get("due_date"), pos, now, now))
         return _bump_todo_version(con)
 
 
@@ -380,17 +384,19 @@ def set_todo_status(tid, status):
 
 
 def suggest_todos(mid, items):
-    """Offer `items` [(title, body)] from a meeting; skip ones already saved or dismissed."""
+    """Offer task dictionaries (or legacy title/body pairs); preserve accepted/dismissed items."""
     now = time.time()
     with connect() as con:
         con.execute("delete from todos where meeting_id=? and status='suggested'", (mid,))
         seen = {r[0].strip().lower() for r in con.execute("select title from todos where meeting_id=?", (mid,))}
         added = 0
-        for title, body in items:
+        for item in items:
+            title, body = (item["title"], item["body"]) if isinstance(item, dict) else item
+            due_date = validate_due_date(item.get("due_date")) if isinstance(item, dict) else None
             if title.strip().lower() in seen:
                 continue
             seen.add(title.strip().lower())
-            con.execute("insert into todos(id,title,body,status,meeting_id,position,created_at,updated_at)"
-                        " values(?,?,?,'suggested',?,?,?,?)", (uuid.uuid4().hex, title, body, mid, added, now, now))
+            con.execute("insert into todos(id,title,body,status,meeting_id,position,created_at,updated_at,due_date)"
+                        " values(?,?,?,'suggested',?,?,?,?,?)", (uuid.uuid4().hex, title, body, mid, added, now, now, due_date))
             added += 1
         return added

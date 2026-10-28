@@ -9,7 +9,9 @@ from pathlib import Path
 import uvicorn
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
+
+from .deadlines import validate_due_date
 
 from . import audio_retention, calendar_nova, calendar_sync, calendar_watch, config, db, live, pipeline, prep, slack_todos, summarize
 
@@ -65,6 +67,12 @@ class TodoItem(BaseModel):
     in_progress: bool = False
     snoozed_until: float | None = None  # epoch seconds; hidden from the main list until then
     done_at: float | None = None        # when it was checked off (sorts the Completed section)
+    due_date: str | None = None
+
+    @field_validator("due_date", mode="before")
+    @classmethod
+    def valid_due_date(cls, value):
+        return validate_due_date(value)
 
 
 class TodoDoc(BaseModel):
@@ -276,6 +284,7 @@ def _export_todos():
     for t in db.list_todos("active"):
         lines.append(f"- [{'x' if t['done'] else ' '}] {t['title']}"
                      + (" (in progress)" if t.get("in_progress") and not t["done"] else "")
+                     + (f" (due {t['due_date']})" if t.get("due_date") else "")
                      + (f" (snoozed until {time.strftime('%b %d', time.localtime(t['snoozed_until']))})"
                         if (t.get("snoozed_until") or 0) > time.time() else ""))
         lines += [f"  {b}" for b in t["body"].splitlines() if b.strip()]
