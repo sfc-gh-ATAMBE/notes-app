@@ -135,6 +135,9 @@ def init():
             have = tcols if " todos " in sql else cols
             if sql.split("add column ")[1].split()[0] not in have:
                 con.execute(sql)
+    from . import workspace
+    with connect() as con:
+        workspace.migrate(con)
     DB_PATH.chmod(0o600)
 
 
@@ -163,6 +166,8 @@ def create_meeting(title=None, start_ts=None, end_ts=None, cal_uid=None, attende
             (mid, placeholder_title(start) if placeholder else title, start_ts, end_ts, cal_uid, attendees, location,
              int(placeholder), time.time()),
         )
+        from .workspace import classify
+        con.execute("update meetings set workstream_id=? where id=?", (classify(title), mid))
         return mid
 
 
@@ -194,8 +199,9 @@ def add_note(mid, text, offset_s):
 
 
 def get_notes(mid):
+    from .workspace import decode
     with connect() as con:
-        return [dict(r) for r in con.execute("select * from notes where meeting_id=? order by offset_s, id", (mid,))]
+        return [decode(r) for r in con.execute("select n.*,coalesce(n.workstream_id,m.workstream_id,'other') as effective_workstream_id from notes n join meetings m on m.id=n.meeting_id where n.meeting_id=? order by n.offset_s,n.id", (mid,))]
 
 
 def replace_segments(mid, source, segs):
@@ -309,6 +315,9 @@ def suggest_slack(message, items):
                         (uuid.uuid4().hex, title, item["body"], message["key"], idx,
                          message["requester"], message["url"], added, now, now, validate_due_date(item.get("due_date"))))
             added += 1
+        from .workspace import classify
+        for row in con.execute("select id,title from todos where source_message_key=? and workstream_id is null", (message["key"],)).fetchall():
+            con.execute("update todos set workstream_id=? where id=?", (classify(row["title"]), row["id"]))
         con.execute("insert into slack_receipts values (?,?)", (message["key"], now))
         return added
 
@@ -354,6 +363,8 @@ def save_todos(items, base_version=None):
     With base_version, refuse (TodoConflict) if another tab saved since that version, so a stale
     tab can never overwrite newer edits. Returns the new version.
     """
+    if len({item['id'] for item in items}) != len(items):
+        raise ValueError("Duplicate TODO IDs")
     for item in items:
         validate_due_date(item.get("due_date"))
     now = time.time()
@@ -373,7 +384,24 @@ def save_todos(items, base_version=None):
                 " due_date=excluded.due_date, status='active', position=excluded.position, updated_at=excluded.updated_at",
                 (it["id"], it["title"], it["body"], int(bool(it["done"])), int(bool(it.get("in_progress"))),
                  it.get("snoozed_until"), it.get("done_at") if it["done"] else None, it.get("due_date"), pos, now, now))
+            from .workspace import require_stream, classify
+            current = con.execute("select workstream_id,workstream_manual from todos where id=?", (it["id"],)).fetchone()
+            stream_id = it.get("workstream_id") or current["workstream_id"] or classify(it["title"])
+            require_stream(con, stream_id)
+            manual = current["workstream_manual"] or stream_id != current["workstream_id"]
+            con.execute("update todos set workstream_id=?,workstream_manual=? where id=?", (stream_id, int(manual), it["id"]))
         return _bump_todo_version(con)
+
+
+def todo_snapshot():
+    with connect() as con:
+        con.execute("begin")
+        def rows(status):
+            return [dict(row) for row in con.execute(
+                "select t.*,m.title as meeting_title,w.name as workstream_name from todos t "
+                "left join meetings m on m.id=t.meeting_id left join workstreams w on w.id=t.workstream_id "
+                "where t.status=? order by t.position,t.created_at", (status,))]
+        return {"items": rows("active"), "suggested": rows("suggested"), "version": _todo_version(con)}
 
 
 def set_todo_status(tid, status):
@@ -404,4 +432,6 @@ def suggest_todos(mid, items):
             con.execute("insert into todos(id,title,body,status,meeting_id,position,created_at,updated_at,due_date)"
                         " values(?,?,?,'suggested',?,?,?,?,?)", (uuid.uuid4().hex, title, body, mid, added, now, now, due_date))
             added += 1
+        inherited = con.execute("select workstream_id from meetings where id=?", (mid,)).fetchone()
+        con.execute("update todos set workstream_id=? where meeting_id=? and workstream_id is null and workstream_manual=0", ((inherited[0] if inherited else None) or "other", mid))
         return added

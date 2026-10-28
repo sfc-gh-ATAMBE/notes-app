@@ -1,0 +1,209 @@
+"""Bounded, versioned Tiptap documents; never store or render arbitrary HTML."""
+import json
+import re
+from urllib.parse import urlsplit
+
+MAX_BYTES = 200_000
+EMPTY = {"type": "doc", "content": [{"type": "paragraph"}]}
+BLOCKS = {"paragraph", "heading", "bulletList", "orderedList", "taskList", "blockquote", "codeBlock"}
+CHILDREN = {
+    "doc": BLOCKS, "paragraph": {"text", "hardBreak"}, "heading": {"text", "hardBreak"},
+    "bulletList": {"listItem"}, "orderedList": {"listItem"}, "taskList": {"taskItem"},
+    "listItem": BLOCKS, "taskItem": BLOCKS, "blockquote": BLOCKS, "codeBlock": {"text"},
+    "text": set(), "hardBreak": set(),
+}
+
+
+def safe_url(value):
+    if not isinstance(value, str) or len(value) > 4096 or re.search(r"[\s\x00-\x1f\x7f]", value):
+        return False
+    try:
+        url = urlsplit(value)
+        return (url.scheme.lower() in ("http", "https") and bool(url.hostname) and not url.username and not url.password
+                or url.scheme.lower() == "mailto" and bool(url.path) and not url.netloc)
+    except ValueError:
+        return False
+
+
+def validate(document):
+    try:
+        encoded = json.dumps(document, ensure_ascii=False, allow_nan=False)
+    except (ValueError, TypeError, RecursionError) as exc:
+        raise ValueError("Invalid rich document") from exc
+    if len(encoded.encode()) > MAX_BYTES:
+        raise ValueError("Rich document exceeds 200 KB")
+    count = 0
+
+    def visit(node, parent=None, depth=0):
+        nonlocal count
+        count += 1
+        if count > 10000 or depth > 32 or not isinstance(node, dict):
+            raise ValueError("Rich document too complex")
+        kind = node.get("type")
+        if kind not in CHILDREN or parent and kind not in CHILDREN[parent]:
+            raise ValueError("Unsupported rich node or nesting")
+        if set(node) - {"type", "attrs", "content", "marks", "text"}:
+            raise ValueError("Unsupported rich fields")
+        attrs = node.get("attrs", {})
+        if not isinstance(attrs, dict):
+            raise ValueError("Invalid node attributes")
+        allowed = {"heading": {"level"}, "orderedList": {"start"}, "taskItem": {"checked"}, "codeBlock": {"language"}}.get(kind, set())
+        if set(attrs) - allowed:
+            raise ValueError("Unsupported node attributes")
+        if kind == "heading" and (type(attrs.get("level")) is not int or attrs["level"] not in (1, 2, 3)):
+            raise ValueError("Heading level must be 1-3")
+        if kind == "orderedList" and (type(attrs.get("start", 1)) is not int or not 1 <= attrs.get("start", 1) <= 100000):
+            raise ValueError("Invalid list start")
+        if kind == "taskItem" and type(attrs.get("checked")) is not bool:
+            raise ValueError("Invalid checklist state")
+        if kind == "codeBlock" and attrs.get("language") is not None and (not isinstance(attrs["language"], str) or len(attrs["language"]) > 40):
+            raise ValueError("Invalid code language")
+        if kind == "text":
+            if not isinstance(node.get("text"), str) or not node["text"] or "content" in node or attrs:
+                raise ValueError("Invalid rich text")
+        elif "text" in node:
+            raise ValueError("Text is only allowed on text nodes")
+        marks = node.get("marks", [])
+        if not isinstance(marks, list) or len(marks) > 5 or marks and kind != "text":
+            raise ValueError("Invalid text marks")
+        seen = set()
+        for mark in marks:
+            if not isinstance(mark, dict) or set(mark) - {"type", "attrs"}:
+                raise ValueError("Invalid text mark")
+            name = mark.get("type")
+            if name not in {"bold", "italic", "underline", "code", "link"} or name in seen:
+                raise ValueError("Unsupported text mark")
+            seen.add(name)
+            values = mark.get("attrs", {})
+            if not isinstance(values, dict):
+                raise ValueError("Invalid mark attributes")
+            if name == "link":
+                if set(values) - {"href", "target", "rel", "class"} or not safe_url(values.get("href")):
+                    raise ValueError("Unsafe link")
+                if values.get("target") not in (None, "_blank") or values.get("rel") not in (None, "noopener noreferrer nofollow", "noopener noreferrer") or values.get("class") is not None:
+                    raise ValueError("Unsupported link attributes")
+            elif values:
+                raise ValueError("Unsupported mark attributes")
+        content = node.get("content", [])
+        if not isinstance(content, list) or content and not CHILDREN[kind]:
+            raise ValueError("Invalid content")
+        if kind in {"doc", "bulletList", "orderedList", "taskList", "listItem", "taskItem", "blockquote"} and not content:
+            raise ValueError("Empty container")
+        if kind in {"listItem", "taskItem"} and content[0].get("type") != "paragraph":
+            raise ValueError("List items must start with a paragraph")
+        for child in content:
+            visit(child, kind, depth + 1)
+
+    if not isinstance(document, dict) or document.get("type") != "doc":
+        raise ValueError("Rich document must be a doc")
+    visit(document)
+    return document
+
+
+def _inline(text):
+    """Convert legacy inline Markdown, retaining literal unsupported syntax and unsafe links."""
+    pattern = re.compile(r"\[([^\]\n]+)\]\(([^)\s]+)\)|\*\*(.+?)\*\*|\+\+(.+?)\+\+|\*([^*\n]+)\*|`([^`\n]+)`")
+    nodes, at = [], 0
+    for match in pattern.finditer(text):
+        if match.start() > at:
+            nodes.append({"type": "text", "text": text[at:match.start()]})
+        if match[1] and safe_url(match[2]):
+            children, mark = _inline(match[1]), {"type": "link", "attrs": {"href": match[2]}}
+        elif match[1]:
+            children, mark = [{"type": "text", "text": match[0]}], None
+        else:
+            index = next(i for i in range(3, 7) if match[i] is not None)
+            children = _inline(match[index]) if index != 6 else [{"type": "text", "text": match[index]}]
+            mark = {"type": {3: "bold", 4: "underline", 5: "italic", 6: "code"}[index]}
+        for child in children:
+            if mark:
+                child.setdefault("marks", []).append(mark)
+            nodes.append(child)
+        at = match.end()
+    if at < len(text):
+        nodes.append({"type": "text", "text": text[at:]})
+    return nodes
+
+
+def from_markdown(text):
+    # Legacy notes used an inline subset. Keep all lines exactly; richer blocks are parsed on new exports.
+    blocks, code = [], None
+    for line in str(text).split("\n"):
+        if line.startswith("```"):
+            if code is not None:
+                blocks.append({"type": "codeBlock", "content": [{"type": "text", "text": "\n".join(code)}]} if code else {"type": "codeBlock"})
+                code = None
+            else:
+                code = []
+            continue
+        if code is not None:
+            code.append(line)
+            continue
+        heading = re.match(r"^(#{1,3}) (.*)$", line)
+        item = re.match(r"^(?:[-*] (?:\[([ xX])\] )?|([0-9]+)\. )(.*)$", line)
+        if heading:
+            blocks.append({"type": "heading", "attrs": {"level": len(heading[1])}, "content": _inline(heading[2])})
+        elif item:
+            kind = "taskList" if item[1] is not None else "orderedList" if item[2] else "bulletList"
+            node = {"type": "taskItem" if kind == "taskList" else "listItem", "content": [{"type": "paragraph", "content": _inline(item[3])}]}
+            if kind == "taskList":
+                node["attrs"] = {"checked": item[1].lower() == "x"}
+            if blocks and blocks[-1]["type"] == kind:
+                blocks[-1]["content"].append(node)
+            else:
+                blocks.append({"type": kind, "content": [node], **({"attrs": {"start": int(item[2])}} if kind == "orderedList" else {})})
+        elif line.startswith("> "):
+            blocks.append({"type": "blockquote", "content": [{"type": "paragraph", "content": _inline(line[2:])}]})
+        else:
+            blocks.append({"type": "paragraph", "content": _inline(line)})
+    if code is not None:
+        blocks.append({"type": "paragraph", "content": _inline("```\n" + "\n".join(code))})
+    return {"type": "doc", "content": blocks or [{"type": "paragraph"}]}
+
+
+def to_markdown(document, plain=False):
+    validate(document)
+
+    def render(node):
+        kind, children = node["type"], node.get("content", [])
+        if kind == "text":
+            text = node["text"]
+            if plain:
+                return text
+            marks = node.get("marks", [])
+            if any(mark["type"] == "code" for mark in marks):
+                fence = "`" * (max((len(x) for x in re.findall(r"`+", text)), default=0) + 1)
+                text = fence + " " + text + " " + fence
+            else:
+                text = re.sub(r"([\\`*_\[\]<>#+])", r"\\\1", text)
+            for mark in marks:
+                name = mark["type"]
+                if name in {"bold", "italic", "underline"}:
+                    delimiter = {"bold": "**", "italic": "*", "underline": "++"}[name]
+                    text = delimiter + text + delimiter
+                elif name == "link":
+                    url = mark["attrs"]["href"].replace("(", "%28").replace(")", "%29")
+                    text = f"[{text}]({url})"
+            return text
+        if kind == "hardBreak":
+            return "\n" if plain else "  \n"
+        inner = "".join(map(render, children))
+        if kind in {"paragraph", "heading"}:
+            return ("#" * node.get("attrs", {}).get("level", 1) + " " if kind == "heading" and not plain else "") + inner
+        if kind == "codeBlock":
+            fence = "`" * max(3, max((len(x) + 1 for x in re.findall(r"`+", inner)), default=3))
+            return inner if plain else fence + "\n" + inner + "\n" + fence
+        if kind == "blockquote":
+            inner = "\n\n".join(map(render, children))
+            return inner if plain else "\n".join("> " + line for line in inner.split("\n"))
+        if kind in {"bulletList", "orderedList", "taskList"}:
+            lines = []
+            for index, child in enumerate(children, node.get("attrs", {}).get("start", 1)):
+                prefix = f"{index}. " if kind == "orderedList" else "- "
+                if kind == "taskList":
+                    prefix += "[x] " if child["attrs"]["checked"] else "[ ] "
+                lines.append(prefix + render(child).replace("\n", "\n  "))
+            return "\n".join(lines)
+        return "\n\n".join(map(render, children))
+
+    return render(document)

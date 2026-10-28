@@ -15,9 +15,12 @@ from .deadlines import validate_due_date
 
 from . import audio_retention, calendar_insights, calendar_nova, calendar_sync, calendar_watch, config, db, live, pipeline, prep, slack_todos, summarize
 
+from . import richdoc, workspace, workspace_api
+
 log = logging.getLogger("mn")
 STATIC = Path(__file__).parent / "static"
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+app.include_router(workspace_api.router)
 
 
 @app.middleware("http")
@@ -56,7 +59,13 @@ class NotesReady(BaseModel):
 
 
 class Note(BaseModel):
-    text: str
+    text: str = Field("", max_length=200000)
+    body: dict | None = None
+
+    @field_validator("body")
+    @classmethod
+    def valid_body(cls, value):
+        return richdoc.validate(value) if value is not None else None
 
 
 class Question(BaseModel):
@@ -71,7 +80,10 @@ class TodoItem(BaseModel):
     in_progress: bool = False
     snoozed_until: float | None = None  # epoch seconds; hidden from the main list until then
     done_at: float | None = None        # when it was checked off (sorts the Completed section)
+    workstream_id: str | None = None
     due_date: str | None = None
+
+    model_config = {"allow_inf_nan": False}
 
     @field_validator("due_date", mode="before")
     @classmethod
@@ -256,11 +268,14 @@ def stop(mid: str):
 def note(mid: str, body: Note):
     m = _must(mid)
     base = m["rec_started_at"] or time.time()
-    nid = db.add_note(mid, body.text.strip(), max(0.0, time.time() - base))
+    text = richdoc.to_markdown(body.body) if body.body is not None else body.text.strip()
+    nid = db.add_note(mid, text, max(0.0, time.time() - base))
+    if body.body is not None:
+        workspace.update_note(mid, nid, 0, body.body, None)
     if m["status"] == "done":
         db.reindex(mid)
         summarize.export_markdown(mid)
-    return {"id": nid}
+    return workspace.read_note(mid, nid)
 
 
 @app.post("/api/meetings/{mid}/reprocess")
@@ -297,8 +312,7 @@ def search(q: str):
 
 @app.get("/api/todos")
 def todos():
-    return {"items": db.list_todos("active"), "suggested": db.list_todos("suggested"),
-            "version": db.todo_version(), "slack_poll": slack_todos.status()}
+    return {**db.todo_snapshot(), "slack_poll": slack_todos.status()}
 
 
 def _export_todos():
@@ -321,8 +335,9 @@ def save_todos(doc: TodoDoc):
         version = db.save_todos([i.model_dump() for i in doc.items], doc.base_version)
     except db.TodoConflict as e:
         # Another tab saved first: hand back the latest list so this tab can merge its edits.
-        return JSONResponse(status_code=409, content={"conflict": True, "version": e.version,
-                                                      "items": db.list_todos("active")})
+        return JSONResponse(status_code=409, content={"conflict": True, **db.todo_snapshot()})
+    except ValueError as e:
+        raise HTTPException(422, str(e)) from e
     _export_todos()
     return {"ok": True, "version": version}
 

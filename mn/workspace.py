@@ -1,0 +1,234 @@
+"""Local workspace storage. All mutations and revision checks share one transaction."""
+import json
+import re
+import time
+import uuid
+
+from . import db, richdoc
+
+SEEDS = (("atlas", "Atlas"), ("finance-suite", "Finance Suite"),
+         ("forecast-review", "Forecast Review"), ("entity-resolution", "Entity Resolution"), ("other", "Other"))
+STATUSES = ("Not started", "In progress", "Blocked", "Done")
+
+
+class Conflict(Exception):
+    def __init__(self, snapshot):
+        self.snapshot = snapshot
+
+
+def classify(title):
+    title = re.sub(r"[^a-z0-9]+", " ", str(title).casefold()).strip()
+    matches = {key for key, name in SEEDS if re.search(r"\b" + re.escape(name.casefold()) + r"\b", title)}
+    if re.search(r"\bnorth ?wind\b", title):
+        matches.add("forecast-review")
+    return next(iter(matches)) if len(matches) == 1 else "other"
+
+
+def migrate(con):
+    con.execute("begin immediate")
+    con.execute("""create table if not exists workstreams (
+        id text primary key, name text not null, parent_id text references workstreams(id),
+        archived integer not null default 0, status text not null default 'Not started',
+        explanation text not null default '', summary text not null default '', revision integer not null default 0,
+        created_at real not null, updated_at real not null)""")
+    con.execute("""create table if not exists note_pages (
+        id text primary key, title text not null, body_json text not null, body_version integer not null default 1,
+        workstream_id text not null references workstreams(id), pinned integer not null default 0,
+        pin_order integer not null default 0, revision integer not null default 0,
+        created_at real not null, updated_at real not null)""")
+    for table, columns in {
+        "meetings": {"workstream_id": "text", "workstream_manual": "integer not null default 0", "revision": "integer not null default 0"},
+        "todos": {"workstream_id": "text", "workstream_manual": "integer not null default 0"},
+        "notes": {"workstream_id": "text", "body_json": "text", "body_version": "integer not null default 1",
+                  "revision": "integer not null default 0", "updated_at": "real"},
+    }.items():
+        existing = {row["name"] for row in con.execute(f"pragma table_info({table})")}
+        for column, definition in columns.items():
+            if column not in existing:
+                con.execute(f"alter table {table} add column {column} {definition}")
+    # A marker avoids reseeding defaults which a PM has renamed or archived.
+    if con.execute("select 1 from meta where key='workspace_v1'").fetchone():
+        return
+    now = time.time()
+    for key, name in SEEDS:
+        con.execute("insert or ignore into workstreams(id,name,created_at,updated_at) values(?,?,?,?)", (key, name, now, now))
+    for row in con.execute("select id,title from meetings where workstream_id is null and workstream_manual=0").fetchall():
+        con.execute("update meetings set workstream_id=? where id=?", (classify(row["title"]), row["id"]))
+    for row in con.execute("select t.id,t.title,m.workstream_id as inherited from todos t left join meetings m on m.id=t.meeting_id where t.workstream_id is null and t.workstream_manual=0").fetchall():
+        con.execute("update todos set workstream_id=? where id=?", (row["inherited"] or classify(row["title"]), row["id"]))
+    # Existing note text is deliberately untouched; structured conversion happens on read/save.
+    con.execute("insert into meta values('workspace_v1',1)")
+
+
+def require_stream(con, stream_id):
+    if not isinstance(stream_id, str) or not con.execute("select 1 from workstreams where id=?", (stream_id,)).fetchone():
+        raise ValueError("Workstream not found")
+    return stream_id
+
+
+def descendants(con, stream_id):
+    require_stream(con, stream_id)
+    return [row[0] for row in con.execute("""with recursive branch(id) as (
+        select id from workstreams where id=? union select w.id from workstreams w join branch b on w.parent_id=b.id
+        ) select id from branch""", (stream_id,))]
+
+
+def decode(row):
+    if row is None:
+        raise KeyError("Document not found")
+    result = dict(row)
+    if "body_json" in result:
+        result["body"] = json.loads(result.pop("body_json")) if result["body_json"] else richdoc.from_markdown(result.get("text", ""))
+    return result
+
+
+def stream_list():
+    with db.connect() as con:
+        return [dict(row) for row in con.execute("select * from workstreams order by created_at,id")]
+
+
+def create_stream(name, parent_id=None):
+    name = checked_text(name, 200, required=True)
+    with db.connect() as con:
+        con.execute("begin immediate")
+        if parent_id:
+            require_stream(con, parent_id)
+        key, now = uuid.uuid4().hex, time.time()
+        con.execute("insert into workstreams(id,name,parent_id,created_at,updated_at) values(?,?,?,?,?)", (key, name, parent_id, now, now))
+        return dict(con.execute("select * from workstreams where id=?", (key,)).fetchone())
+
+
+def checked_text(value, limit, required=False):
+    if not isinstance(value, str) or len(value) > limit or required and not value.strip():
+        raise ValueError("Invalid text length")
+    return value.strip() if required else value
+
+
+def update_stream(key, revision, fields):
+    allowed = {"name", "parent_id", "archived", "status", "explanation", "summary"}
+    if set(fields) - allowed:
+        raise ValueError("Unsupported workstream fields")
+    with db.connect() as con:
+        con.execute("begin immediate")
+        current = decode(con.execute("select * from workstreams where id=?", (key,)).fetchone())
+        if current["revision"] != revision:
+            raise Conflict(current)
+        if key == "other" and any(field in fields and fields[field] != current[field] for field in ("name", "parent_id", "archived")):
+            raise ValueError("Other cannot be renamed, moved or archived")
+        if "parent_id" in fields and fields["parent_id"] is not None:
+            require_stream(con, fields["parent_id"])
+            if fields["parent_id"] in descendants(con, key):
+                raise ValueError("A workstream cannot be its own ancestor")
+        for field in ("name", "explanation", "summary"):
+            if field in fields:
+                fields[field] = checked_text(fields[field], 200 if field == "name" else 20000, field == "name")
+        if "status" in fields and fields["status"] not in STATUSES:
+            raise ValueError("Invalid overview status")
+        if "archived" in fields and type(fields["archived"]) is not bool:
+            raise ValueError("Invalid archive state")
+        fields.update(revision=revision + 1, updated_at=time.time())
+        con.execute("update workstreams set " + ",".join(f"{field}=?" for field in fields) + " where id=?", (*fields.values(), key))
+        return decode(con.execute("select * from workstreams where id=?", (key,)).fetchone())
+
+
+def read_page(key):
+    with db.connect() as con:
+        return decode(con.execute("select * from note_pages where id=?", (key,)).fetchone())
+
+
+def create_page(title, stream_id, body):
+    title = checked_text(title, 500, True)
+    richdoc.validate(body)
+    key, now = uuid.uuid4().hex, time.time()
+    with db.connect() as con:
+        con.execute("begin immediate")
+        require_stream(con, stream_id)
+        con.execute("insert into note_pages(id,title,body_json,workstream_id,created_at,updated_at) values(?,?,?,?,?,?)",
+                    (key, title, json.dumps(body), stream_id, now, now))
+        return decode(con.execute("select * from note_pages where id=?", (key,)).fetchone())
+
+
+def update_page(key, revision, fields):
+    if set(fields) - {"title", "body", "workstream_id", "pinned", "pin_order"}:
+        raise ValueError("Unsupported page fields")
+    if "body" in fields:
+        richdoc.validate(fields["body"])
+        fields["body_json"] = json.dumps(fields.pop("body"))
+    if "title" in fields:
+        fields["title"] = checked_text(fields["title"], 500, True)
+    if "pinned" in fields and type(fields["pinned"]) is not bool:
+        raise ValueError("Invalid pin state")
+    if "pin_order" in fields and (type(fields["pin_order"]) is not int or not 0 <= fields["pin_order"] <= 100000):
+        raise ValueError("Invalid pin order")
+    with db.connect() as con:
+        con.execute("begin immediate")
+        current = decode(con.execute("select * from note_pages where id=?", (key,)).fetchone())
+        if current["revision"] != revision:
+            raise Conflict(current)
+        if "workstream_id" in fields:
+            require_stream(con, fields["workstream_id"])
+        fields.update(revision=revision + 1, updated_at=time.time())
+        con.execute("update note_pages set " + ",".join(f"{field}=?" for field in fields) + " where id=?", (*fields.values(), key))
+        return decode(con.execute("select * from note_pages where id=?", (key,)).fetchone())
+
+
+def note_row(con, mid, nid):
+    return decode(con.execute("select n.*,coalesce(n.workstream_id,m.workstream_id,'other') as effective_workstream_id from notes n join meetings m on m.id=n.meeting_id where n.id=? and n.meeting_id=?", (nid, mid)).fetchone())
+
+
+def read_note(mid, nid):
+    with db.connect() as con:
+        return note_row(con, mid, nid)
+
+
+def update_note(mid, nid, revision, body, stream_id):
+    richdoc.validate(body)
+    with db.connect() as con:
+        con.execute("begin immediate")
+        current = note_row(con, mid, nid)
+        if current["revision"] != revision:
+            raise Conflict(current)
+        if stream_id is not None:
+            require_stream(con, stream_id)
+        con.execute("update notes set text=?,body_json=?,revision=revision+1,updated_at=?,workstream_id=? where id=? and meeting_id=?",
+                    (richdoc.to_markdown(body), json.dumps(body), time.time(), stream_id, nid, mid))
+        return note_row(con, mid, nid)
+
+
+def assign_meeting(mid, revision, stream_id):
+    with db.connect() as con:
+        con.execute("begin immediate")
+        current = decode(con.execute("select * from meetings where id=?", (mid,)).fetchone())
+        if current["revision"] != revision:
+            raise Conflict(current)
+        require_stream(con, stream_id)
+        con.execute("update meetings set workstream_id=?,workstream_manual=1,revision=revision+1 where id=?", (stream_id, mid))
+        changed = con.execute("update todos set workstream_id=? where meeting_id=? and workstream_manual=0", (stream_id, mid)).rowcount
+        if changed:
+            db._bump_todo_version(con)
+        return decode(con.execute("select * from meetings where id=?", (mid,)).fetchone())
+
+
+def contents(stream_id):
+    with db.connect() as con:
+        con.execute("begin")
+        ids = descendants(con, stream_id)
+        marks = ",".join("?" for _ in ids)
+        stream = decode(con.execute("select * from workstreams where id=?", (stream_id,)).fetchone())
+        pages = [decode(row) for row in con.execute(f"select p.*,w.name as workstream_name from note_pages p join workstreams w on w.id=p.workstream_id where p.workstream_id in ({marks}) order by pinned desc,pin_order,updated_at desc", ids)]
+        meetings = [dict(row) for row in con.execute(f"select m.*,w.name as workstream_name from meetings m join workstreams w on w.id=m.workstream_id where m.workstream_id in ({marks}) order by coalesce(m.rec_started_at,m.start_ts,m.created_at) desc", ids)]
+        notes = [decode(row) for row in con.execute(f"select n.*,m.title as meeting_title,coalesce(n.workstream_id,m.workstream_id,'other') as effective_workstream_id,w.name as workstream_name from notes n join meetings m on m.id=n.meeting_id join workstreams w on w.id=coalesce(n.workstream_id,m.workstream_id,'other') where w.id in ({marks}) order by n.created_at desc", ids)]
+        return {"workstream": stream, "descendant_ids": ids, "pages": pages, "meetings": meetings, "notes": notes}
+
+
+def export_page(page):
+    # Stable IDs alone determine paths; titles cannot escape the local export directory.
+    directory = db.config.DATA_DIR / "note_pages"
+    directory.mkdir(mode=0o700, exist_ok=True)
+    path = directory / (page["id"] + ".md")
+    text = f"# {page['title'].replace(chr(10), ' ')}\n\n<!-- note-page:{page['id']} revision:{page['revision']} workstream:{page['workstream_id']} -->\n\n" + richdoc.to_markdown(page["body"]) + "\n"
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(text)
+    temporary.chmod(0o600)
+    temporary.replace(path)
+    return path
