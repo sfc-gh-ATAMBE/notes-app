@@ -268,7 +268,10 @@ def stop(mid: str):
 def note(mid: str, body: Note):
     m = _must(mid)
     base = m["rec_started_at"] or time.time()
-    text = richdoc.to_markdown(body.body) if body.body is not None else body.text.strip()
+    try:
+        text = richdoc.to_markdown(body.body) if body.body is not None else body.text.strip()
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
     nid = db.add_note(mid, text, max(0.0, time.time() - base))
     if body.body is not None:
         workspace.update_note(mid, nid, 0, body.body, None)

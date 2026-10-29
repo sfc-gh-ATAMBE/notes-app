@@ -78,9 +78,9 @@ def validate(document):
             if not isinstance(values, dict):
                 raise ValueError("Invalid mark attributes")
             if name == "link":
-                if set(values) - {"href", "target", "rel", "class"} or not safe_url(values.get("href")):
+                if set(values) - {"href", "target", "rel", "class", "title"} or not safe_url(values.get("href")):
                     raise ValueError("Unsafe link")
-                if values.get("target") not in (None, "_blank") or values.get("rel") not in (None, "noopener noreferrer nofollow", "noopener noreferrer") or values.get("class") is not None:
+                if values.get("target") not in (None, "_blank") or values.get("rel") not in (None, "noopener noreferrer nofollow", "noopener noreferrer") or values.get("class") is not None or values.get("title") is not None:
                     raise ValueError("Unsupported link attributes")
             elif values:
                 raise ValueError("Unsupported mark attributes")
@@ -89,7 +89,7 @@ def validate(document):
             raise ValueError("Invalid content")
         if kind in {"doc", "bulletList", "orderedList", "taskList", "listItem", "taskItem", "blockquote"} and not content:
             raise ValueError("Empty container")
-        if kind in {"listItem", "taskItem"} and content[0].get("type") != "paragraph":
+        if kind in {"listItem", "taskItem"} and (not isinstance(content[0], dict) or content[0].get("type") != "paragraph"):
             raise ValueError("List items must start with a paragraph")
         for child in content:
             visit(child, kind, depth + 1)

@@ -125,9 +125,9 @@ const todo = {
 };
 const newId = () => (crypto.randomUUID ? crypto.randomUUID() : Date.now().toString(36) + Math.random().toString(36).slice(2, 10));
 const snap = (items) => items.map(({ id, title, body, done, in_progress, snoozed_until, done_at, updated_at,
-                                    source, source_requester, source_url, due_date }) =>
+                                    source, source_requester, source_url, source_message_key, source_task_index, meeting_id, workstream_id, due_date }) =>
   ({ id, title, body, done: !!done, in_progress: !!in_progress, snoozed_until: snoozed_until || null,
-     done_at: done ? done_at || updated_at || null : null, due_date: due_date || null, source, source_requester, source_url }));
+     done_at: done ? done_at || updated_at || null : null, due_date: due_date || null, source, source_requester, source_url, source_message_key, source_task_index, meeting_id, workstream_id: workstream_id || 'other' }));
 // Build ordinal days from local calendar components, never elapsed hours across DST.
 function calendarDay(year, month, day) {
   const date = new Date(0);
@@ -222,7 +222,8 @@ async function todoSave() {
 function todoMerge(base, local, server) {
   const same = (a, b) => a && b && a.title === b.title && a.body === b.body && !!a.done === !!b.done
     && !!a.in_progress === !!b.in_progress && (a.snoozed_until || null) === (b.snoozed_until || null)
-    && (a.done_at || null) === (b.done_at || null) && (a.due_date || null) === (b.due_date || null);
+    && (a.done_at || null) === (b.done_at || null) && (a.due_date || null) === (b.due_date || null)
+    && (a.workstream_id || 'other') === (b.workstream_id || 'other');
   const B = new Map(base.map((t) => [t.id, t])), L = new Map(local.map((t) => [t.id, t]));
   const S = new Set(server.map((t) => t.id));
   const out = [];
@@ -231,7 +232,7 @@ function todoMerge(base, local, server) {
     if (!l) { if (!(b && same(b, s))) out.push(s); continue; }  // we deleted it: keep only if they changed it
     // Merge editable fields individually so a local deadline does not erase remote text/provenance.
     const merged = { ...s };
-    if (b) for (const key of ["title", "body", "done", "in_progress", "snoozed_until", "done_at", "due_date"]) {
+    if (b) for (const key of ["title", "body", "done", "in_progress", "snoozed_until", "done_at", "due_date", "workstream_id"]) {
       const norm = (value) => ["done", "in_progress"].includes(key) ? !!value : value ?? null;
       if (norm(l[key]) !== norm(b[key])) merged[key] = l[key];
     }
@@ -287,12 +288,14 @@ function todoRenderItems(focusId, focusEnd = true) {
       ${t.done ? "<span></span><span></span>" : `<button class="prog${t.in_progress ? " on" : ""}" title="${t.in_progress ? "Mark not started" : "Mark in progress"}">${t.in_progress ? "In progress" : "Start"}</button>
       <button class="snz" title="${snz ? "Bring back now" : "Hide for one week"}">${snz ? `Until ${esc(until)} ×` : "Snooze 1w"}</button>`}
       <button class="del" title="Delete">×</button>
+      <span class="due-label muted">${esc(streamLabel(t.workstream_id))}</span>
       ${t.due_date ? `<span class="due-label muted${!t.done && t.due_date < localDateString() ? " err" : ""}">${esc(deadlineLabel(t.due_date))}</span>` : ""}
-      <div class="tb${todo.open.has(t.id) ? "" : " hidden"}">${slackProvenance(t)}<div class="deadline-editor"><label>Deadline <input type="date" class="due-date" value="${esc(t.due_date || "")}"></label><button class="due-clear linkish" ${t.due_date ? "" : "disabled"}>Clear deadline</button></div><textarea class="body" placeholder="Details, links, sub-steps…"></textarea></div>
+      <div class="tb${todo.open.has(t.id) ? "" : " hidden"}">${slackProvenance(t)}<label>Workstream <select class="task-workstream">${streamOptions(t.workstream_id || 'other')}</select></label><div class="deadline-editor"><label>Deadline <input type="date" class="due-date" value="${esc(t.due_date || "")}"></label><button class="due-clear linkish" ${t.due_date ? "" : "disabled"}>Clear deadline</button></div><textarea class="body" placeholder="Details, links, sub-steps…"></textarea></div>
     </div>`;
   };
-  const shown = urgencyOrder(todo.items.filter((t) => !t.done && !isSnoozed(t))), snoozed = todo.items.filter(isSnoozed);
-  const completed = todo.items.filter((t) => t.done).sort((a, b) => (b.done_at || 0) - (a.done_at || 0));
+  const scoped = todo.items.filter(taskInScope);
+  const shown = urgencyOrder(scoped.filter((t) => !t.done && !isSnoozed(t))), snoozed = scoped.filter(isSnoozed);
+  const completed = scoped.filter((t) => t.done).sort((a, b) => (b.done_at || 0) - (a.done_at || 0));
   const wasOpen = $("details.snoozed", box)?.open, doneOpen = $("details.completed", box)?.open;
   box.innerHTML = (shown.map(row).join("") || `<div class="muted empty">Nothing here yet. Click “Add item” or save a suggestion.</div>`)
     + (snoozed.length ? `<details class="snoozed"${wasOpen ? " open" : ""}><summary class="muted">Snoozed (${snoozed.length})</summary>${snoozed.map(row).join("")}</details>` : "")
@@ -326,7 +329,7 @@ function slackProvenance(t) {
 
 function todoRenderSuggested() {
   const box = $(".sugg", todo.el);
-  box.innerHTML = todo.suggested.length ? `<div class="muted">Suggested for review (meetings and Slack):</div>` + todo.suggested.map((t) => `
+  box.innerHTML = todo.suggested.length ? `<div class="muted">Suggested for review (meetings and Slack):</div>` + todo.suggested.filter(taskInScope).map((t) => `
     <div class="sugg-item" data-id="${esc(t.id)}">
       <div><div>${esc(t.title)}</div>${t.due_date ? `<div class="muted">${esc(deadlineLabel(t.due_date))}</div>` : ""}<div class="muted">${esc(t.body)}${t.meeting_id ? ` · <a href="#/m/${esc(t.meeting_id)}">open meeting</a>` : ""}</div>${slackProvenance(t)}</div>
       <div class="actions"><button class="primary s-accept">Save</button><button class="s-dismiss">Dismiss</button></div>
@@ -334,7 +337,7 @@ function todoRenderSuggested() {
 }
 
 function todoInsertAfter(idx) {
-  const t = { id: newId(), title: "", body: "", done: false, in_progress: false, snoozed_until: null, done_at: null, due_date: null };
+  const t = { id: newId(), title: "", body: "", done: false, in_progress: false, snoozed_until: null, done_at: null, due_date: null, workstream_id: workspaceUI.scope ? [...workspaceUI.scope][0] : 'other' };
   todo.items.splice(idx + 1, 0, t);
   todoRenderItems(t.id);
   todoEdited();
@@ -399,6 +402,10 @@ async function todoLoad() {
     todoEdited();
   });
   el.addEventListener("change", (e) => {
+    if (e.target.classList.contains("task-workstream")) {
+      const hit = itemOf(e); if (!hit) return;
+      todo.items[hit[1]].workstream_id = e.target.value; todoEdited(); todoRenderKeepFocus(); return;
+    }
     if (e.target.classList.contains("due-date")) {
       const hit = itemOf(e); if (!hit || !e.target.validity.valid) return;
       todo.items[hit[1]].due_date = e.target.value || null;
@@ -484,7 +491,7 @@ async function todoLoad() {
 })();
 
 window.addEventListener("keydown", (e) => {
-  if ((e.metaKey || e.ctrlKey) && e.key === "s" && todo.loaded) { e.preventDefault(); todoSave(); }
+  if ((e.metaKey || e.ctrlKey) && e.key === "s") { e.preventDefault(); if (todo.loaded) todoSave(); MNEditor.flush(); }
 });
 const noteItems = (notes) => notes.map((n) => `<li><span class="ts" data-ts="${fmtTs(n.offset_s)}">${fmtTs(n.offset_s)}</span>${rich(n.text).replace(/\n/g, "<br>")}</li>`).join("");
 
@@ -494,14 +501,14 @@ if (tabs) tabs.onmessage = async ({ data: msg }) => {
   if (msg?.type === "notes" && [`#/m/${msg.mid}`, `#/m/${encodeURIComponent(msg.mid)}`].includes(location.hash)) {
     const ul = $("ul.notes");
     const d = ul && await api(`/api/meetings/${encodeURIComponent(msg.mid)}`).catch(() => null);
-    if (d && document.body.contains(ul)) ul.innerHTML = noteItems(d.notes);
+    if (d && document.body.contains(ul)) renderMeetingNotes(d.notes);
   }
 };
 // A tab that was in the background (or asleep) may have missed messages: catch up when shown.
 document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") todoRefresh(); });
 
 window.addEventListener("beforeunload", (e) => {
-  if (todo.dirty || todo.saving) { todoSave(); e.preventDefault(); e.returnValue = ""; }
+  if (todo.dirty || todo.saving || MNEditor.pending()) { todoSave(); MNEditor.flush(); e.preventDefault(); e.returnValue = ""; }
 });
 
 // ---------------------------------------------------------------- home
@@ -520,6 +527,8 @@ function calendarInsightsHtml(data) {
 
 // Tabs: home = TODO + Upcoming; todos = full TODO list (with Completed) + meeting notes; upcoming = calendar.
 async function home(tab = "home") {
+  workspaceUI.scope = null;
+  if (!workspaceUI.streams.length) await loadStreams();
   document.querySelectorAll("#tabs a").forEach((a) => a.classList.toggle("active", a.dataset.tab === tab));
   const wantTodo = tab !== "upcoming", full = tab === "todos";
   if (view.dataset.tab !== tab || !view.querySelector("#homeRest") || (wantTodo && !view.contains(todo.el))) {
@@ -643,6 +652,7 @@ async function renderNotesThenJoin(mid, token) {
 }
 
 async function openNotes(mid, token) {
+  disposeEditors(); delete view.dataset.meeting; workspaceUI.epoch++;
   history.pushState(null, "", `#/m/${encodeURIComponent(mid)}`);
   await renderNotesThenJoin(mid, token);
 }
@@ -686,6 +696,8 @@ async function meeting(mid) {
   const d = await api(`/api/meetings/${encodeURIComponent(mid)}`);
   if (location.hash !== notesHash) throw new Error("Notes navigation changed; meeting was not joined.");
   const m = d.meeting;
+  const persistentNote = view.dataset.meeting === mid ? $('#note') : null;
+  view.dataset.meeting = mid;
   $("#recBadge").classList.toggle("hidden", !d.recording);
   const names = [...d.my_names].sort((a, b) => b.length - a.length);
   const sources = Object.keys(d.summaries);
@@ -702,6 +714,7 @@ async function meeting(mid) {
           : m.status === "scheduled" ? `${d.recorder.meeting_id ? `<span class="muted">Stops the current recording →</span> ` : ""}<button id="start" class="${d.join_url ? "" : startCls(m.start_ts)}">Take notes</button>${d.join_url ? ` <button class="${startCls(m.start_ts)}" id="startJoin">Join &amp; take notes</button>` : ""}` : ""}
       </div>
     </div>
+    <div id="meetingAssignment"></div>
     ${m.status === "processing" ? progressBar(m) : ""}
     ${m.error ? `<div class="card err">${esc(m.error)}</div>` : ""}
     <div class="grid" style="margin-top:16px">
@@ -710,14 +723,8 @@ async function meeting(mid) {
         <div class="card">
           <div class="row"><strong>My notes</strong><span class="muted">timestamped to the recording</span></div>
           <ul class="notes">${noteItems(d.notes)}</ul>
-          <div class="rt-bar" id="noteBar">
-            <button type="button" data-cmd="bold" title="Bold (⌘B)"><b>B</b></button>
-            <button type="button" data-cmd="italic" title="Italic (⌘I)"><i>I</i></button>
-            <button type="button" data-cmd="underline" title="Underline (⌘U)"><u>U</u></button>
-            <button type="button" data-cmd="link" title="Link (⌘K)">Link</button>
-            <span class="muted">⌘↩ to add</span>
-          </div>
-          <div id="note" class="rt" contenteditable="true" role="textbox" aria-multiline="true" data-placeholder="Type a note, ⌘↩ to add"></div>
+          <p class="muted">Autosaved timestamped note. Cmd/Ctrl+Enter finishes this note and starts another.</p>
+          <div id="note" tabindex="0"></div>
         </div>
         ${sources.length ? `<div class="card">
           <div class="row tabs"><strong>Summary</strong><span>${sources.map((s) => `<button data-src="${esc(s)}">${esc(s === "zoom_native" ? "Zoom AI" : s)}</button>`).join(" ")}</span></div>
@@ -758,41 +765,14 @@ async function meeting(mid) {
   act("#stop", "stop"); act("#reprocess", "reprocess"); act("#zoom", "zoom");
   if (m.cal_uid) loadPrep(mid, 0, m.start_ts);
 
-  const note = $("#note");
-  const noteText = () => domToRich(note).replace(/\n{3,}/g, "\n\n").trim();
-  const saveDraft = () => sessionStorage.setItem("draft:" + mid, noteText());
-  const addLink = () => {
-    const sel = window.getSelection();
-    const url = prompt("Link URL (https://…)", "https://");
-    if (!url || !SAFE_URL.test(url.trim())) return;
-    note.focus();
-    if (sel && !sel.isCollapsed && note.contains(sel.anchorNode)) document.execCommand("createLink", false, url.trim());
-    else document.execCommand("insertHTML", false, `<a href="${esc(url.trim())}">${esc(url.trim())}</a>&nbsp;`);
-    saveDraft();
-  };
-  view.querySelectorAll("#noteBar [data-cmd]").forEach((b) => {
-    b.onmousedown = (e) => e.preventDefault();  // keep the text selection in the editor
-    b.onclick = () => { if (b.dataset.cmd === "link") addLink(); else { note.focus(); document.execCommand(b.dataset.cmd); saveDraft(); } };
-  });
-  note.onkeydown = async (e) => {
-    const mod = e.metaKey || e.ctrlKey;
-    if (mod && e.key.toLowerCase() === "k") { e.preventDefault(); return addLink(); }
-    if (e.key === "Enter" && mod && noteText()) {
-      e.preventDefault();
-      await api(`/api/meetings/${encodeURIComponent(mid)}/notes`, { method: "POST", body: { text: noteText() } }).catch(alertErr);
-      sessionStorage.removeItem("draft:" + mid);
-      announce({ type: "notes", mid });
-      meeting(mid).then(() => $("#note").focus());
-    }
-  };
-  // Paste as plain text (URLs become links when rendered) so foreign styles never get in.
-  note.onpaste = (e) => { e.preventDefault(); document.execCommand("insertText", false, e.clipboardData.getData("text/plain")); };
-  note.innerHTML = rich(sessionStorage.getItem("draft:" + mid) || "").replace(/\n/g, "<br>");
-  note.oninput = saveDraft;
-  // Keep the notes box at whatever height the user dragged it to, across re-renders.
-  const savedH = localStorage.getItem("noteHeight");
-  if (savedH) note.style.height = savedH;
-  new ResizeObserver(() => { if (note.offsetHeight) localStorage.setItem("noteHeight", note.offsetHeight + "px"); }).observe(note);
+  if (persistentNote) {
+    $('#note').replaceWith(persistentNote);
+    meetingAssignment(mid, d);
+    renderMeetingNotes(d.notes);
+  } else {
+    disposeEditors();
+    await meetingEditors(mid, d);
+  }
 
   const askBtn = $("#askBtn");
   if (askBtn) askBtn.onclick = async () => {
@@ -863,11 +843,14 @@ function route() {
     renderNotesThenJoin(mid, token).catch(alertErr);
   }
   else if ((m = h.match(/^#\/search\/(.+)$/))) search(decodeURIComponent(m[1])).catch((e) => (view.textContent = e.message));
-  else if (h === "#/todos") home("todos").catch((e) => (view.textContent = e.message));
+  else if ((m = h.match(/^#\/w\/([^/]+)$/))) workspaceHome(decodeURIComponent(m[1])).catch(alertErr);
+  else if ((m = h.match(/^#\/p\/([^/]+)$/))) notePage(decodeURIComponent(m[1])).catch(alertErr);
+  else if ((m = h.match(/^#\/n\/([^/]+)\/(\d+)$/))) notePage(m[2], decodeURIComponent(m[1])).catch(alertErr);
+  else if (h === "#/todos") workspaceHome().catch(alertErr);
   else if (h === "#/upcoming") home("upcoming").catch((e) => (view.textContent = e.message));
   else home().catch((e) => (view.textContent = e.message));
 }
-window.addEventListener("hashchange", route);
+window.addEventListener("hashchange", () => { disposeEditors(); delete view.dataset.meeting; workspaceUI.epoch++; route(); });
 route();
 
 // Refresh calendar labels after midnight and snoozed TODOs when they expire.

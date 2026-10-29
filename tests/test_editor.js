@@ -1,0 +1,108 @@
+// Offline tests exercise the real bundled editor and client UI; no running server or network.
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const { JSDOM } = require('jsdom');
+const root = path.join(__dirname, '..');
+const dom = new JSDOM('<main id="view"></main>', { url: 'http://127.0.0.1:8787/', runScripts: 'outside-only', pretendToBeVisual: true });
+const window = dom.window;
+window.structuredClone = structuredClone;
+window.confirm = () => true;
+window.eval(fs.readFileSync(path.join(root, 'mn/static/editor.js'), 'utf8'));
+const { DraftSession, mount, safeUrl, render } = window.MNEditor;
+const body = text => ({ type: 'doc', content: [{ type: 'paragraph', content: text ? [{ type: 'text', text }] : [] }] });
+const storage = () => { const data = new Map(); return { getItem: key => data.get(key) || null, setItem: (key, value) => data.set(key, value), removeItem: key => data.delete(key), data }; };
+
+(async () => {
+  let store = storage();
+  const initial = { title: 'Note', body: body('Start'), revision: 3 };
+  let session = new DraftSession({ key: 'page:a', document: initial, storage: store, save: async () => { throw new Error('offline'); } });
+  session.edit({ body: body('Draft') });
+  assert.equal(await session.save(), false); assert.equal(session.error, 'offline'); assert.ok(store.data.size);
+  session.dispose();
+  session = new DraftSession({ key: 'page:a', document: initial, storage: store, save: async (sent, revision) => ({ ...sent, revision: revision + 1 }) });
+  assert.equal(session.document.body.content[0].content[0].text, 'Draft'); assert.ok(session.dirty); assert.ok(session.recovered);
+  assert.equal(await session.save(), true); assert.equal(store.data.size, 0); assert.equal(session.remote.revision, 4);
+  session.dispose();
+
+  store = storage(); let finish;
+  session = new DraftSession({ key: 'inflight', document: initial, storage: store, save: sent => new Promise(resolve => { finish = () => resolve({ ...sent, revision: 4 }); }) });
+  session.edit({ title: 'First' }); const pending = session.save(); session.edit({ title: 'Second' });
+  finish(); await pending; assert.ok(session.dirty); assert.equal(session.document.title, 'Second'); assert.ok(store.data.size); session.dispose();
+
+  store = storage(); const latest = { ...initial, title: 'Remote', revision: 4 };
+  session = new DraftSession({ key: 'conflict', document: initial, storage: store, save: async () => { throw Object.assign(new Error('Conflict'), { status: 409, data: { document: latest } }); } });
+  session.edit({ title: 'Local' }); await session.save(); assert.equal(session.conflict.revision, 4); assert.ok(store.data.size);
+  session.send = async (sent, revision) => { assert.equal(revision, 4); return { ...sent, revision: 5 }; };
+  await session.keepDraft(); assert.equal(session.document.title, 'Local'); assert.equal(store.data.size, 0); session.dispose();
+
+  session = new DraftSession({ key: 'reload', document: initial, storage: store, save: async () => initial });
+  session.edit({ title: 'Lost local' }); session.conflict = latest; session.reload(); assert.equal(session.document.title, 'Remote'); assert.equal(store.data.size, 0); session.dispose();
+  store.setItem('rich-draft:stale', JSON.stringify({ document: initial, baseRevision: 3 }));
+  session = new DraftSession({ key: 'stale', document: latest, storage: store, save: async () => latest });
+  assert.equal(session.conflict.revision, 4); assert.equal(await session.save(), false); assert.ok(store.data.size); session.dispose();
+
+  for (const url of ['javascript:alert(1)', 'data:text/html,x', 'https://user@host/', 'https://host/\n']) assert.equal(safeUrl(url), false);
+  const unsafe = body('<img src=x onerror=alert(1)>'); unsafe.content[0].content[0].marks = [{ type: 'link', attrs: { href: 'javascript:alert(1)' } }];
+  const rendered = render(unsafe); assert.equal(rendered.querySelector('img'), null); assert.equal(rendered.querySelector('a'), null);
+  assert.match(rendered.textContent, /<img/);
+
+  const element = window.document.createElement('div'); window.document.body.append(element);
+  const controller = mount(element, { key: 'real-editor', document: initial, storage: storage(), save: async (sent, revision) => ({ ...sent, revision: revision + 1 }) });
+  assert.ok(element.querySelector('.ProseMirror')); assert.equal(element.querySelectorAll('.rt-bar button').length, 15);
+  const editor = controller.editor;
+  editor.commands.setContent({ type: 'doc', content: [{ type: 'paragraph', content: [{ type: 'text', text: 'Formatted', marks: [{ type: 'bold' }, { type: 'italic' }, { type: 'underline' }, { type: 'link', attrs: { href: 'https://example.org' } }] }] }] });
+  assert.ok(editor.getJSON().content[0].content[0].marks.some(mark => mark.type === 'underline'));
+  await controller.session.save(); assert.equal(element.querySelector('.editor-status').textContent, 'Saved');
+  const before = editor.getJSON(); editor.commands.setMeta('closeHistory', true);
+  await new Promise(resolve => setTimeout(resolve, 550));
+  editor.commands.insertContent(' More'); assert.notDeepEqual(editor.getJSON(), before);
+  assert.ok(editor.commands.undo()); assert.equal(JSON.stringify(editor.getJSON()), JSON.stringify(before));
+  const paste = new window.Event('paste', { bubbles: true, cancelable: true });
+  paste.clipboardData = { getData: type => type === 'text/plain' ? '<script>untrusted</script>' : '<img onerror=alert(1)>' };
+  editor.view.dom.dispatchEvent(paste); assert.ok(paste.defaultPrevented); assert.equal(element.querySelector('script'), null); assert.match(editor.getText(), /<script>untrusted/);
+  controller.destroy(); assert.ok(window.MNEditor.pending() === false);
+
+  // Actual workspace + app run with an in-memory server, covering routing and replace-all behavior.
+  const html = fs.readFileSync(path.join(root, 'mn/static/index.html'), 'utf8').replace(/<script[^>]*><\/script>/g, '');
+  const ui = new JSDOM(html, { url: 'http://127.0.0.1:8787/#/w/atlas', runScripts: 'outside-only', pretendToBeVisual: true });
+  const client = ui.window; client.structuredClone = structuredClone; client.alert = error => { throw new Error(error); }; client.confirm = () => true;
+  client.CSS = { escape: value => value };
+  let savedItems;
+  const streams = [{ id: 'atlas', name: 'Atlas', parent_id: null, archived: false, revision: 0, status: 'Not started', explanation: '', summary: '' },
+    { id: 'other', name: 'Other', parent_id: null, archived: false, revision: 0, status: 'Not started', explanation: '', summary: '' }];
+  const tasks = [{ id: 'task-one', title: 'In branch', body: '', workstream_id: 'atlas', done: false },
+    { id: 'task-two', title: 'Outside branch', body: '', workstream_id: 'other', done: false }];
+  let page = { id: 'page-one', title: 'Page', workstream_id: 'atlas', body: body('Hello'), pinned: false, pin_order: 0, revision: 0 };
+  client.fetch = async (url, options = {}) => {
+    let value;
+    if (url === '/api/workstreams') value = streams;
+    else if (url === '/api/workstreams/atlas') value = { workstream: streams[0], descendant_ids: ['atlas'], pages: [{ ...page, workstream_name: 'Atlas' }], meetings: [], notes: [] };
+    else if (url === '/api/todos') {
+      if (options.method === 'PUT') { savedItems = JSON.parse(options.body).items; value = { version: 1 }; }
+      else value = { items: tasks, suggested: [], version: 0 };
+    } else if (url === '/api/note-pages/page-one') {
+      if (options.method === 'PUT') { const sent = JSON.parse(options.body); assert.equal(sent.base_revision, page.revision); page = { ...page, ...sent.fields, revision: page.revision + 1 }; }
+      value = page;
+    } else throw new Error('Unexpected endpoint ' + url);
+    return { ok: true, json: async () => structuredClone(value) };
+  };
+  client.eval(['editor.js', 'workspace.js', 'app.js'].map(file => fs.readFileSync(path.join(root, 'mn/static', file), 'utf8')).join('\n'));
+  const flush = async () => { for (let i = 0; i < 30; i++) await Promise.resolve(); };
+  await flush();
+  assert.ok(client.document.querySelector('.workstream-tree'));
+  assert.equal(client.document.querySelectorAll('.todo-item').length, 1);
+  const taskTitle = client.document.querySelector('.todo-item .tt');
+  taskTitle.value = 'Edited'; taskTitle.dispatchEvent(new client.Event('input', { bubbles: true }));
+  client.document.querySelector('.todo-save').click();
+  await flush();
+  assert.equal(savedItems.length, 2); assert.equal(savedItems[1].id, 'task-two');
+  client.location.hash = '#/p/page-one'; await new Promise(resolve => client.setTimeout(resolve, 10)); await flush();
+  assert.ok(client.document.querySelector('#pageEditor .ProseMirror'));
+  const title = client.document.querySelector('#pageTitle'); title.value = 'Renamed'; title.dispatchEvent(new client.Event('input'));
+  await client.MNEditor.flush(); assert.equal(page.title, 'Renamed');
+  const pin = client.document.querySelector('#pagePinned'); pin.checked = true; pin.dispatchEvent(new client.Event('change'));
+  await client.MNEditor.flush(); assert.ok(page.pinned);
+  client.close(); window.close();
+  console.log('PASS real local editor, safe paste/render, undo, autosave/draft/conflict/recovery, workspace routing and full TODO saves');
+})().catch(error => { console.error(error); window.close(); process.exitCode = 1; });

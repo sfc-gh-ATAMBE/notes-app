@@ -113,3 +113,41 @@ button.linkish { border:0; background:none; color:var(--accent); padding:4px 0; 
 .todo-item.dragging { opacity: .4; }
 .todo-item.drop-before { box-shadow: 0 -2px 0 #3b9bd9; }
 .todo-item.drop-after { box-shadow: 0 2px 0 #3b9bd9; }
+
+/* Locally bundled structured editor and workstream workspace. */
+.workspace-layout { display:grid; grid-template-columns:210px minmax(0,1fr); gap:16px; }
+.workspace-content { min-width:0; }
+.workstream-tree { align-self:start; position:sticky; top:82px; max-height:80vh; overflow:auto; }
+.workstream-tree ul { list-style:none; padding-left:12px; }
+.workstream-tree > ul { padding-left:0; }
+.workstream-tree a { display:block; padding:5px 2px; overflow-wrap:anywhere; }
+.workstream-tree a[aria-current] { font-weight:600; background:#e9f7fc; }
+.workspace-entry { display:flex; flex-wrap:wrap; justify-content:space-between; gap:8px; margin:10px 0; overflow-wrap:anywhere; }
+.workspace-content label, #pageTitle { display:block; margin:8px 0; }
+select { font:inherit; max-width:100%; padding:5px; border:1px solid var(--line); border-radius:6px; }
+.rich-editor .rt-bar { flex-wrap:wrap; }
+.rich-surface { border:1px solid var(--line); border-radius:8px; min-height:140px; overflow-wrap:anywhere; }
+.ProseMirror { padding:10px; min-height:140px; outline:none; white-space:pre-wrap; }
+.ProseMirror:focus { box-shadow:inset 0 0 0 1px var(--accent); }
+.ProseMirror p { margin:4px 0; }
+.ProseMirror h1 { font-size:24px; } .ProseMirror h2 { font-size:20px; } .ProseMirror h3 { font-size:17px; }
+.ProseMirror blockquote { border-left:3px solid var(--line); margin-left:0; padding-left:14px; }
+.ProseMirror pre, .notes pre { background:#f5f5f7; padding:10px; overflow:auto; }
+.ProseMirror ul[data-type="taskList"] { list-style:none; padding-left:8px; }
+.ProseMirror li[data-type="taskItem"] { display:flex; gap:8px; }
+.ProseMirror li[data-type="taskItem"] > div { flex:1; min-width:0; }
+.editor-controls { justify-content:flex-start; flex-wrap:wrap; margin-top:8px; }
+.editor-status { margin-top:8px; }
+.notes > li { border-bottom:1px solid var(--line); padding:8px 0; overflow-wrap:anywhere; }
+.notes > li > div { margin:4px 0; }
+#meetingAssignment { margin-top:10px; }
+@media (max-width:750px) {
+  header { flex-wrap:wrap; padding:10px; gap:6px; } #tabs { flex-wrap:wrap; }
+  main { padding:12px; } .workspace-layout { grid-template-columns:1fr; }
+  .workstream-tree { position:static; max-height:220px; }
+  .workspace-content .row, .grid .row { flex-wrap:wrap; }
+  .actions { flex-wrap:wrap; flex-shrink:1; }
+  .todo-item { grid-template-columns:14px 22px 20px minmax(0,1fr) auto; }
+  .todo-item .prog, .todo-item .snz { grid-row:auto; }
+  .todo-item .tb, .todo-item .due-label { grid-column:4 / -1; }
+}
