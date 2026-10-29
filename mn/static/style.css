@@ -114,6 +114,22 @@ button.linkish { border:0; background:none; color:var(--accent); padding:4px 0; 
 .todo-item.drop-before { box-shadow: 0 -2px 0 #3b9bd9; }
 .todo-item.drop-after { box-shadow: 0 2px 0 #3b9bd9; }
 
+/* Compact overview and secondary action menus at every width. */
+.overview h2, .workspace-content .card > .row h2 { margin:0; }
+.overview textarea { min-height:64px; }
+.overview .overview-status { display:flex; align-items:center; gap:8px; }
+.compact-save { display:flex; gap:8px; flex-wrap:wrap; align-items:center; }
+.compact-save button, .slack-status button { padding:2px 8px; font-size:12px; }
+.slack-status { display:flex; align-items:center; flex-wrap:wrap; gap:8px; margin-top:4px; }
+.overflow-menu { position:relative; margin-left:auto; }
+.overflow-menu > summary { cursor:pointer; list-style:none; border:1px solid var(--line); border-radius:6px; padding:0 9px; font-size:20px; }
+.overflow-menu > summary::-webkit-details-marker { display:none; }
+.menu-panel { position:absolute; right:0; top:100%; z-index:3; width:230px; max-width:75vw; padding:8px; background:#fff; border:1px solid var(--line); border-radius:8px; box-shadow:0 4px 12px #0001; }
+.menu-panel button, .menu-panel a { display:block; width:100%; text-align:left; margin:2px 0; padding:6px; }
+.todo-item .due-label { overflow-wrap:anywhere; }
+.done-when { font-size:12px; }
+.pinned-notes h3 { font-size:13px; color:var(--muted); margin:8px 0; }
+.workspace-entry a { min-width:0; }
 /* Locally bundled structured editor and workstream workspace. */
 .workspace-layout { display:grid; grid-template-columns:210px minmax(0,1fr); gap:16px; }
 .workspace-content { min-width:0; }

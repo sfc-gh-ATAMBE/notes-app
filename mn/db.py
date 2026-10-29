@@ -154,8 +154,12 @@ def has_cal_meeting(cal_uid):
         return con.execute("select 1 from meetings where cal_uid=?", (cal_uid,)).fetchone() is not None
 
 
-def create_meeting(title=None, start_ts=None, end_ts=None, cal_uid=None, attendees="", location=""):
+def create_meeting(title=None, start_ts=None, end_ts=None, cal_uid=None, attendees="", location="", workstream_id=None):
+    from .workspace import classify, require_stream
     with connect() as con:
+        con.execute('begin immediate')
+        if workstream_id is not None:
+            require_stream(con, workstream_id)
         if cal_uid:
             row = con.execute("select id from meetings where cal_uid=?", (cal_uid,)).fetchone()
             if row:
@@ -170,8 +174,8 @@ def create_meeting(title=None, start_ts=None, end_ts=None, cal_uid=None, attende
             (mid, placeholder_title(start) if placeholder else title, start_ts, end_ts, cal_uid, attendees, location,
              int(placeholder), time.time()),
         )
-        from .workspace import classify
-        con.execute("update meetings set workstream_id=? where id=?", (classify(title), mid))
+        con.execute("update meetings set workstream_id=?,workstream_manual=? where id=?",
+                    (workstream_id if workstream_id is not None else classify(title), int(workstream_id is not None), mid))
         return mid
 
 

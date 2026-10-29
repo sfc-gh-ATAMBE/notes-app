@@ -15,7 +15,7 @@ from .deadlines import validate_due_date
 
 from . import audio_retention, calendar_insights, calendar_nova, calendar_sync, calendar_watch, config, db, live, pipeline, prep, slack_todos, summarize
 
-from . import richdoc, workspace, workspace_api
+from . import richdoc, snow, workspace, workspace_api
 
 log = logging.getLogger("mn")
 STATIC = Path(__file__).parent / "static"
@@ -47,6 +47,7 @@ class NewMeeting(BaseModel):
     end_ts: float | None = None
     attendees: str = ""
     location: str = ""
+    workstream_id: str | None = Field(None, max_length=200)
     join: bool = False  # reserve launch until the notes page acknowledges readiness
 
 
@@ -136,8 +137,12 @@ def calendar_insight_status():
 
 @app.post("/api/meetings")
 def new_meeting(body: NewMeeting):
-    mid = db.create_meeting(body.title, body.start_ts or time.time(),
-                            body.end_ts, body.cal_uid, body.attendees, body.location)
+    try:
+        mid = db.create_meeting(body.title, body.start_ts or time.time(),
+                                body.end_ts, body.cal_uid, body.attendees, body.location,
+                                workstream_id=body.workstream_id)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
     token = _start(mid, body.join) if body.start_recording else None
     return {"id": mid, **({"join_token": token} if token else {})}
 
@@ -311,6 +316,16 @@ def ask(mid: str, body: Question):
 @app.get("/api/search")
 def search(q: str):
     return db.search(q, 30)
+
+
+@app.get('/api/snowflake/session')
+def snowflake_session():
+    return snow.session_status()
+
+
+@app.post('/api/snowflake/signin')
+def snowflake_signin():
+    return snow.start_signin()
 
 
 @app.get("/api/todos")

@@ -1,5 +1,10 @@
 // Workspace presentation is scoped; the authoritative TODO document is never filtered for save.
-const workspaceUI = { streams: [], scope: null, editors: [], epoch: 0 };
+const workspaceUI = { streams: [], scope: null, key: null, archive: false, editors: [], noteEditors: new Map(), epoch: 0 };
+function combinedOverview(document) {
+  if (document.combinedOverview) return document;
+  const summary = [document.explanation, document.summary].filter(text => text !== '').join('\n\n');
+  return { ...document, summary, combinedOverview: true };
+}
 const streamLabel = id => workspaceUI.streams.find(stream => stream.id === id)?.name || 'Other';
 function streamOptions(selected, inherit = false) {
   return (inherit ? `<option value="" ${selected == null ? 'selected' : ''}>Inherit meeting workstream</option>` : '')
@@ -7,7 +12,7 @@ function streamOptions(selected, inherit = false) {
 }
 function taskInScope(task) { return !workspaceUI.scope || workspaceUI.scope.has(task.workstream_id || 'other'); }
 async function loadStreams() { workspaceUI.streams = await api('/api/workstreams'); }
-function disposeEditors() { for (const editor of workspaceUI.editors) editor.destroy(); workspaceUI.editors = []; }
+function disposeEditors() { for (const editor of workspaceUI.editors) editor.destroy(); workspaceUI.editors = []; workspaceUI.noteEditors.clear(); }
 function bindEditor(element, options) {
   const result = MNEditor.mount(element, options); workspaceUI.editors.push(result); return result;
 }
@@ -22,7 +27,7 @@ async function createStream(parent = null) {
   const result = await api('/api/workstreams', { method: 'POST', body: { name, parent_id: parent } });
   location.hash = `#/w/${result.id}`;
 }
-async function workspaceHome(key = null) {
+async function workspaceHome(key = null, archive = false) {
   const epoch = ++workspaceUI.epoch;
   disposeEditors(); await loadStreams(); if (epoch !== workspaceUI.epoch) return;
   key ||= workspaceUI.streams.find(stream => !stream.archived)?.id || 'other';
@@ -30,40 +35,51 @@ async function workspaceHome(key = null) {
   document.querySelectorAll('#tabs a').forEach(anchor => anchor.classList.toggle('active', anchor.dataset.tab === 'todos'));
   const stream = data.workstream;
   workspaceUI.scope = new Set(data.descendant_ids);
+  workspaceUI.key = key; workspaceUI.archive = archive;
   todo.full = true;
+  if (archive) {
+    view.dataset.tab = 'todo-archive';
+    view.innerHTML = `<section class="card"><a href="#/w/${esc(key)}">Back to ${esc(stream.name)}</a><h2>Completed TODOs</h2></section><div id="workspaceTodos"></div>`;
+    $('#workspaceTodos').append(todo.el); await todoLoad(); todoRenderItems(); todoRenderSuggested(); return;
+  }
   view.dataset.tab = 'workspace';
   view.innerHTML = `<div class="workspace-layout">${workspaceTree(key)}<section class="workspace-content">
-    <section class="card"><div class="row"><h2>${esc(stream.name)}${stream.archived ? ' (archived)' : ''}</h2><div class="actions">
-    <button id="childStream">+ Child</button>${key !== 'other' ? '<button id="renameStream">Rename</button><button id="archiveStream">Archive / restore</button>' : ''}</div></div>
+    <section class="card overview"><div class="row"><h2>${esc(stream.name)}${stream.archived ? ' (archived)' : ''}</h2>
+    <details class="overflow-menu"><summary aria-label="Workstream actions">…</summary><div class="menu-panel">
+    <button id="childStream">Add child workstream</button>${key !== 'other' ? `<button id="renameStream">Rename</button><button id="archiveStream">${stream.archived ? 'Restore' : 'Archive'} workstream</button>` : ''}
     ${key !== 'other' ? `<label>Parent <select id="streamParent"><option value="">Top level</option>${workspaceUI.streams.filter(candidate => !data.descendant_ids.includes(candidate.id)).map(candidate => `<option value="${esc(candidate.id)}" ${stream.parent_id === candidate.id ? 'selected' : ''}>${esc(candidate.name)}</option>`).join('')}</select></label>` : ''}
-    <p class="muted">Includes descendant content with its actual workstream label. Archived content stays accessible.</p>
-    <label>Status <select id="overviewStatus">${['Not started', 'In progress', 'Blocked', 'Done'].map(status => `<option ${status === stream.status ? 'selected' : ''}>${status}</option>`).join('')}</select></label>
-    <label>Explanation<textarea id="overviewExplanation"></textarea></label>
-    <label>Summary<textarea id="overviewSummary"></textarea></label>
-    <div id="overviewSave"></div></section>
-    <section class="card"><div class="row"><h2>Pinned notes</h2><button id="newPage">+ Note page</button></div><div id="pinnedPages"></div></section>
+    </div></details></div>
+    <label class="overview-status">Status <select id="overviewStatus">${['Not started', 'In progress', 'Blocked', 'Done'].map(status => `<option ${status === stream.status ? 'selected' : ''}>${status}</option>`).join('')}</select></label>
+    <label>Explanation + Summary<textarea id="overviewSummary" rows="2"></textarea></label>
+    <div id="overviewSave" class="compact-save"></div></section>
     <div id="workspaceTodos"></div>
-    <section class="card"><h2>Note pages</h2><div id="notePages"></div></section>
-    <section class="card"><h2>Timestamped notes</h2><div id="timestampPages"></div></section>
-    <section class="card"><h2>Meetings</h2><div id="workspaceMeetings"></div></section>
+    <section class="card"><div class="row"><h2>Notes</h2><div class="actions"><button id="newPage">+ Note</button><button id="newMeeting">+ Meeting</button></div></div><div id="workspaceNotes"></div></section>
     </section></div>`;
-  $('#overviewExplanation').value = stream.explanation; $('#overviewSummary').value = stream.summary;
   const statusBox = $('#overviewSave');
   statusBox.innerHTML = '<span class="muted" role="status"></span> <button>Save overview</button> <button class="reload" hidden>Reload server</button> <button class="keep" hidden>Keep draft and retry</button>';
-  const overview = new MNEditor.DraftSession({ key: `workstream:${key}`, document: stream,
-    save: (document, revision) => api(`/api/workstreams/${encodeURIComponent(key)}`, { method: 'PUT', body: {
-      base_revision: revision, fields: { status: document.status, explanation: document.explanation, summary: document.summary } } }) });
+  const overview = new MNEditor.DraftSession({ key: `workstream:${key}`, document: combinedOverview(stream),
+    save: async (document, revision) => {
+      const fields = { status: document.status };
+      if (document.summaryEdited) Object.assign(fields, { summary: document.summary, explanation: '' });
+      try { return combinedOverview(await api(`/api/workstreams/${encodeURIComponent(key)}`, { method: 'PUT', body: { base_revision: revision, fields } })); }
+      catch (error) { if (error.data?.document) error.data.document = combinedOverview(error.data.document); throw error; }
+    } });
+  // Earlier separate-field drafts keep both texts; status-only drafts do not migrate them.
+  if (overview.recovered && !overview.document.combinedOverview
+      && (overview.document.summary !== stream.summary || overview.document.explanation !== stream.explanation)) overview.document.summaryEdited = true;
+  overview.document = combinedOverview(overview.document);
   workspaceUI.editors.push({ destroy: MNEditor.track(overview) });
   const applyOverview = () => { $('#overviewStatus').value = overview.document.status;
-    $('#overviewExplanation').value = overview.document.explanation; $('#overviewSummary').value = overview.document.summary; };
+    $('#overviewSummary').value = overview.document.summary; };
   overview.changed = () => {
     $('span', statusBox).textContent = overview.conflict ? 'Conflict - draft retained. Choose reload or keep draft.' : overview.error ? `Error: ${overview.error}. Draft retained.` : overview.saving ? 'Saving...' : overview.dirty ? 'Unsaved local draft' : 'Saved';
     $('.reload', statusBox).hidden = $('.keep', statusBox).hidden = !overview.conflict;
+    $('button', statusBox).disabled = overview.saving || !!overview.conflict || (!overview.dirty && !overview.document.explanation);
   };
   applyOverview(); overview.changed();
-  for (const [selector, field] of [['#overviewStatus', 'status'], ['#overviewExplanation', 'explanation'], ['#overviewSummary', 'summary']])
-    $(selector).oninput = event => overview.edit({ [field]: event.target.value });
-  $('button', statusBox).onclick = () => overview.save();
+  $('#overviewStatus').oninput = event => overview.edit({ status: event.target.value });
+  $('#overviewSummary').oninput = event => overview.edit({ summary: event.target.value, summaryEdited: true });
+  $('button', statusBox).onclick = () => { if (overview.document.explanation || !overview.dirty) overview.edit({ summaryEdited: true }); overview.save(); };
   $('.reload', statusBox).onclick = () => { if (confirm('Discard local overview draft?')) { overview.reload(); applyOverview(); } };
   $('.keep', statusBox).onclick = () => overview.keepDraft();
   const mutate = async fields => {
@@ -81,48 +97,51 @@ async function workspaceHome(key = null) {
     try { const page = await api('/api/note-pages', { method: 'POST', body: { workstream_id: key, title: 'Untitled note', body: MNEditor.empty() } }); location.hash = `#/p/${page.id}`; }
     catch (error) { alertErr(error); }
   };
-  const pageRow = page => `<div class="workspace-entry"><a href="#/p/${esc(page.id)}">${esc(page.title)}</a><span class="muted">${esc(page.workstream_name)}</span></div>`;
-  $('#pinnedPages').innerHTML = data.pages.filter(page => page.pinned).map(pageRow).join('') || '<p class="muted">Pin note pages explicitly to show them here.</p>';
-  $('#notePages').innerHTML = data.pages.map(pageRow).join('') || '<p class="muted">No note pages yet.</p>';
-  $('#timestampPages').innerHTML = data.notes.map(note => `<div class="workspace-entry"><a href="#/n/${esc(note.meeting_id)}/${note.id}">${esc(note.meeting_title)} - ${fmtTs(note.offset_s)}</a><span class="muted">${esc(note.workstream_name)}</span></div>`).join('') || '<p class="muted">No timestamped notes.</p>';
-  $('#workspaceMeetings').innerHTML = data.meetings.map(meeting => `<div class="workspace-entry"><a href="#/m/${esc(meeting.id)}">${esc(meeting.title)}</a><span class="muted">${esc(meeting.workstream_name)} - ${esc(meeting.status)}</span></div>`).join('') || '<p class="muted">No meetings.</p>';
+  $('#newMeeting').onclick = async () => {
+    const title = prompt('Meeting title (optional)'); if (title === null) return;
+    const button = $('#newMeeting'); button.disabled = true;
+    try { const result = await api('/api/meetings', { method: 'POST', body: { title, workstream_id: key, start_recording: true, join: false } }); await openNotes(result.id); }
+    catch (error) { alertErr(error); } finally { button.disabled = false; }
+  };
+  const pageRow = page => `<div class="workspace-entry"><a href="#/p/${esc(page.id)}">${esc(page.title)}</a><span class="muted">Note · ${esc(page.workstream_name)}</span></div>`;
+  const entries = [...data.pages.filter(page => !page.pinned).map(page => ({ time: page.updated_at || page.created_at || 0, html: pageRow(page) })),
+    ...data.meetings.map(meeting => ({ time: meeting.rec_started_at || meeting.start_ts || meeting.created_at || 0,
+      html: `<div class="workspace-entry"><a href="#/m/${esc(meeting.id)}">${esc(meeting.title)}</a><span class="muted">Meeting · ${esc(meeting.workstream_name)} · ${esc(meeting.status)}</span></div>` }))].sort((a, b) => b.time - a.time);
+  const pinned = data.pages.filter(page => page.pinned).map(pageRow).join('');
+  $('#workspaceNotes').innerHTML = (pinned ? `<div class="pinned-notes"><h3>Pinned</h3>${pinned}</div>` : '') + (entries.map(entry => entry.html).join('') || (!pinned ? '<p class="muted">No notes yet.</p>' : ''));
   $('#workspaceTodos').append(todo.el); await todoLoad(); todoRenderItems(); todoRenderSuggested();
 }
 
-async function notePage(key, mid = null) {
+async function notePage(key) {
   const epoch = ++workspaceUI.epoch; disposeEditors(); await loadStreams();
-  const endpoint = mid ? `/api/meetings/${encodeURIComponent(mid)}/notes/${encodeURIComponent(key)}` : `/api/note-pages/${encodeURIComponent(key)}`;
+  const endpoint = `/api/note-pages/${encodeURIComponent(key)}`;
   const document = await api(endpoint); if (epoch !== workspaceUI.epoch) return;
   workspaceUI.scope = null;
   view.dataset.tab = 'note-page';
-  view.innerHTML = `<section class="card"><div class="row"><a id="noteBack" href="#/w/${esc(document.effective_workstream_id || document.workstream_id)}">Workstream</a>
-    ${mid ? `<a href="#/m/${esc(mid)}">Meeting - ${fmtTs(document.offset_s)}</a>` : '<label><input id="pagePinned" type="checkbox"> Pinned</label>'}</div>
-    ${mid ? '<h2>Timestamped note</h2>' : '<label>Title <input id="pageTitle" class="text"></label><label>Pin order <input id="pinOrder" type="number" min="0" max="100000"></label>'}
-    <label>Workstream <select id="pageAssignment">${streamOptions(document.workstream_id, !!mid)}</select></label><div id="pageEditor"></div>
+  view.innerHTML = `<section class="card"><div class="row"><a id="noteBack" href="#/w/${esc(document.workstream_id)}">Workstream</a>
+    <label><input id="pagePinned" type="checkbox"> Pinned</label></div>
+    <label>Title <input id="pageTitle" class="text"></label><label>Pin order <input id="pinOrder" type="number" min="0" max="100000"></label>
+    <label>Workstream <select id="pageAssignment">${streamOptions(document.workstream_id)}</select></label><div id="pageEditor"></div>
     <button id="pageExport">Download Markdown</button></section>`;
-  const controller = bindEditor($('#pageEditor'), { key: mid ? `note:${mid}:${key}` : `page:${key}`, document,
-    save: (value, revision) => api(endpoint, { method: 'PUT', body: mid ? { base_revision: revision, body: value.body, workstream_id: value.workstream_id }
-      : { base_revision: revision, fields: { title: value.title, body: value.body, workstream_id: value.workstream_id, pinned: !!value.pinned, pin_order: value.pin_order } } }),
+  const controller = bindEditor($('#pageEditor'), { key: `page:${key}`, document,
+    save: (value, revision) => api(endpoint, { method: 'PUT', body: { base_revision: revision, fields: { title: value.title, body: value.body, workstream_id: value.workstream_id, pinned: !!value.pinned, pin_order: value.pin_order } } }),
     onReload: value => applyMetadata(value) });
   const session = controller.session;
   const applyMetadata = value => {
-    $('#pageAssignment').value = value.workstream_id || '';
-    if (!mid) { $('#pageTitle').value = value.title; $('#pagePinned').checked = !!value.pinned; $('#pinOrder').value = value.pin_order; }
+    $('#pageAssignment').value = value.workstream_id;
+    $('#pageTitle').value = value.title; $('#pagePinned').checked = !!value.pinned; $('#pinOrder').value = value.pin_order;
   };
   applyMetadata(session.document);
-  $('#pageAssignment').onchange = event => session.edit({ workstream_id: event.target.value || null });
-  if (!mid) {
-    $('#pageTitle').oninput = event => session.edit({ title: event.target.value });
-    $('#pagePinned').onchange = event => session.edit({ pinned: event.target.checked });
-    $('#pinOrder').onchange = event => { if (event.target.validity.valid) session.edit({ pin_order: Number(event.target.value) }); };
-  }
+  $('#pageAssignment').onchange = event => session.edit({ workstream_id: event.target.value });
+  $('#pageTitle').oninput = event => session.edit({ title: event.target.value });
+  $('#pagePinned').onchange = event => session.edit({ pinned: event.target.checked });
+  $('#pinOrder').onchange = event => { if (event.target.validity.valid) session.edit({ pin_order: Number(event.target.value) }); };
   $('#pageExport').onclick = async () => {
-    if (session.dirty && !await session.save()) return;
+    if ((session.dirty || session.saving) && !await session.save()) return;
     try {
-      const data = mid ? await api(endpoint) : await api(endpoint + '/export');
-      const text = data.markdown || data.text;
-      const link = documentGlobal().createElement('a'); const url = URL.createObjectURL(new Blob([text], { type: 'text/markdown' }));
-      link.href = url; link.download = `${mid ? 'timestamp-note-' : 'note-page-'}${key}.md`; link.click(); URL.revokeObjectURL(url);
+      const data = await api(endpoint + '/export');
+      const link = documentGlobal().createElement('a'); const url = URL.createObjectURL(new Blob([data.markdown], { type: 'text/markdown' }));
+      link.href = url; link.download = `note-page-${key}.md`; link.click(); URL.revokeObjectURL(url);
     } catch (error) { alertErr(error); }
   };
 }
@@ -166,6 +185,7 @@ async function meetingEditors(mid, data) {
       created = null; localStorage.removeItem(`composer-target:${mid}`); sessionStorage.removeItem('draft:' + mid);
       session.remote = { body: MNEditor.empty(), revision: 0 }; session.document = structuredClone(session.remote);
       editor.commands.setContent(MNEditor.empty(), { emitUpdate: false }); session.changed();
+      const latest = await api(`/api/meetings/${encodeURIComponent(mid)}`); renderMeetingNotes(latest.notes);
     } });
   if (legacyDraft && !created) composer.session.edit({ body: initial.body });
   $('#note').focus = () => composer.editor.commands.focus();
@@ -174,10 +194,35 @@ function renderMeetingNotes(notes) {
   const list = $('ul.notes'); if (!list) return;
   list.replaceChildren();
   for (const note of notes) {
+    if (localStorage.getItem(`composer-target:${note.meeting_id}`) === String(note.id)) continue;
     const row = document.createElement('li');
     const timestamp = document.createElement('span'); timestamp.className = 'ts'; timestamp.dataset.ts = fmtTs(note.offset_s); timestamp.textContent = fmtTs(note.offset_s);
-    const edit = document.createElement('a'); edit.href = `#/n/${encodeURIComponent(note.meeting_id)}/${note.id}`; edit.textContent = 'Edit note';
-    const label = document.createElement('span'); label.className = 'muted'; label.textContent = ' - ' + streamLabel(note.effective_workstream_id);
-    row.append(timestamp, edit, label, MNEditor.render(note.body)); list.append(row);
+    const key = `${note.meeting_id}:${note.id}`;
+    row.dataset.noteKey = key;
+    const edit = document.createElement('button'); edit.className = 'linkish'; edit.textContent = 'Edit note'; edit.setAttribute('aria-label', `Edit note at ${fmtTs(note.offset_s)}`);
+    const label = document.createElement('span'); label.className = 'muted';
+    label.textContent = note.workstream_id ? ' · ' + streamLabel(note.effective_workstream_id) + ' (override)' : '';
+    const content = document.createElement('div'); content.className = 'timestamp-note-content';
+    const existing = workspaceUI.noteEditors.get(key);
+    content.append(existing ? existing.element : MNEditor.render(note.body));
+    if (existing) edit.textContent = 'Done editing';
+    row.append(timestamp, edit, label, content); list.append(row);
+    edit.onclick = async () => {
+      const current = workspaceUI.noteEditors.get(key);
+      if (current) {
+        if ((current.controller.session.dirty || current.controller.session.saving) && !await current.controller.session.save()) return;
+        const saved = current.controller.session.document; current.controller.destroy(); workspaceUI.noteEditors.delete(key);
+        workspaceUI.editors = workspaceUI.editors.filter(controller => controller !== current.controller);
+        Object.assign(note, saved); content.replaceChildren(MNEditor.render(saved.body)); edit.textContent = 'Edit note'; return;
+      }
+      try {
+        const endpoint = `/api/meetings/${encodeURIComponent(note.meeting_id)}/notes/${note.id}`;
+        const saved = await api(endpoint); if (!row.isConnected) return;
+        const element = document.createElement('div'); content.replaceChildren(element);
+        const controller = bindEditor(element, { key: `note:${key}`, document: saved,
+          save: (value, revision) => api(endpoint, { method: 'PUT', body: { base_revision: revision, body: value.body, workstream_id: value.workstream_id ?? null } }) });
+        workspaceUI.noteEditors.set(key, { element, controller }); edit.textContent = 'Done editing';
+      } catch (error) { alertErr(error); }
+    };
   }
 }

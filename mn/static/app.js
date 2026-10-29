@@ -169,7 +169,7 @@ const announce = (msg) => tabs && tabs.postMessage(msg);
 
 todo.el.className = "card todo";
 todo.el.innerHTML = `
-  <div class="row"><h2>TODO</h2><span class="grow"></span><span class="todo-status muted"></span><button class="todo-save">Save</button></div>
+  <div class="row"><h2>TODO</h2><span class="grow"></span><span class="todo-status muted"></span><button class="todo-save">Save</button><details class="overflow-menu"><summary aria-label="TODO actions">…</summary><div class="menu-panel"><a class="todo-archive" href="#/archive">Completed TODOs</a></div></details></div>
   <div class="slack-status muted"></div>
   <div class="sugg"></div>
   <div class="items"></div>
@@ -283,24 +283,25 @@ function todoRenderItems(focusId, focusEnd = true) {
     <div class="todo-item${t.done ? " done" : ""}${t.in_progress && !t.done ? " wip" : ""}" data-id="${esc(t.id)}">
       <span class="drag" title="Drag within the same deadline (or undated items)">${!t.done && !snz ? "⋮⋮" : ""}</span>
       <button class="tgl${t.body ? " has-body" : ""}" title="Details">${todo.open.has(t.id) ? "▾" : "▸"}</button>
-      <input type="checkbox" class="chk" ${t.done ? "checked" : ""}>
+      <input type="checkbox" class="chk" aria-label="${t.done ? 'Restore' : 'Complete'} TODO: ${esc(t.title)}" ${t.done ? "checked" : ""}>
       <input class="tt" placeholder="To do…">
       ${t.done ? "<span></span><span></span>" : `<button class="prog${t.in_progress ? " on" : ""}" title="${t.in_progress ? "Mark not started" : "Mark in progress"}">${t.in_progress ? "In progress" : "Start"}</button>
       <button class="snz" title="${snz ? "Bring back now" : "Hide for one week"}">${snz ? `Until ${esc(until)} ×` : "Snooze 1w"}</button>`}
       <button class="del" title="Delete">×</button>
-      <span class="due-label muted">${esc(streamLabel(t.workstream_id))}</span>
-      ${t.due_date ? `<span class="due-label muted${!t.done && t.due_date < localDateString() ? " err" : ""}">${esc(deadlineLabel(t.due_date))}</span>` : ""}
+      <span class="due-label muted">${esc(streamLabel(t.workstream_id))}${t.due_date ? ` · <span class="${!t.done && t.due_date < localDateString() ? 'err' : ''}">${esc(deadlineLabel(t.due_date))}</span>` : ''}</span>
       <div class="tb${todo.open.has(t.id) ? "" : " hidden"}">${slackProvenance(t)}<label>Workstream <select class="task-workstream">${streamOptions(t.workstream_id || 'other')}</select></label><div class="deadline-editor"><label>Deadline <input type="date" class="due-date" value="${esc(t.due_date || "")}"></label><button class="due-clear linkish" ${t.due_date ? "" : "disabled"}>Clear deadline</button></div><textarea class="body" placeholder="Details, links, sub-steps…"></textarea></div>
     </div>`;
   };
   const scoped = todo.items.filter(taskInScope);
   const shown = urgencyOrder(scoped.filter((t) => !t.done && !isSnoozed(t))), snoozed = scoped.filter(isSnoozed);
   const completed = scoped.filter((t) => t.done).sort((a, b) => (b.done_at || 0) - (a.done_at || 0));
-  const wasOpen = $("details.snoozed", box)?.open, doneOpen = $("details.completed", box)?.open;
-  box.innerHTML = (shown.map(row).join("") || `<div class="muted empty">Nothing here yet. Click “Add item” or save a suggestion.</div>`)
-    + (snoozed.length ? `<details class="snoozed"${wasOpen ? " open" : ""}><summary class="muted">Snoozed (${snoozed.length})</summary>${snoozed.map(row).join("")}</details>` : "")
-    + (todo.full && completed.length ? `<details class="completed"${doneOpen ? " open" : ""}><summary class="muted">Completed (${completed.length})</summary>${completed.map((t) =>
-        row(t).replace("<span></span><span></span>", `<span></span><span class="muted done-when">${t.done_at ? esc(fmtDate(t.done_at)) : ""}</span>`)).join("")}</details>` : "");
+  const wasOpen = $("details.snoozed", box)?.open;
+  $('.todo-archive', todo.el).href = workspaceUI.key ? `#/w/${encodeURIComponent(workspaceUI.key)}/archive` : '#/archive';
+  $('.todo-add', todo.el).hidden = !!workspaceUI.archive;
+  box.innerHTML = workspaceUI.archive
+    ? (completed.map(t => row(t).replace('<span></span><span></span>', `<span></span><span class="muted done-when">${t.done_at ? esc(fmtDate(t.done_at)) : ''}</span>`)).join('') || '<p class="muted">No completed TODOs.</p>')
+    : (shown.map(row).join("") || `<div class="muted empty">Nothing here yet. Click “Add item” or save a suggestion.</div>`)
+      + (snoozed.length ? `<details class="snoozed"${wasOpen ? " open" : ""}><summary class="muted">Snoozed (${snoozed.length})</summary>${snoozed.map(row).join("")}</details>` : "");
   box.querySelectorAll(".todo-item").forEach((row) => {
     const t = todo.items.find((x) => x.id === row.dataset.id);
     $(".tt", row).value = t.title;  // set as values, never as HTML
@@ -313,7 +314,27 @@ function todoRenderItems(focusId, focusEnd = true) {
 }
 
 function todoSlackStatus(state) {
-  $(".slack-status", todo.el).textContent = state?.error || "";
+  const box = $('.slack-status', todo.el);
+  if (todo.signinBusy) return;
+  box.replaceChildren();
+  if (state?.status === 'needs_signin') {
+    const text = document.createElement('span'); text.textContent = 'Slack suggestions paused.';
+    const button = document.createElement('button'); button.className = 'snow-signin'; button.textContent = 'Sign in to Snowflake';
+    button.onclick = async () => {
+      button.disabled = true; todo.signinBusy = true;
+      try { showSignin(await api('/api/snowflake/signin', { method: 'POST' })); }
+      catch (error) { todo.signinBusy = false; button.disabled = false; text.textContent = 'Sign-in could not start. Try again.'; }
+    };
+    const showSignin = status => {
+      if (status.status === 'signing_in') {
+        text.textContent = 'Snowflake sign-in in progress.'; button.disabled = true;
+        setTimeout(async () => { try { showSignin(await api('/api/snowflake/session')); } catch { todo.signinBusy = false; text.textContent = 'Sign-in status unavailable.'; button.disabled = false; } }, 1500);
+      } else if (status.status === 'signed_in') { todo.signinBusy = false; text.textContent = 'Signed in. Slack suggestions resume on the next poll.'; button.hidden = true; }
+      else { todo.signinBusy = false; text.textContent = status.status === 'error' ? 'Snowflake sign-in failed. Try again.' : 'Slack suggestions paused.'; button.disabled = false; }
+    };
+    box.append(text, button);
+  } else if (state?.status === 'disconnected') box.textContent = 'Slack disconnected. Run mn connect slack.';
+  else if (state?.status === 'error') box.textContent = 'Slack suggestions unavailable; retrying.';
 }
 
 function slackProvenance(t) {
@@ -329,7 +350,7 @@ function slackProvenance(t) {
 
 function todoRenderSuggested() {
   const box = $(".sugg", todo.el);
-  box.innerHTML = todo.suggested.length ? `<div class="muted">Suggested for review (meetings and Slack):</div>` + todo.suggested.filter(taskInScope).map((t) => `
+  box.innerHTML = !workspaceUI.archive && todo.suggested.filter(taskInScope).length ? `<div class="muted">Suggested for review (meetings and Slack):</div>` + todo.suggested.filter(taskInScope).map((t) => `
     <div class="sugg-item" data-id="${esc(t.id)}">
       <div><div>${esc(t.title)}</div>${t.due_date ? `<div class="muted">${esc(deadlineLabel(t.due_date))}</div>` : ""}<div class="muted">${esc(t.body)}${t.meeting_id ? ` · <a href="#/m/${esc(t.meeting_id)}">open meeting</a>` : ""}</div>${slackProvenance(t)}</div>
       <div class="actions"><button class="primary s-accept">Save</button><button class="s-dismiss">Dismiss</button></div>
@@ -527,7 +548,8 @@ function calendarInsightsHtml(data) {
 
 // Tabs: home = TODO + Upcoming; todos = full TODO list (with Completed) + meeting notes; upcoming = calendar.
 async function home(tab = "home") {
-  workspaceUI.scope = null;
+  workspaceUI.scope = null; workspaceUI.key = null; workspaceUI.archive = false;
+  if (todo.loaded) todoRenderKeepFocus();
   if (!workspaceUI.streams.length) await loadStreams();
   document.querySelectorAll("#tabs a").forEach((a) => a.classList.toggle("active", a.dataset.tab === tab));
   const wantTodo = tab !== "upcoming", full = tab === "todos";
@@ -585,6 +607,14 @@ async function home(tab = "home") {
     finally { b.disabled = false; }
   }));
   timer = setTimeout(() => home(tab), s.meetings.some((m) => m.status === "processing") ? 4000 : 15000);
+}
+
+async function todoArchive() {
+  ++workspaceUI.epoch; disposeEditors(); await loadStreams();
+  workspaceUI.scope = null; workspaceUI.key = null; workspaceUI.archive = true;
+  view.dataset.tab = 'todo-archive';
+  view.innerHTML = '<section class="card"><a href="#/">Back to Home</a><h2>Completed TODOs</h2></section><div id="workspaceTodos"></div>';
+  $('#workspaceTodos').append(todo.el); await todoLoad(); todoRenderItems(); todoRenderSuggested();
 }
 
 function alertErr(e) { alert(e.message); }
@@ -870,9 +900,15 @@ function route() {
     renderNotesThenJoin(mid, token).catch(alertErr);
   }
   else if ((m = h.match(/^#\/search\/(.+)$/))) search(decodeURIComponent(m[1])).catch((e) => (view.textContent = e.message));
+  else if ((m = h.match(/^#\/w\/([^/]+)\/archive$/))) workspaceHome(decodeURIComponent(m[1]), true).catch(alertErr);
+  else if (h === '#/archive') todoArchive().catch(alertErr);
   else if ((m = h.match(/^#\/w\/([^/]+)$/))) workspaceHome(decodeURIComponent(m[1])).catch(alertErr);
   else if ((m = h.match(/^#\/p\/([^/]+)$/))) notePage(decodeURIComponent(m[1])).catch(alertErr);
-  else if ((m = h.match(/^#\/n\/([^/]+)\/(\d+)$/))) notePage(m[2], decodeURIComponent(m[1])).catch(alertErr);
+  else if ((m = h.match(/^#\/n\/([^/]+)\/(\d+)$/))) {
+    const mid = decodeURIComponent(m[1]), nid = m[2];
+    history.replaceState(null, '', `#/m/${encodeURIComponent(mid)}`);
+    meeting(mid).then(() => $(`[data-note-key="${CSS.escape(mid + ':' + nid)}"] button`)?.click()).catch(alertErr);
+  }
   else if (h === "#/todos") workspaceHome().catch(alertErr);
   else if (h === "#/upcoming") home("upcoming").catch((e) => (view.textContent = e.message));
   else home().catch((e) => (view.textContent = e.message));

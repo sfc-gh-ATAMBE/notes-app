@@ -121,7 +121,7 @@ def update_stream(key, revision, fields):
                 raise ValueError("A workstream cannot be its own ancestor")
         for field in ("name", "explanation", "summary"):
             if field in fields:
-                fields[field] = checked_text(fields[field], 200 if field == "name" else 20000, field == "name")
+                fields[field] = checked_text(fields[field], 200 if field == "name" else 40002 if field == "summary" else 20000, field == "name")
         if "status" in fields and fields["status"] not in STATUSES:
             raise ValueError("Invalid overview status")
         if "archived" in fields and type(fields["archived"]) is not bool:

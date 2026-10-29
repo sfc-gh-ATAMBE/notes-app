@@ -15,22 +15,29 @@ from . import config
 snowflake.connector.paramstyle = "qmark"
 
 _lock = threading.Lock()
+_connect_lock = threading.Lock()
+_signin_lock = threading.Lock()
+_signin_status = 'idle'
 _conns = {}
 
 
 def _conn(role):
     cfg = config.load()
-    with _lock:
-        c = _conns.get(role)
+    # Connection establishment may wait on a browser. Never hold the state lock
+    # during it: background Slack/session polling must remain responsive.
+    with _connect_lock:
+        with _lock:
+            c = _conns.get(role)
         if c is None or c.is_closed():
             c = snowflake.connector.connect(
                 connection_name=cfg["snowflake_connection"],
                 role=role,
                 warehouse=cfg["snowflake_warehouse"],
-                client_store_temporary_credential=True,  # cache SSO token in keychain
+                client_store_temporary_credential=True,
                 session_parameters={"QUERY_TAG": "meeting-notes"},
             )
-            _conns[role] = c
+            with _lock:
+                _conns[role] = c
         return c
 
 
@@ -53,6 +60,40 @@ def has_session():
         return conn is not None and not conn.is_closed()
 
 
+def session_status():
+    if has_session():
+        return {"status": "signed_in"}
+    with _signin_lock:
+        return {"status": 'idle' if _signin_status == 'signed_in' else _signin_status}
+
+
+def start_signin():
+    """Explicit local UI action only; opens the configured connection, sends no content."""
+    global _signin_status
+    if has_session():
+        return {"status": "signed_in"}
+    with _signin_lock:
+        if _signin_status == 'signing_in':
+            return {"status": _signin_status}
+        _signin_status = 'signing_in'
+    def connect():
+        global _signin_status
+        try:
+            _conn(config.load()["snowflake_role"])
+            status = 'signed_in'
+        except Exception:
+            # Never expose connector diagnostics, credentials, or account details.
+            status = 'error'
+        with _signin_lock:
+            _signin_status = status
+    try:
+        threading.Thread(target=connect, daemon=True).start()
+    except Exception:
+        with _signin_lock:
+            _signin_status = 'error'
+    return session_status()
+
+
 def complete_existing(prompt: str, model: str | None = None, max_tokens: int = 8192) -> str:
     return complete(prompt, model, max_tokens, existing_session_only=True)
 
@@ -64,7 +105,7 @@ def complete(prompt: str, model: str | None = None, max_tokens: int = 8192,
         with _lock:
             conn = _conns.get(cfg["snowflake_role"])
             if conn is None or conn.is_closed():
-                raise SessionRequired("Sign in to Snowflake using Prepare now to enable Slack suggestions.")
+                raise SessionRequired("Sign in to Snowflake to enable Slack suggestions.")
         query = lambda role, sql, params: _query_existing(conn, sql, params)
     else:
         query = _query
