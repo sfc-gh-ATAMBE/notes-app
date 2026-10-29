@@ -12,7 +12,7 @@ function streamOptions(selected, inherit = false) {
 }
 function taskInScope(task) { return !workspaceUI.scope || workspaceUI.scope.has(task.workstream_id || 'other'); }
 async function loadStreams() { workspaceUI.streams = await api('/api/workstreams'); }
-function disposeEditors() { for (const editor of workspaceUI.editors) editor.destroy(); workspaceUI.editors = []; workspaceUI.noteEditors.clear(); }
+function disposeEditors() { clearTimeout(workspaceUI.overviewTimer); for (const editor of workspaceUI.editors) editor.destroy(); workspaceUI.editors = []; workspaceUI.noteEditors.clear(); }
 function bindEditor(element, options) {
   const result = MNEditor.mount(element, options); workspaceUI.editors.push(result); return result;
 }
@@ -49,9 +49,9 @@ async function workspaceHome(key = null, archive = false) {
     <button id="childStream">Add child workstream</button>${key !== 'other' ? `<button id="renameStream">Rename</button><button id="archiveStream">${stream.archived ? 'Restore' : 'Archive'} workstream</button>` : ''}
     ${key !== 'other' ? `<label>Parent <select id="streamParent"><option value="">Top level</option>${workspaceUI.streams.filter(candidate => !data.descendant_ids.includes(candidate.id)).map(candidate => `<option value="${esc(candidate.id)}" ${stream.parent_id === candidate.id ? 'selected' : ''}>${esc(candidate.name)}</option>`).join('')}</select></label>` : ''}
     </div></details></div>
-    <label class="overview-status">Status <select id="overviewStatus">${['Not started', 'In progress', 'Blocked', 'Done'].map(status => `<option ${status === stream.status ? 'selected' : ''}>${status}</option>`).join('')}</select></label>
+    <label class="overview-status">Current status<textarea id="overviewStatus" rows="2" maxlength="400"></textarea></label>
     <label>Explanation + Summary<textarea id="overviewSummary" rows="2"></textarea></label>
-    <div id="overviewSave" class="compact-save"></div></section>
+    <div id="overviewSave" class="compact-save"></div><div class="row"><span id="overviewState" class="muted" role="status"></span><button id="updateOverview">Update overview</button></div><div id="overviewSources" class="muted"></div></section>
     <div id="workspaceTodos"></div>
     <section class="card"><div class="row"><h2>Notes</h2><div class="actions"><button id="newPage">+ Note</button><button id="newMeeting">+ Meeting</button></div></div><div id="workspaceNotes"></div></section>
     </section></div>`;
@@ -59,7 +59,8 @@ async function workspaceHome(key = null, archive = false) {
   statusBox.innerHTML = '<span class="muted" role="status"></span> <button>Save overview</button> <button class="reload" hidden>Reload server</button> <button class="keep" hidden>Keep draft and retry</button>';
   const overview = new MNEditor.DraftSession({ key: `workstream:${key}`, document: combinedOverview(stream),
     save: async (document, revision) => {
-      const fields = { status: document.status };
+      const fields = {};
+      if (document.status !== overview.remote.status) fields.status = document.status;
       if (document.summaryEdited) Object.assign(fields, { summary: document.summary, explanation: '' });
       try { return combinedOverview(await api(`/api/workstreams/${encodeURIComponent(key)}`, { method: 'PUT', body: { base_revision: revision, fields } })); }
       catch (error) { if (error.data?.document) error.data.document = combinedOverview(error.data.document); throw error; }
@@ -82,6 +83,39 @@ async function workspaceHome(key = null, archive = false) {
   $('button', statusBox).onclick = () => { if (overview.document.explanation || !overview.dirty) overview.edit({ summaryEdited: true }); overview.save(); };
   $('.reload', statusBox).onclick = () => { if (confirm('Discard local overview draft?')) { overview.reload(); applyOverview(); } };
   $('.keep', statusBox).onclick = () => overview.keepDraft();
+  const states = { ready: 'Overview ready', pending: 'Overview update queued', waiting_signin: 'Overview waiting for Snowflake sign-in', error: 'Overview update failed; will retry' };
+  $('#overviewState').textContent = states[stream.overview_state] || '';
+  try {
+    const provenance = JSON.parse(stream.overview_provenance || '[]');
+    $('#overviewSources').textContent = (provenance.citations || []).map(source => `${source.id} (${source.date})`).join(' · ');
+  } catch { /* legacy metadata remains readable */ }
+  const pollOverview = async () => {
+    if (epoch !== workspaceUI.epoch || !statusBox.isConnected) return;
+    try {
+      const latest = (await api(`/api/workstreams/${encodeURIComponent(key)}`)).workstream;
+      if (epoch !== workspaceUI.epoch || !statusBox.isConnected) return;
+      $('#overviewState').textContent = states[latest.overview_state] || '';
+      if (!overview.dirty && !overview.saving && !['overviewStatus', 'overviewSummary'].includes(document.activeElement?.id)
+          && latest.revision !== overview.remote.revision) {
+        overview.remote = combinedOverview(latest); overview.document = structuredClone(overview.remote);
+        applyOverview(); overview.changed();
+        const provenance = JSON.parse(latest.overview_provenance || '[]');
+        $('#overviewSources').textContent = (provenance.citations || []).map(source => `${source.id} (${source.date})`).join(' · ');
+      }
+      if (['pending', 'waiting_signin', 'error'].includes(latest.overview_state) || latest.revision !== overview.remote.revision)
+        workspaceUI.overviewTimer = setTimeout(pollOverview, 5000);
+    } catch { workspaceUI.overviewTimer = setTimeout(pollOverview, 10000); }
+  };
+  if (['pending', 'waiting_signin', 'error'].includes(stream.overview_state)) workspaceUI.overviewTimer = setTimeout(pollOverview, 5000);
+  $('#updateOverview').onclick = async () => {
+    const button = $('#updateOverview'); button.disabled = true;
+    try {
+      if (overview.dirty && !await overview.save()) return;
+      const latest = (await api(`/api/workstreams/${encodeURIComponent(key)}`)).workstream;
+      await api(`/api/workstreams/${encodeURIComponent(key)}/overview`, { method: 'POST', body: { base_revision: latest.revision } });
+      await workspaceHome(key);
+    } catch (error) { alertErr(error); } finally { button.disabled = false; }
+  };
   const mutate = async fields => {
     if (overview.dirty && !await overview.save()) throw new Error('Save or resolve the overview draft first.');
     const latest = (await api(`/api/workstreams/${encodeURIComponent(key)}`)).workstream;
@@ -125,6 +159,7 @@ async function notePage(key) {
     <button id="pageExport">Download Markdown</button></section>`;
   const controller = bindEditor($('#pageEditor'), { key: `page:${key}`, document,
     save: (value, revision) => api(endpoint, { method: 'PUT', body: { base_revision: revision, fields: { title: value.title, body: value.body, workstream_id: value.workstream_id, pinned: !!value.pinned, pin_order: value.pin_order } } }),
+    onFinish: value => api(endpoint + '/finish', { method: 'POST', body: { base_revision: value.revision } }),
     onReload: value => applyMetadata(value) });
   const session = controller.session;
   const applyMetadata = value => {
@@ -136,6 +171,10 @@ async function notePage(key) {
   $('#pageTitle').oninput = event => session.edit({ title: event.target.value });
   $('#pagePinned').onchange = event => session.edit({ pinned: event.target.checked });
   $('#pinOrder').onchange = event => { if (event.target.validity.valid) session.edit({ pin_order: Number(event.target.value) }); };
+  $('#noteBack').onclick = async event => {
+    event.preventDefault();
+    if (await session.finish()) location.hash = `#/w/${session.document.workstream_id}`;
+  };
   $('#pageExport').onclick = async () => {
     if ((session.dirty || session.saving) && !await session.save()) return;
     try {
@@ -180,8 +219,9 @@ async function meetingEditors(mid, data) {
       const latest = await api(`/api/meetings/${encodeURIComponent(mid)}`); renderMeetingNotes(latest.notes); announce({ type: 'notes', mid });
       return { ...created, revision: created.revision };
     },
+    onFinish: value => created ? api(`/api/meetings/${encodeURIComponent(mid)}/notes/${created.id}/finish`, { method: 'POST', body: { base_revision: value.revision } }) : Promise.resolve(),
     onSubmit: async (session, editor) => {
-      if (!await session.save() && session.dirty) return;
+      if (!await session.finish()) return;
       created = null; localStorage.removeItem(`composer-target:${mid}`); sessionStorage.removeItem('draft:' + mid);
       session.remote = { body: MNEditor.empty(), revision: 0 }; session.document = structuredClone(session.remote);
       editor.commands.setContent(MNEditor.empty(), { emitUpdate: false }); session.changed();
@@ -210,7 +250,7 @@ function renderMeetingNotes(notes) {
     edit.onclick = async () => {
       const current = workspaceUI.noteEditors.get(key);
       if (current) {
-        if ((current.controller.session.dirty || current.controller.session.saving) && !await current.controller.session.save()) return;
+        if (!await current.controller.session.finish()) return;
         const saved = current.controller.session.document; current.controller.destroy(); workspaceUI.noteEditors.delete(key);
         workspaceUI.editors = workspaceUI.editors.filter(controller => controller !== current.controller);
         Object.assign(note, saved); content.replaceChildren(MNEditor.render(saved.body)); edit.textContent = 'Edit note'; return;
@@ -220,6 +260,7 @@ function renderMeetingNotes(notes) {
         const saved = await api(endpoint); if (!row.isConnected) return;
         const element = document.createElement('div'); content.replaceChildren(element);
         const controller = bindEditor(element, { key: `note:${key}`, document: saved,
+          onFinish: value => api(endpoint + '/finish', { method: 'POST', body: { base_revision: value.revision } }),
           save: (value, revision) => api(endpoint, { method: 'PUT', body: { base_revision: revision, body: value.body, workstream_id: value.workstream_id ?? null } }) });
         workspaceUI.noteEditors.set(key, { element, controller }); edit.textContent = 'Done editing';
       } catch (error) { alertErr(error); }

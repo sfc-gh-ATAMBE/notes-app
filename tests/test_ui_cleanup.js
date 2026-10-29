@@ -25,7 +25,8 @@ let failNoteSave = false, todoConflict = false;
 win.fetch = async (url, options = {}) => {
   const sent = options.body ? JSON.parse(options.body) : null;
   let value;
-  if (url === '/api/workstreams') value = streams;
+  if (url.endsWith('/finish')) value = { queued: true };
+  else if (url === '/api/workstreams') value = streams;
   else if (url.startsWith('/api/workstreams/')) {
     const stream = streams.find(stream => stream.id === url.split('/').pop());
     if (options.method === 'PUT') {
@@ -64,6 +65,8 @@ const input = (element, value, type = 'input') => { element.value = value; eleme
 (async () => {
   await flush();
   assert.equal(doc.querySelector('#overviewSummary').value, 'Legacy explanation\n\nExisting summary');
+  assert.equal(doc.querySelector('#overviewStatus').tagName, 'TEXTAREA');
+  assert.equal(doc.querySelector('#overviewStatus').maxLength, 400);
   assert.equal(doc.querySelector('#overviewExplanation'), null);
   assert.equal(doc.querySelector('.overview .rt-bar'), null);
   assert.equal(writes.length, 0, 'read must not migrate or mark metadata dirty');
@@ -143,6 +146,10 @@ const input = (element, value, type = 'input') => { element.value = value; eleme
   failNoteSave = true;
   const draftEditor = doc.querySelector('ul.notes .ProseMirror'); draftEditor.textContent = 'Retained draft'; draftEditor.dispatchEvent(new win.Event('input', { bubbles: true }));
   await new Promise(resolve => win.setTimeout(resolve, 20)); await win.MNEditor.flush();
+  await navigate('#/w/atlas');
+  assert.equal(win.location.hash, '#/m/meeting-one', 'failed navigation flush keeps editor alive');
+  assert.match(doc.querySelector('ul.notes .ProseMirror').textContent, /Retained draft/);
+  failNoteSave = false;
   await navigate('#/w/atlas'); await navigate('#/m/meeting-one');
   doc.querySelector('ul.notes button').click(); await flush(); assert.match(doc.querySelector('ul.notes .ProseMirror').textContent, /Retained draft/);
   assert.equal(meetingCreates.length, 1); assert.equal(errors.length, 0);

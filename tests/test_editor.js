@@ -46,6 +46,29 @@ const storage = () => { const data = new Map(); return { getItem: key => data.ge
   session = new DraftSession({ key: 'stale', document: latest, storage: store, save: async () => latest });
   assert.equal(session.conflict.revision, 4); assert.equal(await session.save(), false); assert.ok(store.data.size); session.dispose();
 
+  // Completion is distinct from autosave, including finish while a save is in flight.
+  let completions = [], acknowledged;
+  const completion = new DraftSession({ key: 'completion', document: initial, storage: storage(),
+    save: sent => new Promise(resolve => { acknowledged = () => resolve({ ...sent, revision: 4 }); }),
+    onFinish: value => { completions.push(value.revision); } });
+  completion.edit({ title: 'Finished note' });
+  const saving = completion.save(); assert.equal(completions.length, 0);
+  const finishing = completion.finish(); acknowledged(); await saving; await finishing;
+  assert.deepEqual(completions, [4]); completion.dispose();
+  const finishedElement = window.document.createElement('div'); window.document.body.append(finishedElement);
+  let finishCount = 0;
+  const finishedEditor = mount(finishedElement, { key: 'finish-ui', document: initial, storage: storage(),
+    save: async (sent, revision) => ({ ...sent, revision: revision + 1 }), onFinish: () => { finishCount++; } });
+  finishedEditor.session.edit({ title: 'Autosaved' }); await finishedEditor.session.save(); assert.equal(finishCount, 0);
+  const doneButton = [...finishedElement.querySelectorAll('button')].find(button => button.textContent === 'Done editing');
+  assert.equal(doneButton.hidden, false); doneButton.click();
+  for (let count = 0; count < 20; count++) await Promise.resolve();
+  assert.equal(finishCount, 1);
+  const saveButton = [...finishedElement.querySelectorAll('button')].find(button => button.textContent === 'Save');
+  assert.equal(saveButton.disabled, false); saveButton.click();
+  for (let count = 0; count < 20; count++) await Promise.resolve();
+  assert.equal(finishCount, 2); finishedEditor.destroy();
+
   for (const url of ['javascript:alert(1)', 'data:text/html,x', 'https://user@host/', 'https://host/\n']) assert.equal(safeUrl(url), false);
   const unsafe = body('<img src=x onerror=alert(1)>'); unsafe.content[0].content[0].marks = [{ type: 'link', attrs: { href: 'javascript:alert(1)' } }];
   const rendered = render(unsafe); assert.equal(rendered.querySelector('img'), null); assert.equal(rendered.querySelector('a'), null);

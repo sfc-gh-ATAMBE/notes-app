@@ -682,8 +682,10 @@ async function renderNotesThenJoin(mid, token) {
 }
 
 async function openNotes(mid, token) {
+  if (!await MNEditor.finishAll()) throw new Error('Save or resolve your note draft before navigating.');
   disposeEditors(); delete view.dataset.meeting; workspaceUI.epoch++;
   history.pushState(null, "", `#/m/${encodeURIComponent(mid)}`);
+  renderedHash = location.hash;
   await renderNotesThenJoin(mid, token);
 }
 
@@ -897,6 +899,7 @@ function route() {
     const mid = decodeURIComponent(m[1]), token = m[2];
     // Remove the one-shot token before any refresh; only this navigation may consume it.
     if (token) history.replaceState(null, "", `#/m/${encodeURIComponent(mid)}`);
+    renderedHash = location.hash;
     renderNotesThenJoin(mid, token).catch(alertErr);
   }
   else if ((m = h.match(/^#\/search\/(.+)$/))) search(decodeURIComponent(m[1])).catch((e) => (view.textContent = e.message));
@@ -907,13 +910,23 @@ function route() {
   else if ((m = h.match(/^#\/n\/([^/]+)\/(\d+)$/))) {
     const mid = decodeURIComponent(m[1]), nid = m[2];
     history.replaceState(null, '', `#/m/${encodeURIComponent(mid)}`);
+    renderedHash = location.hash;
     meeting(mid).then(() => $(`[data-note-key="${CSS.escape(mid + ':' + nid)}"] button`)?.click()).catch(alertErr);
   }
   else if (h === "#/todos") workspaceHome().catch(alertErr);
   else if (h === "#/upcoming") home("upcoming").catch((e) => (view.textContent = e.message));
   else home().catch((e) => (view.textContent = e.message));
 }
-window.addEventListener("hashchange", () => { disposeEditors(); delete view.dataset.meeting; workspaceUI.epoch++; route(); });
+let renderedHash = location.hash;
+let navigationEpoch = 0;
+window.addEventListener("hashchange", async () => {
+  const epoch = ++navigationEpoch, destination = location.hash;
+  const finished = await MNEditor.finishAll();
+  if (epoch !== navigationEpoch) return;
+  if (!finished) { history.replaceState(null, '', renderedHash || '#/'); return; }
+  renderedHash = destination;
+  disposeEditors(); delete view.dataset.meeting; workspaceUI.epoch++; route();
+});
 route();
 
 // Refresh calendar labels after midnight and snoozed TODOs when they expire.

@@ -46,6 +46,8 @@ def migrate(con):
         for column, definition in columns.items():
             if column not in existing:
                 con.execute(f"alter table {table} add column {column} {definition}")
+    from . import overview
+    overview.migrate(con)
     # A marker avoids reseeding defaults which a PM has renamed or archived.
     if con.execute("select 1 from meta where key='workspace_v1'").fetchone():
         return
@@ -122,10 +124,20 @@ def update_stream(key, revision, fields):
         for field in ("name", "explanation", "summary"):
             if field in fields:
                 fields[field] = checked_text(fields[field], 200 if field == "name" else 40002 if field == "summary" else 20000, field == "name")
-        if "status" in fields and fields["status"] not in STATUSES:
-            raise ValueError("Invalid overview status")
+        if "status" in fields:
+            fields["status"] = checked_text(fields["status"], 400, required=True)
         if "archived" in fields and type(fields["archived"]) is not bool:
             raise ValueError("Invalid archive state")
+        manual = set(json.loads(current['overview_manual']))
+        manual.update(set(fields) & {'status', 'summary', 'explanation'})
+        if set(fields) & {'status', 'summary', 'explanation'}:
+            fields['overview_provenance'] = '[]'
+        fields['overview_manual'] = json.dumps(sorted(manual))
+        if 'parent_id' in fields and fields['parent_id'] != current['parent_id']:
+            from . import overview
+            if current['parent_id']:
+                overview.queue(con, current['parent_id'])
+            overview.queue(con, fields['parent_id'] or key)
         fields.update(revision=revision + 1, updated_at=time.time())
         con.execute("update workstreams set " + ",".join(f"{field}=?" for field in fields) + " where id=?", (*fields.values(), key))
         return decode(con.execute("select * from workstreams where id=?", (key,)).fetchone())
@@ -202,7 +214,12 @@ def assign_meeting(mid, revision, stream_id):
         if current["revision"] != revision:
             raise Conflict(current)
         require_stream(con, stream_id)
+        from . import overview
+        if current['status'] == 'done':
+            overview.queue(con, current['workstream_id'] or 'other')
+            overview.queue(con, stream_id)
         con.execute("update meetings set workstream_id=?,workstream_manual=1,revision=revision+1 where id=?", (stream_id, mid))
+        con.execute("update overview_sources set workstream_id=? where id in (select 'note:' || meeting_id || ':' || id from notes where meeting_id=? and workstream_id is null)", (stream_id, mid))
         changed = con.execute("update todos set workstream_id=? where meeting_id=? and workstream_manual=0", (stream_id, mid)).rowcount
         if changed:
             db._bump_todo_version(con)

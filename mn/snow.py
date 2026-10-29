@@ -95,7 +95,14 @@ def start_signin():
 
 
 def complete_existing(prompt: str, model: str | None = None, max_tokens: int = 8192) -> str:
-    return complete(prompt, model, max_tokens, existing_session_only=True)
+    try:
+        return complete(prompt, model, max_tokens, existing_session_only=True)
+    except snowflake.connector.Error as exc:
+        if str(getattr(exc, 'sqlstate', '')).startswith(('08', '28')) or getattr(exc, 'errno', None) in (390110, 390111, 390112, 390114):
+            with _lock:
+                _conns.pop(config.load()['snowflake_role'], None)
+            raise SessionRequired('Sign in to Snowflake to resume background updates.') from exc
+        raise
 
 
 def complete(prompt: str, model: str | None = None, max_tokens: int = 8192,

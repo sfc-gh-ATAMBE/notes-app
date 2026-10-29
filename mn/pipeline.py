@@ -8,7 +8,7 @@ import subprocess
 import threading
 import time
 
-from . import audio_retention, config, db, live, slack_todos, snow, summarize, transcribe
+from . import audio_retention, config, db, live, overview, slack_todos, snow, summarize, transcribe
 
 log = logging.getLogger("mn")
 CAPTURE_BIN = config.PROJECT_DIR / "bin" / "mn-capture"
@@ -299,6 +299,7 @@ def process(mid):
     finally:
         db.reindex(mid)
         summarize.export_markdown(mid, cfg)
+        overview.meeting_finished(mid)
 
 
 def _transcript(mid, m, cfg, stage):
@@ -358,6 +359,7 @@ def try_zoom(mid):
         db.save_summary(mid, "zoom_native", md, "zoom")
     db.reindex(mid)
     summarize.export_markdown(mid, cfg)
+    overview.meeting_finished(mid)
     log.info("adopted Zoom transcript %s for %s", zid, mid)
     return True
 
@@ -389,6 +391,10 @@ def worker():
         except Exception:
             log.exception("job failed")
         now = time.time()
+        try:
+            overview.tick(now)
+        except Exception:
+            log.warning('Workstream overview job failed; retained for retry')
         if now - last_slack >= slack_todos.POLL_SECONDS:
             last_slack = now
             try:

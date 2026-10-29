@@ -57,6 +57,28 @@ def operation(call, *args):
         raise HTTPException(422, str(exc)) from exc
 
 
+class Completion(StrictBody):
+    base_revision: int = Field(ge=0)
+
+
+@router.post('/api/note-pages/{key}/finish')
+def finish_page(key: str, body: Completion):
+    from . import overview
+    return operation(overview.finish, 'page', key, body.base_revision)
+
+
+@router.post('/api/meetings/{mid}/notes/{nid}/finish')
+def finish_note(mid: str, nid: int, body: Completion):
+    from . import overview
+    return operation(overview.finish, 'note', nid, body.base_revision, mid)
+
+
+@router.post('/api/workstreams/{key}/overview')
+def refresh_overview(key: str, body: Completion):
+    from . import overview
+    return operation(overview.request, key, body.base_revision)
+
+
 @router.get("/api/workstreams")
 def streams():
     return workspace.stream_list()
@@ -115,6 +137,8 @@ def edit_summary(mid: str, source: str, body: SummaryEdit):
         db.reindex(mid)
         from . import summarize
         summarize.export_markdown(mid)
+        from . import overview
+        overview.meeting_finished(mid)
         return result
     return operation(update)
 

@@ -23,6 +23,7 @@ var MNEditor = (() => {
     DraftSession: () => DraftSession,
     detach: () => detach,
     empty: () => empty2,
+    finishAll: () => finishAll,
     flush: () => flush,
     fromMarkdown: () => fromMarkdown,
     mount: () => mount,
@@ -25657,7 +25658,7 @@ ${line}
     }
   }
   var DraftSession = class {
-    constructor({ key, document: document2, save, storage = localStorage, changed = () => {
+    constructor({ key, document: document2, save, onFinish, storage = localStorage, changed = () => {
     } }) {
       this.key = `rich-draft:${key}`;
       this.storage = storage;
@@ -25665,6 +25666,7 @@ ${line}
       this.document = structuredClone(document2);
       this.send = save;
       this.changed = changed;
+      this.onFinish = onFinish;
       this.generation = 0;
       this.savedGeneration = 0;
       this.saving = false;
@@ -25737,6 +25739,30 @@ ${line}
         if (!this.disposed && this.dirty && !this.conflict && !this.error) this.timer = setTimeout(() => this.save(), 0);
       }
     }
+    async finish() {
+      if (this.finishing) return this.finishing;
+      this.finishing = (async () => {
+        while (this.saving) await new Promise((resolve) => setTimeout(resolve, 20));
+        if (this.conflict || this.dirty && !await this.save() || this.dirty) return false;
+        const generation = this.generation;
+        try {
+          await this.onFinish?.(structuredClone(this.remote));
+          if (this.generation !== generation) return false;
+          this.error = null;
+          this.changed();
+          return true;
+        } catch (error) {
+          this.error = error.message || "Finish failed";
+          this.changed();
+          return false;
+        }
+      })();
+      try {
+        return await this.finishing;
+      } finally {
+        this.finishing = null;
+      }
+    }
     reload() {
       clearTimeout(this.timer);
       this.remote = this.conflict || this.remote;
@@ -25776,6 +25802,9 @@ ${line}
   async function flush() {
     await Promise.all([...sessions].map((session) => session.save()));
   }
+  async function finishAll() {
+    return (await Promise.all([...sessions].map((session) => session.onFinish ? session.finish() : session.dirty ? session.save() : true))).every(Boolean);
+  }
   function detach() {
     for (const session of sessions) session.dispose();
     sessions.clear();
@@ -25799,7 +25828,10 @@ ${line}
     reload.textContent = "Reload server (discard draft)";
     const keep = document.createElement("button");
     keep.textContent = "Keep draft and retry";
-    controls.append(save, reload, keep);
+    const done = document.createElement("button");
+    done.textContent = "Done editing";
+    done.hidden = !options.onFinish;
+    controls.append(save, done, reload, keep);
     element.replaceChildren(toolbar, surface, status, controls);
     const editor = new Editor({
       element: surface,
@@ -25872,11 +25904,13 @@ ${line}
     session.changed = () => {
       status.textContent = session.conflict ? "Conflict: your draft is retained. Reload server or keep draft and retry." : session.error ? `Error: ${session.error}. Draft retained; retry Save.` : session.saving ? "Saving..." : session.dirty ? session.recovered ? "Recovered local draft - review and Save" : "Unsaved changes (local draft retained)" : "Saved";
       status.classList.toggle("err", !!session.error || !!session.conflict);
-      save.disabled = session.saving || !!session.conflict || !session.dirty;
+      save.disabled = session.saving || !!session.conflict || !session.dirty && !options.onFinish;
+      done.disabled = session.saving || !!session.conflict;
       reload.hidden = keep.hidden = !session.conflict;
       externalChanged?.(session);
     };
-    save.onclick = () => session.save();
+    save.onclick = () => options.onFinish ? session.finish() : session.save();
+    done.onclick = () => options.onSubmit ? options.onSubmit(session, editor) : session.finish();
     reload.onclick = () => {
       if (!confirm("Discard the retained draft and reload the server document?")) return;
       session.reload();

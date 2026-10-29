@@ -15,6 +15,7 @@ function harness() {
   const note = {isConnected: true, focus: () => events.push('focus')};
   const context = vm.createContext({
     timer: 1, liveES: null, view: {dataset: {}}, workspaceUI: {epoch: 0}, disposeEditors: () => {},
+    MNEditor: { finishAll: async () => true },
     location: {hash: '#/upcoming'}, document: {visibilityState: 'visible'},
     currentNote: note, requestAnimationFrame: callback => frames.push(callback),
     clearTimeout: () => events.push('clear-refresh'),
@@ -40,8 +41,8 @@ function harness() {
   });
   vm.runInContext(helpers + router, context);
   return {context, events, frames, errors, note,
-    rendered: async () => { renderResolve(); await flush(); },
-    failedRender: async () => { renderReject(new Error('render failed')); await flush(); },
+    rendered: async () => { await flush(); renderResolve(); await flush(); },
+    failedRender: async () => { await flush(); renderReject(new Error('render failed')); await flush(); },
     paint: async () => { assert.equal(frames.length, 1); frames.shift()(); await flush(); },
     call: expression => vm.runInContext(expression, context)};
 }
@@ -50,6 +51,7 @@ function harness() {
   // Upcoming entry: navigation and render finish, then both paint frames, then focus and dispatch.
   let test = harness();
   let result = test.call('openNotes("mid", "nonce")');
+  await flush();
   assert.deepEqual(test.events, ['navigate', 'clear-refresh', 'render']);
   await test.rendered();
   assert.ok(!test.events.includes('join'));
