@@ -14,6 +14,10 @@ const body = text => ({ type: 'doc', content: [{ type: 'paragraph', content: tex
 const storage = () => { const data = new Map(); return { getItem: key => data.get(key) || null, setItem: (key, value) => data.set(key, value), removeItem: key => data.delete(key), data }; };
 
 (async () => {
+  const summaryDoc = window.MNEditor.fromMarkdown('## Decision\n\n**Keep this**\n\n- First\n- Second');
+  assert.equal(summaryDoc.content[0].type, 'heading');
+  assert.match(window.MNEditor.toMarkdown(summaryDoc), /## Decision/);
+  assert.match(window.MNEditor.toMarkdown(summaryDoc), /\*\*Keep this\*\*/);
   let store = storage();
   const initial = { title: 'Note', body: body('Start'), revision: 3 };
   let session = new DraftSession({ key: 'page:a', document: initial, storage: store, save: async () => { throw new Error('offline'); } });

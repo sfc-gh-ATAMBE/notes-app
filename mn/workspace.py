@@ -221,6 +221,18 @@ def contents(stream_id):
         return {"workstream": stream, "descendant_ids": ids, "pages": pages, "meetings": meetings, "notes": notes}
 
 
+def update_summary(mid, source, revision, markdown):
+    from .summary_clean import clean_summary
+    markdown = clean_summary(checked_text(markdown, 200000))
+    with db.connect() as con:
+        con.execute('begin immediate')
+        current = decode(con.execute('select * from summaries where meeting_id=? and source=?', (mid, source)).fetchone())
+        if current['revision'] != revision:
+            raise Conflict({**current, 'markdown': clean_summary(current['markdown'])})
+        con.execute('update summaries set markdown=?,revision=revision+1 where meeting_id=? and source=?', (markdown, mid, source))
+        return decode(con.execute('select * from summaries where meeting_id=? and source=?', (mid, source)).fetchone())
+
+
 def export_page(page):
     # Stable IDs alone determine paths; titles cannot escape the local export directory.
     directory = db.config.DATA_DIR / "note_pages"

@@ -697,6 +697,7 @@ async function meeting(mid) {
   if (location.hash !== notesHash) throw new Error("Notes navigation changed; meeting was not joined.");
   const m = d.meeting;
   const persistentNote = view.dataset.meeting === mid ? $('#note') : null;
+  const transcriptOpen = view.dataset.meeting === mid ? $('#transcript')?.open : d.recording;
   view.dataset.meeting = mid;
   $("#recBadge").classList.toggle("hidden", !d.recording);
   const names = [...d.my_names].sort((a, b) => b.length - a.length);
@@ -727,29 +728,55 @@ async function meeting(mid) {
           <div id="note" tabindex="0"></div>
         </div>
         ${sources.length ? `<div class="card">
-          <div class="row tabs"><strong>Summary</strong><span>${sources.map((s) => `<button data-src="${esc(s)}">${esc(s === "zoom_native" ? "Zoom AI" : s)}</button>`).join(" ")}</span></div>
-          <div class="md" id="summary"></div></div>` : ""}
+          <div class="row tabs"><strong>Summary</strong><span>${sources.map((s) => `<button data-src="${esc(s)}">${esc(s === "zoom_native" ? "Zoom AI" : s)}</button>`).join(" ")}</span><button id="editSummary">Edit summary</button></div>
+          <div class="md" id="summary"></div><div id="summaryEditor" hidden></div></div>` : ""}
         ${d.segments.length ? `<div class="card">
           <strong>Ask this meeting</strong>
           <div class="row" style="margin-top:8px"><input id="question" class="text" placeholder="e.g. What did we decide about the budget?"><button id="askBtn">Ask</button></div>
           <div class="answer md" id="answer"></div></div>` : ""}
         <div class="card muted">Files: ${esc(d.folder)}
-          <div style="margin-top:8px">${m.status !== "recording" && m.status !== "scheduled" ? `${d.audio_available && m.status !== "processing" ? `<button id="reprocess">Re-transcribe</button> ` : `<span>${m.audio_deleted_at ? "Audio expired; transcript and notes are preserved." : "Audio unavailable or processing."}</span> `}<button id="zoom">Check Zoom transcript</button>` : ""}</div></div>
+          <details class="meeting-actions"><summary aria-label="More meeting actions">…</summary><div>${m.status !== "recording" && m.status !== "scheduled" ? `${d.audio_available && m.status !== "processing" ? `<button id="reprocess">Re-transcribe</button> ` : `<span>${m.audio_deleted_at ? "Audio expired; transcript and notes are preserved." : "Audio unavailable or processing."}</span> `}<button id="zoom">Check Zoom transcript</button>` : ""}</div></details></div>
       </div>
-      <div class="card transcript" id="transcript">
-        <div class="row"><strong>Transcript</strong><span class="muted">${d.live ? "live" : esc(m.transcript_source || "")}${d.segments.some((s) => s.mentions_me) ? " · highlighted = mentions you" : ""}</span></div>
+      <details class="card transcript" id="transcript" ${transcriptOpen ? 'open' : ''}>
+        <summary><strong>Transcript — show / hide</strong><span class="muted">${d.live ? "live" : esc(m.transcript_source || "")}${d.segments.some((s) => s.mentions_me) ? " · highlighted = mentions you" : ""}</span></summary>
         <div id="segs">${d.segments.map(segHtml).join("") || `<div class="muted" id="noSegs">${d.live ? "Listening… text appears a few seconds after people speak." : "No transcript yet."}</div>`}</div>
         <div id="prov"></div>
-      </div>
+      </details>
     </div>`;
 
+  let summarySource = preferred, summaryController = null;
   const showSummary = (src) => {
+    summarySource = src;
     $("#summary").innerHTML = md(d.summaries[src].markdown, names);
-    view.querySelectorAll(".tabs button").forEach((b) => b.classList.toggle("active", b.dataset.src === src));
+    view.querySelectorAll(".tabs button[data-src]").forEach((b) => b.classList.toggle("active", b.dataset.src === src));
   };
   if (sources.length) {
     showSummary(preferred);
-    view.querySelectorAll(".tabs button").forEach((b) => (b.onclick = () => showSummary(b.dataset.src)));
+    view.querySelectorAll(".tabs button[data-src]").forEach((b) => (b.onclick = async () => {
+      if (summaryController && (summaryController.session.dirty || summaryController.session.saving)) {
+        alert('Save or resolve your summary draft before switching sources.'); return;
+      }
+      if (summaryController) { summaryController.destroy(); summaryController = null; }
+      $('#summaryEditor').hidden = true; $('#summary').hidden = false; showSummary(b.dataset.src);
+    }));
+    $('#editSummary').onclick = () => {
+      if (summaryController) return;
+      const source = summarySource, saved = d.summaries[source];
+      $('#summaryEditor').hidden = false; $('#summary').hidden = true;
+      summaryController = bindEditor($('#summaryEditor'), { key: `summary:${mid}:${source}`,
+        document: { ...saved, body: MNEditor.fromMarkdown(saved.markdown) },
+        save: async (value, revision) => {
+          try {
+            const result = await api(`/api/meetings/${encodeURIComponent(mid)}/summaries/${encodeURIComponent(source)}`, {
+              method: 'PUT', body: { base_revision: revision, markdown: MNEditor.toMarkdown(value.body) } });
+            d.summaries[source] = result;
+            return { ...result, body: value.body };
+          } catch (error) {
+            if (error.data?.document) error.data.document.body = MNEditor.fromMarkdown(error.data.document.markdown);
+            throw error;
+          }
+        } });
+    };
   }
 
   const act = (id, path, body) => { const b = $(id); if (b) b.onclick = () => api(`/api/meetings/${encodeURIComponent(mid)}/${path}`, { method: "POST", body }).then(() => meeting(mid)).catch(alertErr); };
@@ -806,7 +833,7 @@ async function meeting(mid) {
     }, 1000);
   }
   // Keep refreshing while processing, unless the user is typing.
-  if (m.status === "processing") timer = setTimeout(() => { if (!typing()) meeting(mid); else timer = setTimeout(() => meeting(mid), 5000); }, 5000);
+  if (m.status === "processing") timer = setTimeout(() => { if (!typing() && !MNEditor.pending()) meeting(mid); else timer = setTimeout(() => { if (!MNEditor.pending()) meeting(mid); }, 5000); }, 5000);
 }
 
 // Click any timestamp to jump to that point in the transcript.
@@ -816,7 +843,7 @@ view.addEventListener("click", (e) => {
   const sec = tsToSec(t.dataset.ts);
   const segs = [...view.querySelectorAll(".seg")];
   const target = segs.reduce((best, s) => (Math.abs(+s.dataset.start - sec) < Math.abs(+best?.dataset.start - sec) || !best ? s : best), null);
-  if (target) { target.scrollIntoView({ block: "center", behavior: "smooth" }); target.classList.add("flash"); setTimeout(() => target.classList.remove("flash"), 1500); }
+  if (target) { $('#transcript').open = true; target.scrollIntoView({ block: "center", behavior: "smooth" }); target.classList.add("flash"); setTimeout(() => target.classList.remove("flash"), 1500); }
 });
 
 // ---------------------------------------------------------------- search

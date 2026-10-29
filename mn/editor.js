@@ -2,6 +2,11 @@ import { Editor } from '@tiptap/core';
 import StarterKit from '@tiptap/starter-kit';
 import TaskList from '@tiptap/extension-task-list';
 import TaskItem from '@tiptap/extension-task-item';
+import { MarkdownManager } from '@tiptap/markdown';
+
+const markdown = new MarkdownManager({ extensions: [StarterKit, TaskList, TaskItem] });
+export const fromMarkdown = text => markdown.parse(text);
+export const toMarkdown = body => markdown.serialize(body);
 
 export const empty = () => ({ type: 'doc', content: [{ type: 'paragraph' }] });
 export function safeUrl(value) {

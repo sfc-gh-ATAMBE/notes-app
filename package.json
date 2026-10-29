@@ -2,12 +2,18 @@
   "name": "meeting-notes-local-editor",
   "private": true,
   "version": "1.0.0",
-  "scripts": {"build": "esbuild mn/editor.js --bundle --format=iife --global-name=MNEditor --target=safari15 --outfile=mn/static/editor.js"},
+  "scripts": {
+    "build": "esbuild mn/editor.js --bundle --format=iife --global-name=MNEditor --target=safari15 --outfile=mn/static/editor.js"
+  },
   "dependencies": {
     "@tiptap/core": "3.32.1",
-    "@tiptap/starter-kit": "3.32.1",
+    "@tiptap/extension-task-item": "3.32.1",
     "@tiptap/extension-task-list": "3.32.1",
-    "@tiptap/extension-task-item": "3.32.1"
+    "@tiptap/markdown": "3.32.1",
+    "@tiptap/starter-kit": "3.32.1"
   },
-  "devDependencies": {"esbuild": "0.28.2", "jsdom": "26.1.0"}
+  "devDependencies": {
+    "esbuild": "0.28.2",
+    "jsdom": "26.1.0"
+  }
 }

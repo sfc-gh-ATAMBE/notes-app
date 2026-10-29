@@ -138,6 +138,10 @@ def init():
     from . import workspace
     with connect() as con:
         workspace.migrate(con)
+    with connect() as con:
+        columns = {row['name'] for row in con.execute('pragma table_info(summaries)')}
+        if 'revision' not in columns:
+            con.execute('alter table summaries add column revision integer not null default 0')
     DB_PATH.chmod(0o600)
 
 
@@ -236,14 +240,18 @@ def get_segments(mid, source=None):
 
 
 def save_summary(mid, source, markdown, model):
+    from .summary_clean import clean_summary
     with connect() as con:
-        con.execute("insert or replace into summaries(meeting_id,source,markdown,model,created_at) values(?,?,?,?,?)",
-                    (mid, source, markdown, model, time.time()))
+        con.execute("insert into summaries(meeting_id,source,markdown,model,created_at) values(?,?,?,?,?) "
+                    "on conflict(meeting_id,source) do update set markdown=excluded.markdown,model=excluded.model,"
+                    "created_at=excluded.created_at,revision=summaries.revision+1",
+                    (mid, source, clean_summary(markdown), model, time.time()))
 
 
 def get_summaries(mid):
+    from .summary_clean import clean_summary
     with connect() as con:
-        return {r["source"]: dict(r) for r in con.execute("select * from summaries where meeting_id=?", (mid,))}
+        return {r["source"]: {**dict(r), "markdown": clean_summary(r["markdown"])} for r in con.execute("select * from summaries where meeting_id=?", (mid,))}
 
 
 def reindex(mid):

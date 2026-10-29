@@ -36,6 +36,11 @@ class NoteEdit(StrictBody):
     workstream_id: str | None = None
 
 
+class SummaryEdit(StrictBody):
+    base_revision: int = Field(ge=0)
+    markdown: str = Field(max_length=200000)
+
+
 class Assignment(StrictBody):
     base_revision: int = Field(ge=0)
     workstream_id: str
@@ -101,6 +106,17 @@ def export_page(key: str):
         page = workspace.read_page(key)
         return {"markdown": "# " + page["title"] + "\n\n" + richdoc.to_markdown(page["body"]), "id": key, "revision": page["revision"]}
     return operation(export)
+
+
+@router.put('/api/meetings/{mid}/summaries/{source}')
+def edit_summary(mid: str, source: str, body: SummaryEdit):
+    def update():
+        result = workspace.update_summary(mid, source, body.base_revision, body.markdown)
+        db.reindex(mid)
+        from . import summarize
+        summarize.export_markdown(mid)
+        return result
+    return operation(update)
 
 
 @router.put("/api/meetings/{mid}/workstream")
