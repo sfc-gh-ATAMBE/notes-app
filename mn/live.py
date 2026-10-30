@@ -5,7 +5,8 @@ is seconds since that session's recording start. One ``LiveSession`` thread per 
 those files every few seconds and transcribes a rolling window per track with word timestamps.
 
 Commit rule: words ending more than ``HOLD`` seconds before the end of the window are final and are
-stored as segments with ``source='live'``; the rest of the window is provisional (shown greyed out)
+stored as segments with ``source='live'`` after time-local overlap reconciliation;
+the rest of the window is provisional (shown greyed out)
 and re-transcribed next pass, so words cut at a window edge get another chance. Committed progress
 per track is saved to ``rec_N/live_state.json`` so processing after stop (or after a crash) only has
 to transcribe what live mode didn't reach.
@@ -26,11 +27,9 @@ RATE = 16000
 BYTES_PER_S = RATE * 2
 TRACKS = (("system", "Others"), ("mic", None))  # None -> cfg["my_label"]
 POLL = 5.0          # seconds between passes
-MAX_WINDOW = 30.0   # seconds of audio per Whisper call
-HOLD = 2.0          # trailing seconds kept provisional
-OVERLAP = 1.0       # re-read this much before the committed point (context for the first word)
-SILENCE_RMS = 0.004 # windows quieter than this are skipped without calling Whisper
-STYLE_PROMPT = "Hi, thanks for joining. Let's get started."  # sets casing/punctuation before any context exists
+MAX_WINDOW = transcribe.MAX_WINDOW  # includes the acoustic overlap
+HOLD = transcribe.HOLD
+OVERLAP = transcribe.OVERLAP
 
 _model_lock = transcribe.MODEL_LOCK  # one MLX Whisper call at a time across live + batch work
 
@@ -46,46 +45,17 @@ def read_pcm(path: Path, start_s: float, end_s: float | None = None) -> np.ndarr
 
 
 def pcm_seconds(path: Path) -> float:
-    return path.stat().st_size / BYTES_PER_S if path.exists() else 0.0
+    return (path.stat().st_size // 2) / RATE if path.exists() else 0.0
 
 
-def whisper_words(audio: np.ndarray, model: str, offset: float, prompt: str = ""):
-    """Run Whisper on a window; returns [(start, end, word)] in clock seconds.
-
-    ``prompt`` (recent committed text) keeps casing/punctuation consistent across windows.
-    """
-    import mlx_whisper
-
-    if audio.size < RATE // 2 or float(np.sqrt(np.mean(audio ** 2))) < SILENCE_RMS:
-        return []
-    with _model_lock:
-        out = mlx_whisper.transcribe(audio, path_or_hf_repo=model, word_timestamps=True,
-                                     initial_prompt=prompt[-300:] or STYLE_PROMPT,
-                                     condition_on_previous_text=False, no_speech_threshold=0.6,
-                                     hallucination_silence_threshold=2.0)
-    words = []
-    for s in out.get("segments", []):
-        if s.get("no_speech_prob", 0) >= 0.8:
-            continue
-        for w in s.get("words", []):
-            if w["word"].strip():
-                words.append((float(w["start"]) + offset, float(w["end"]) + offset, w["word"]))
-    return words
+def whisper_words(audio: np.ndarray, model: str, offset: float):
+    """Decode with shared acoustic, confidence, and timestamp safeguards."""
+    return transcribe.decode_words(audio, model, offset)
 
 
 def group(words, speaker, max_gap=1.2, max_len=25.0):
     """Join words into transcript segments, breaking on pauses, sentence ends and length."""
-    segs, cur = [], []
-    for w in words:
-        if cur and (w[0] - cur[-1][1] > max_gap or w[1] - cur[0][0] > max_len
-                    or cur[-1][2].rstrip().endswith((".", "?", "!"))):
-            segs.append(cur)
-            cur = []
-        cur.append(w)
-    if cur:
-        segs.append(cur)
-    return [{"start": c[0][0], "end": c[-1][1], "speaker": speaker,
-             "text": "".join(x[2] for x in c).strip()} for c in segs if "".join(x[2] for x in c).strip()]
+    return transcribe.group_words(words, speaker, max_gap, max_len)
 
 
 class TrackState:
@@ -93,7 +63,7 @@ class TrackState:
         self.name, self.speaker, self.path = name, speaker, path
         self.committed = committed   # clock seconds up to which text is final
         self.provisional = []        # segments past the committed point
-        self.context = ""            # recent committed text, used as the Whisper prompt
+        self.history = []           # recent decoded words for acoustic-interval reconciliation only
         self.stuck = 0               # consecutive passes that didn't advance despite a backlog
 
 
@@ -109,6 +79,8 @@ class LiveSession:
         state = self._load_state()
         self.tracks = [TrackState(t, spk or cfg["my_label"], sdir / f"{t}.live.pcm", state.get(t, 0.0))
                        for t, spk in TRACKS]
+        for track in self.tracks:
+            track.history = state.get("_words", {}).get(track.name, [])
         self.version = 0  # bumps whenever committed or provisional text changes (for the UI stream)
         self.thread = threading.Thread(target=self._run, daemon=True, name=f"live-{mid}")
 
@@ -121,7 +93,8 @@ class LiveSession:
 
     def _save_state(self):
         tmp = self.sdir / "live_state.json.tmp"
-        tmp.write_text(json.dumps({t.name: t.committed for t in self.tracks}))
+        tmp.write_text(json.dumps({**{t.name: t.committed for t in self.tracks},
+            "_words": {t.name: t.history for t in self.tracks}}))
         tmp.replace(self.sdir / "live_state.json")
 
     # -- loop ------------------------------------------------------------------------------------
@@ -159,9 +132,10 @@ class LiveSession:
         if avail - t.committed < 3.0:  # not enough new audio yet
             return
         w_start = max(0.0, t.committed - OVERLAP)
-        w_end = min(avail, t.committed + MAX_WINDOW)
-        words = [w for w in whisper_words(read_pcm(t.path, w_start, w_end), self.model, w_start, t.context)
-                 if w[1] > t.committed + 0.05]  # drop words already committed (overlap)
+        w_end = transcribe.window_end(w_start, avail)
+        words = transcribe.novel_words(
+            whisper_words(read_pcm(t.path, w_start, w_end), self.model, w_start),
+            t.committed, t.history)
         cut = w_end - HOLD
         if t.name == "mic":
             # Only finalize mic text the system track has already covered, so speaker bleed into the
@@ -172,7 +146,7 @@ class LiveSession:
                 cut = min(cut, sys_t.committed + 0.5)
         final = [w for w in words if w[1] <= cut]
         rest = [w for w in words if w[1] > cut]
-        full = w_end - t.committed >= MAX_WINDOW - 0.5  # window couldn't have grown any further
+        full = w_end - w_start >= MAX_WINDOW - 0.5  # window couldn't have grown any further
         if final:
             new_committed = final[-1][1]
         elif not words:
@@ -188,8 +162,9 @@ class LiveSession:
             new_committed = t.committed  # only provisional speech so far
         segs = group(final, t.speaker)
         if segs:
-            t.context = (t.context + " " + " ".join(s["text"] for s in segs))[-600:]
             self._commit(t, segs)
+        # This is never decoder conditioning: even echo-rejected words mark a covered interval.
+        t.history = [word for word in t.history + final if word[1] >= new_committed - OVERLAP - 1]
         # Last-resort guard: whatever the cause, never sit on the same spot while audio piles up.
         if new_committed <= t.committed and avail - t.committed > MAX_WINDOW:
             t.stuck += 1
@@ -263,27 +238,18 @@ def leftovers(sdir: Path, rec_started_at: float, cfg):
     except (OSError, ValueError):
         state = {}
     segs, covered = [], True
+    history = state.get("_words", {})
     for name, spk in TRACKS:
         path = sdir / f"{name}.live.pcm"
         if not path.exists():
             covered = False
             continue
         done = float(state.get(name, 0.0))
-        pos = done
-        end = pcm_seconds(path)
-        context = ""
-        while end - pos > 0.5:  # transcribe the remainder in Whisper-sized pieces
-            w_end = min(end, pos + MAX_WINDOW)
-            words = [w for w in whisper_words(read_pcm(path, max(0.0, pos - OVERLAP), w_end), cfg["whisper_model"],
-                                              max(0.0, pos - OVERLAP), context) if w[1] > pos + 0.05]
-            if w_end < end:  # keep a word cut at the piece edge for the next piece
-                keep = [w for w in words if w[1] <= w_end - HOLD]
-                words, pos = keep, (keep[-1][1] if keep else w_end - HOLD)
-            else:
-                pos = end
-            for s in group(words, spk or cfg["my_label"]):
-                context = (context + " " + s["text"])[-600:]
-                s["start"] += base
-                s["end"] += base
-                segs.append(s)
+        tail = transcribe.transcribe_windows(lambda start, end: read_pcm(path, start, end),
+            pcm_seconds(path), cfg["whisper_model"], spk or cfg["my_label"], done,
+            history.get(name, []))
+        for segment in tail:
+            segment["start"] += base
+            segment["end"] += base
+            segs.append(segment)
     return segs, covered
