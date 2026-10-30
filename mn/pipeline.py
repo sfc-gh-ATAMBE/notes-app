@@ -354,8 +354,8 @@ def try_zoom(mid):
     summarize.summarize(mid, "zoom", cfg)
     native = snow.find_zoom_summary(zid, start)
     if native:
-        overview, details, next_steps, content = native
-        md = "\n\n".join(str(x) for x in (overview, content or details, next_steps) if x)
+        native_overview, details, next_steps, content = native
+        md = "\n\n".join(str(x) for x in (native_overview, content or details, next_steps) if x)
         db.save_summary(mid, "zoom_native", md, "zoom")
     db.reindex(mid)
     summarize.export_markdown(mid, cfg)

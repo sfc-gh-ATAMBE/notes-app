@@ -142,6 +142,12 @@ def init():
         columns = {row['name'] for row in con.execute('pragma table_info(summaries)')}
         if 'revision' not in columns:
             con.execute('alter table summaries add column revision integer not null default 0')
+        if 'updated_at' not in columns:
+            con.execute('alter table summaries add column updated_at real')
+    from . import overview
+    with connect() as con:
+        con.execute('begin immediate')
+        overview.backfill(con)
     DB_PATH.chmod(0o600)
 
 

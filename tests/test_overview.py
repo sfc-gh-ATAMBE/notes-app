@@ -35,9 +35,11 @@ class OverviewTest(unittest.TestCase):
 
     def result(self, context):
         source = context['sources'][0]
-        return json.dumps({'status': 'The pilot is validated. Rollout remains uncertain.',
-                           'summary': f"Pilot evidence supports validation, not full rollout. [{source['id']}]",
-                           'citations': [{'id': source['id'], 'date': source['date']}]})
+        result = {'status': 'The pilot is validated. Rollout remains uncertain.',
+                  'citations': [{'id': source['id'], 'date': source['date']}]}
+        if context.get('refresh_summary', not context['workstream']['summary_initialized']):
+            result['summary'] = f"Pilot evidence supports validation, not full rollout. [{source['id']}]"
+        return json.dumps(result)
 
     def model(self, prompt, **kwargs):
         return self.result(json.loads(prompt.split('EVIDENCE JSON:\n')[1]))
@@ -54,6 +56,7 @@ class OverviewTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             workspace.update_stream('atlas', saved['revision'], {'status': 'x' * 401})
         self.assertFalse(overview.tick(self.now))
+        self.assertEqual(workspace.contents('atlas')['workstream']['summary'], 'Human wording')
 
     def test_autosaves_do_not_trigger_finish_is_revisioned_coalesced(self):
         page = self.page()
@@ -82,7 +85,7 @@ class OverviewTest(unittest.TestCase):
             db.init()
             self.assertFalse(overview.tick(self.now + 20))
             connect.assert_not_called()
-        with mock.patch.object(snow, 'complete_existing', side_effect=self.model):
+        with mock.patch.object(snow, 'complete_existing', side_effect=self.model), mock.patch.object(snow, 'has_session', return_value=True):
             self.assertTrue(overview.tick(self.now + 70))
 
     def test_authored_fields_preserved_and_explicit_refresh_authorized(self):
@@ -91,9 +94,11 @@ class OverviewTest(unittest.TestCase):
         with mock.patch.object(snow, 'complete_existing', side_effect=self.model):
             self.assertTrue(overview.tick(self.now))
         current = workspace.contents('atlas')['workstream']
-        self.assertEqual([current[field] for field in ('status', 'summary', 'explanation')], ['My status', 'My summary', 'My context'])
+        self.assertEqual(current['summary'], 'My summary')
+        self.assertEqual(current['explanation'], 'My context')
+        self.assertNotEqual(current['status'], 'My status')
         self.assertEqual(self.client.post('/api/workstreams/atlas/overview', json={'base_revision': saved['revision']}).status_code, 409)
-        overview.request('atlas', current['revision'])
+        overview.request('atlas', current['revision'], refresh_summary=True)
         with mock.patch.object(snow, 'complete_existing', side_effect=self.model):
             self.assertTrue(overview.tick(self.now + 100))
         self.assertNotEqual(workspace.contents('atlas')['workstream']['summary'], 'My summary')
@@ -144,8 +149,10 @@ class OverviewTest(unittest.TestCase):
         self.finish(self.page('entity-resolution', 'Unrelated private material'))
         with db.connect() as con:
             context = overview.snapshot(con, 'finance-suite')[1]
-            self.assertEqual(len(context['sources']), overview.MAX_SOURCES)
+            self.assertEqual(len(context['sources']), 30)
+            self.assertEqual(context['coverage']['entities_considered'], 30)
             self.assertTrue(all(len(source['text']) <= overview.MAX_EXCERPT for source in context['sources']))
+            self.assertEqual(len(context['sources'][-1]['text']), 180)
             self.assertNotIn('Unrelated private material', json.dumps(context))
             queued = {row[0] for row in con.execute('select workstream_id from overview_jobs')}
             self.assertTrue({'atlas', 'finance-suite', 'entity-resolution'} <= queued)
@@ -244,6 +251,186 @@ class OverviewTest(unittest.TestCase):
             self.assertEqual(len(overview.snapshot(con, 'finance-suite')[1]['sources']), 2)
         note = workspace.update_note(mid, nid, 0, richdoc.from_markdown('New note decision'), None)
         self.assertTrue(overview.finish('note', nid, note['revision'], mid)['queued'])
+
+
+    def test_prompt_serialized_budget_and_unicode(self):
+        page = self.page(text='Decision ' * 1000); self.finish(page)
+        workspace.update_stream('atlas', 0, {'explanation': '\u4e2d' * 20000, 'summary': '\u4e2d' * 20000})
+        with db.connect() as con:
+            context = overview.snapshot(con, 'atlas')[1]
+        with mock.patch.object(snow, 'complete_existing', side_effect=self.model) as model:
+            overview.generate(context)
+        self.assertLess(len(model.call_args[0][0].split('EVIDENCE JSON:\n')[1]), overview.MAX_CONTEXT_CHARS + 200)
+
+    def test_empty_stream_no_model_and_refresh_scoped_to_child(self):
+        with mock.patch.object(snow, 'complete_existing') as model:
+            self.assertFalse(overview.tick(self.now))
+            model.assert_not_called()
+        self.assertEqual(workspace.contents('atlas')['workstream']['status'], 'Not started')
+        child = workspace.create_stream('Child', 'atlas')
+        overview.request(child['id'], 0, True)
+        with db.connect() as con:
+            flags = {row['workstream_id']: row['refresh_summary'] for row in con.execute('select * from overview_jobs')}
+        self.assertEqual(flags, {child['id']: 1, 'atlas': 0})
+
+    def test_completed_text_without_summary_and_updated_summary_recency(self):
+        mid = db.create_meeting('Atlas historical', start_ts=1000)
+        db.replace_segments(mid, 'local', [{'start': 0, 'end': 2, 'speaker': 'PM', 'text': 'Rollout deferred'}])
+        db.update_meeting(mid, status='done')
+        with db.connect() as con:
+            self.assertEqual(overview.snapshot(con, 'atlas')[1]['sources'][0]['id'], f'meeting:{mid}:transcript')
+        db.save_summary(mid, 'local', 'Old summary', 'fake')
+        with mock.patch.object(workspace.time, 'time', return_value=self.now):
+            workspace.update_summary(mid, 'local', 0, 'Current decision')
+        with db.connect() as con:
+            source = overview.snapshot(con, 'atlas', self.now)[1]['sources'][0]
+        self.assertEqual(source['recency_weight'], 1)
+        self.assertEqual(source['date'], '1970-01-01')
+        self.assertIn('Current decision', source['text'])
+
+    def test_daily_claim_catchup_status_only_and_manual_status_refresh(self):
+        from datetime import datetime
+        page = self.page(); self.finish(page)
+        evening = datetime(2026, 10, 30, 19).timestamp()
+        morning = datetime(2026, 11, 1, 9).timestamp()
+        with mock.patch.object(snow, 'complete_existing', side_effect=self.model) as model:
+            self.assertTrue(overview.tick(evening))
+            first = workspace.contents('atlas')['workstream']
+            self.assertTrue(first['summary_initialized'])
+            workspace.update_stream('atlas', first['revision'], {'status': 'Temporary manual status'})
+            self.assertFalse(overview.tick(evening + 3600))
+            db.init()
+            self.assertTrue(overview.tick(morning))
+            latest = workspace.contents('atlas')['workstream']
+            self.assertEqual(latest['summary'], first['summary'])
+            self.assertNotEqual(latest['status'], 'Temporary manual status')
+            self.assertFalse(overview.tick(morning + 60))
+            self.assertEqual(model.call_count, 2)
+            context = json.loads(model.call_args[0][0].split('EVIDENCE JSON:\n')[1])
+            self.assertFalse(context['refresh_summary'])
+        with db.connect() as con:
+            self.assertEqual([row[0] for row in con.execute('select local_day from overview_day_claims order by local_day')],
+                             ['2026-10-30', '2026-10-31'])
+
+    def test_summary_clear_stays_initialized_and_strict_refresh_flag(self):
+        page = self.page(); self.finish(page)
+        with mock.patch.object(snow, 'complete_existing', side_effect=self.model):
+            self.assertTrue(overview.tick(self.now))
+        current = workspace.contents('atlas')['workstream']
+        saved = workspace.update_stream('atlas', current['revision'], {'summary': ''})
+        overview.request('atlas', saved['revision'])
+        with mock.patch.object(snow, 'complete_existing', side_effect=self.model):
+            self.assertTrue(overview.tick(self.now + 100))
+        current = workspace.contents('atlas')['workstream']
+        self.assertEqual(current['summary'], '')
+        self.assertEqual(current['summary_initialized'], 1)
+        for flag in ['true', 1, None]:
+            self.assertEqual(self.client.post('/api/workstreams/atlas/overview',
+                json={'base_revision': current['revision'], 'refresh_summary': flag}).status_code, 422)
+        self.assertEqual(self.client.post('/api/workstreams/atlas/overview',
+            json={'base_revision': current['revision'], 'refresh_summary': True}).status_code, 200)
+        with mock.patch.object(snow, 'complete_existing', side_effect=self.model):
+            self.assertTrue(overview.tick(self.now + 200))
+        self.assertTrue(workspace.contents('atlas')['workstream']['summary'])
+
+    def test_legacy_backfill_once_no_new_drafts_and_no_wipe(self):
+        old = self.page(text='Saved legacy context')
+        mid = db.create_meeting('Atlas history'); nid = db.add_note(mid, 'Historical saved note', 8)
+        db.update_meeting(mid, status='done')
+        with db.connect() as con:
+            con.execute("delete from meta where key in ('overview_v2','overview_history_v2')")
+            con.execute("update workstreams set explanation='Legacy explanation',summary='Prior generation' where id='atlas'")
+        db.init()
+        draft = self.page(text='Unfinished new draft')
+        db.init()
+        with db.connect() as con:
+            stream, context, _ = overview.snapshot(con, 'atlas')
+            ids = {source['id'] for source in context['sources']}
+            self.assertIn('page:' + old['id'], ids)
+            self.assertIn(f'note:{mid}:{nid}', ids)
+            self.assertNotIn('page:' + draft['id'], ids)
+            self.assertEqual(stream['summary_initialized'], 1)
+        with mock.patch.object(snow, 'complete_existing', side_effect=self.model):
+            self.assertTrue(overview.tick(self.now))
+        current = workspace.contents('atlas')['workstream']
+        self.assertEqual(current['explanation'], 'Legacy explanation')
+        self.assertEqual(current['summary'], 'Prior generation')
+
+    def test_todos_all_states_deadlines_parent_and_race(self):
+        workspace.update_stream('atlas', 0, {'parent_id': 'finance-suite'})
+        items = [{'id': name, 'title': name, 'body': 'Decision details', 'done': name == 'done',
+                  'in_progress': name == 'progress', 'due_date': '2026-11-01', 'workstream_id': 'atlas'}
+                 for name in ['open', 'done', 'progress']]
+        db.save_todos(items)
+        with db.connect() as con:
+            context = overview.snapshot(con, 'finance-suite')[1]
+            self.assertEqual({source['state'] for source in context['sources']}, {'open', 'done', 'in progress'})
+            self.assertTrue(all(source['deadline'] == '2026-11-01' for source in context['sources']))
+        def racing(prompt, **kwargs):
+            changed = db.todo_snapshot()['items']; changed[0]['body'] = 'Changed during synthesis'
+            db.save_todos(changed)
+            return self.model(prompt, **kwargs)
+        with mock.patch.object(snow, 'complete_existing', side_effect=racing):
+            self.assertFalse(overview.tick(self.now))
+        self.assertEqual(workspace.contents('atlas')['workstream']['status'], 'Not started')
+
+    def test_refresh_summary_race_auth_durable_no_sso(self):
+        self.finish(self.page())
+        saved = workspace.update_stream('atlas', 0, {'summary': 'Authored'})
+        overview.request('atlas', saved['revision'], True)
+        with mock.patch.object(snow, 'complete_existing', side_effect=snow.SessionRequired()) as model, \
+                mock.patch.object(snow, 'has_session', return_value=False), mock.patch.object(snow, '_conn') as connect:
+            self.assertFalse(overview.tick(self.now)); db.init()
+            for offset in (61, 120, 180):
+                self.assertFalse(overview.tick(self.now + offset))
+            self.assertEqual(model.call_count, 1)
+            connect.assert_not_called()
+        def racing(prompt, **kwargs):
+            current = workspace.contents('atlas')['workstream']
+            workspace.update_stream('atlas', current['revision'], {'summary': 'Edited during refresh'})
+            return self.model(prompt, **kwargs)
+        with mock.patch.object(snow, 'has_session', return_value=True), mock.patch.object(snow, 'complete_existing', side_effect=racing):
+            self.assertFalse(overview.tick(self.now + 200))
+        with mock.patch.object(snow, 'complete_existing', side_effect=self.model):
+            self.assertTrue(overview.tick(self.now + 300))
+        self.assertEqual(workspace.contents('atlas')['workstream']['summary'], 'Edited during refresh')
+
+    def test_due_day_system_timezone_and_dst(self):
+        import os
+        from datetime import datetime
+        if not hasattr(time, 'tzset'):
+            self.skipTest('tzset unavailable')
+        original = os.environ.get('TZ')
+        try:
+            for zone in ['America/Los_Angeles', 'Europe/Berlin', 'Asia/Kolkata']:
+                os.environ['TZ'] = zone; time.tzset()
+                for day in [datetime(2026, 3, 8), datetime(2026, 11, 1)]:
+                    self.assertEqual(overview.due_day(day.replace(hour=18).timestamp()), day.date().isoformat())
+                    self.assertEqual(overview.due_day(day.replace(hour=17, minute=59).timestamp()),
+                                     (day.date() - __import__('datetime').timedelta(days=1)).isoformat())
+        finally:
+            if original is None:
+                os.environ.pop('TZ', None)
+            else:
+                os.environ['TZ'] = original
+            time.tzset()
+
+    def test_recency_budget_all_entities_considered(self):
+        for index in range(90):
+            page = self.page(text=('Historical constraint: rollout gated. ' if index == 0 else 'Recent decision. ') * 200)
+            self.finish(page)
+            with db.connect() as con:
+                con.execute('update overview_sources set date=? where id=?', (self.now - (90 - index) * 86400, 'page:' + page['id']))
+        with db.connect() as con:
+            context = overview.snapshot(con, 'atlas', self.now)[1]
+        self.assertEqual(context['coverage']['entities_considered'], 90)
+        self.assertGreater(len(context['sources']), 24)
+        self.assertLess(len(json.dumps(context)), overview.MAX_CONTEXT_CHARS)
+        self.assertGreater(context['sources'][0]['recency_weight'], context['sources'][-1]['recency_weight'])
+        self.assertTrue(any('Historical constraint' in source['text'] for source in context['sources']))
+        with mock.patch.object(snow, 'complete_existing', side_effect=self.model) as model:
+            overview.generate(context)
+            self.assertIn('Give newer last_updated dates', model.call_args[0][0])
 
 
 if __name__ == '__main__':

@@ -128,11 +128,12 @@ def update_stream(key, revision, fields):
             fields["status"] = checked_text(fields["status"], 400, required=True)
         if "archived" in fields and type(fields["archived"]) is not bool:
             raise ValueError("Invalid archive state")
-        manual = set(json.loads(current['overview_manual']))
-        manual.update(set(fields) & {'status', 'summary', 'explanation'})
-        if set(fields) & {'status', 'summary', 'explanation'}:
-            fields['overview_provenance'] = '[]'
-        fields['overview_manual'] = json.dumps(sorted(manual))
+        # Authored summaries (including explicit clearing) are initialized permanently.
+        # Status remains editable, but the next automatic job may replace it.
+        if set(fields) & {'summary', 'explanation'}:
+            fields['summary_initialized'] = 1
+            con.execute('update overview_jobs set refresh_summary=0 where workstream_id=?', (key,))
+        fields['overview_manual'] = '[]'
         if 'parent_id' in fields and fields['parent_id'] != current['parent_id']:
             from . import overview
             if current['parent_id']:
@@ -246,7 +247,7 @@ def update_summary(mid, source, revision, markdown):
         current = decode(con.execute('select * from summaries where meeting_id=? and source=?', (mid, source)).fetchone())
         if current['revision'] != revision:
             raise Conflict({**current, 'markdown': clean_summary(current['markdown'])})
-        con.execute('update summaries set markdown=?,revision=revision+1 where meeting_id=? and source=?', (markdown, mid, source))
+        con.execute('update summaries set markdown=?,revision=revision+1,updated_at=? where meeting_id=? and source=?', (markdown, time.time(), mid, source))
         return decode(con.execute('select * from summaries where meeting_id=? and source=?', (mid, source)).fetchone())
 
 

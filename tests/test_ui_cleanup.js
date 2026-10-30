@@ -17,6 +17,7 @@ let items = [{ id: 'open-task', title: 'Open', body: 'Detail', workstream_id: 'c
   { id: 'done-old', title: 'Old done', body: '', workstream_id: 'atlas', done: true, done_at: 100 },
   { id: 'done-new', title: 'New done', body: '', workstream_id: 'child', done: true, done_at: 200 },
   { id: 'outside-task', title: 'Outside', body: '', workstream_id: 'other', done: true, done_at: 300 }];
+let overviewRequests = [];
 let version = 0, writes = [], meetingCreates = [], authPosts = 0, authState = 'signing_in';
 const pages = [{ id: 'pinned', title: '<img onerror=bad> Pinned', workstream_id: 'atlas', workstream_name: 'Atlas', body: body('Pinned text'), pinned: true, revision: 0, pin_order: 0 }];
 const note = { id: 1, meeting_id: 'meeting-one', offset_s: 12, body: body('Timestamp original'), workstream_id: 'other', effective_workstream_id: 'other', revision: 0 };
@@ -26,6 +27,7 @@ win.fetch = async (url, options = {}) => {
   const sent = options.body ? JSON.parse(options.body) : null;
   let value;
   if (url.endsWith('/finish')) value = { queued: true };
+  else if (url.endsWith('/overview')) { overviewRequests.push(sent); value = { queued: true }; }
   else if (url === '/api/workstreams') value = streams;
   else if (url.startsWith('/api/workstreams/')) {
     const stream = streams.find(stream => stream.id === url.split('/').pop());
@@ -64,6 +66,24 @@ const navigate = async hash => { win.location.hash = hash; await new Promise(res
 const input = (element, value, type = 'input') => { element.value = value; element.dispatchEvent(new win.Event(type, { bubbles: true })); };
 (async () => {
   await flush();
+  assert.equal(doc.querySelector('#tabs a[data-tab="todos"]').textContent, 'Notes');
+  assert.deepEqual([...doc.querySelectorAll('#notesParents a')].map(link => link.textContent), ['Atlas', 'Other']);
+  assert.match(doc.querySelector('.workstream-tree').textContent, /Child/);
+  const toggle = doc.querySelector('#notesToggle'), parents = doc.querySelector('#notesParents');
+  toggle.click(); assert.equal(parents.hidden, false); assert.equal(toggle.getAttribute('aria-expanded'), 'true');
+  toggle.dispatchEvent(new win.KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }));
+  assert.equal(doc.activeElement, parents.querySelector('a'));
+  doc.activeElement.dispatchEvent(new win.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+  assert.equal(parents.hidden, true); assert.equal(doc.activeElement, toggle);
+  const navigation = doc.querySelector('#notesNavigation');
+  navigation.dispatchEvent(new win.Event('mouseenter')); assert.equal(parents.hidden, false);
+  doc.querySelector('#q').focus(); navigation.dispatchEvent(new win.Event('mouseleave')); assert.equal(parents.hidden, true);
+  navigation.dispatchEvent(new win.Event('touchstart')); navigation.dispatchEvent(new win.Event('mouseenter'));
+  assert.equal(parents.hidden, true, 'touch-generated mouse enter must not toggle twice');
+  toggle.click(); assert.equal(parents.hidden, false); toggle.click(); assert.equal(parents.hidden, true);
+  assert.equal(doc.querySelector('#updateOverview').textContent, 'Refresh summary');
+  assert.equal(doc.querySelector('#updateStatus').textContent, 'Refresh status');
+  assert.match(doc.querySelector('#statusHint').textContent, /6 p.m. local/);
   assert.equal(doc.querySelector('#overviewSummary').value, 'Legacy explanation\n\nExisting summary');
   assert.equal(doc.querySelector('#overviewStatus').tagName, 'TEXTAREA');
   assert.equal(doc.querySelector('#overviewStatus').maxLength, 400);
@@ -73,6 +93,11 @@ const input = (element, value, type = 'input') => { element.value = value; eleme
   assert.equal(doc.querySelector('#overviewSave button').disabled, false, 'explicit save can consolidate legacy text');
   const menu = doc.querySelector('.overview .overflow-menu');
   assert.equal(menu.open, false); assert.ok(menu.querySelector('#childStream')); assert.ok(menu.querySelector('#renameStream')); assert.ok(menu.querySelector('#archiveStream')); assert.ok(menu.querySelector('#streamParent'));
+  doc.querySelector('#updateStatus').click(); await flush();
+  assert.equal(overviewRequests.at(-1).refresh_summary, false);
+  doc.querySelector('#updateOverview').click(); await flush();
+  assert.equal(overviewRequests.at(-1).refresh_summary, true);
+  assert.equal(streams[0].summary, 'Existing summary');
   input(doc.querySelector('#overviewStatus'), 'In progress'); await win.MNEditor.flush();
   assert.equal(streams[0].explanation, 'Legacy explanation'); assert.equal(streams[0].summary, 'Existing summary');
   doc.querySelector('#overviewSave button').click(); await flush();
@@ -103,7 +128,7 @@ const input = (element, value, type = 'input') => { element.value = value; eleme
   await navigate('#/w/atlas/archive');
   assert.deepEqual([...doc.querySelectorAll('.todo-item')].map(row => row.dataset.id), ['done-new', 'done-old']);
   assert.equal(doc.querySelector('.todo-add').hidden, true);
-  assert.equal(doc.querySelector('a[href="#/w/atlas"]').textContent, 'Back to Atlas');
+  assert.equal(doc.querySelector('#view a[href="#/w/atlas"]').textContent, 'Back to Atlas');
   const check = doc.querySelector('.todo-item .chk'); check.checked = false; check.dispatchEvent(new win.Event('change', { bubbles: true }));
   doc.querySelector('.todo-save').click(); await flush(); assert.equal(items[2].done, false); assert.equal(items[2].done_at, null); assert.equal(items.length, 4);
   await navigate('#/w/atlas'); assert.equal(doc.querySelectorAll('.todo-item').length, 2);
@@ -113,9 +138,12 @@ const input = (element, value, type = 'input') => { element.value = value; eleme
   // Menu actions use revisioned writes and recover legacy drafts without phantom migration.
   win.prompt = () => 'Renamed'; doc.querySelector('#renameStream').click(); await flush();
   assert.equal(streams[0].name, 'Renamed');
+  assert.match(doc.querySelector('#notesParents').textContent, /Renamed/);
   doc.querySelector('#archiveStream').click(); await flush(); assert.equal(streams[0].archived, true);
+  assert.doesNotMatch(doc.querySelector('#notesParents').textContent, /Renamed/);
   doc.querySelector('#archiveStream').click(); await flush(); assert.equal(streams[0].archived, false);
   input(doc.querySelector('#streamParent'), 'other', 'change'); await flush(); assert.equal(streams[0].parent_id, 'other');
+  assert.doesNotMatch(doc.querySelector('#notesParents').textContent, /Renamed/);
   input(doc.querySelector('#streamParent'), '', 'change'); await flush(); assert.equal(streams[0].parent_id, null);
   Object.assign(streams[0], { explanation: 'Legacy again', summary: 'Saved again' });
   win.localStorage.setItem('rich-draft:workstream:atlas', JSON.stringify({ baseRevision: streams[0].revision, document: { ...streams[0], status: 'Done' } }));

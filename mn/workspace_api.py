@@ -73,10 +73,14 @@ def finish_note(mid: str, nid: int, body: Completion):
     return operation(overview.finish, 'note', nid, body.base_revision, mid)
 
 
+class OverviewRefresh(Completion):
+    refresh_summary: bool = Field(default=False, strict=True)
+
+
 @router.post('/api/workstreams/{key}/overview')
-def refresh_overview(key: str, body: Completion):
+def refresh_overview(key: str, body: OverviewRefresh):
     from . import overview
-    return operation(overview.request, key, body.base_revision)
+    return operation(overview.request, key, body.base_revision, body.refresh_summary)
 
 
 @router.get("/api/workstreams")

@@ -2,7 +2,7 @@
 const workspaceUI = { streams: [], scope: null, key: null, archive: false, editors: [], noteEditors: new Map(), epoch: 0 };
 function combinedOverview(document) {
   if (document.combinedOverview) return document;
-  const summary = [document.explanation, document.summary].filter(text => text !== '').join('\n\n');
+  const summary = [...new Set([document.explanation, document.summary].filter(text => text !== ''))].join('\n\n');
   return { ...document, summary, combinedOverview: true };
 }
 const streamLabel = id => workspaceUI.streams.find(stream => stream.id === id)?.name || 'Other';
@@ -11,7 +11,33 @@ function streamOptions(selected, inherit = false) {
     + workspaceUI.streams.map(stream => `<option value="${esc(stream.id)}" ${stream.id === selected ? 'selected' : ''}>${esc(stream.name)}${stream.archived ? ' (archived)' : ''}</option>`).join('');
 }
 function taskInScope(task) { return !workspaceUI.scope || workspaceUI.scope.has(task.workstream_id || 'other'); }
-async function loadStreams() { workspaceUI.streams = await api('/api/workstreams'); }
+async function loadStreams() { workspaceUI.streams = await api('/api/workstreams'); renderNotesNavigation(); }
+function renderNotesNavigation() {
+  const container = document.getElementById('notesNavigation');
+  if (!container) return;
+  const panel = document.getElementById('notesParents');
+  panel.innerHTML = workspaceUI.streams.filter(stream => !stream.parent_id && !stream.archived)
+    .map(stream => `<a href="#/w/${esc(stream.id)}">${esc(stream.name)}</a>`).join('');
+  const button = document.getElementById('notesToggle');
+  const setOpen = open => { panel.hidden = !open; button.setAttribute('aria-expanded', String(open)); };
+  button.onclick = () => setOpen(panel.hidden);
+  container.ontouchstart = () => { workspaceUI.navigationTouchAt = Date.now(); };
+  container.onmouseenter = () => { if (Date.now() - (workspaceUI.navigationTouchAt || 0) > 800) setOpen(true); };
+  container.onmouseleave = () => { if (!container.contains(document.activeElement)) setOpen(false); };
+  container.onfocusin = event => { if (event.target !== button) setOpen(true); };
+  container.onfocusout = event => { if (!container.contains(event.relatedTarget)) setOpen(false); };
+  container.onkeydown = event => {
+    const links = [...panel.querySelectorAll('a')];
+    if (event.key === 'Escape') { event.preventDefault(); button.focus(); setOpen(false); }
+    if (['ArrowDown', 'ArrowUp'].includes(event.key) && links.length) {
+      event.preventDefault(); setOpen(true);
+      const index = links.indexOf(document.activeElement);
+      links[(index + (event.key === 'ArrowDown' ? 1 : -1) + links.length) % links.length].focus();
+    }
+  };
+  panel.onclick = () => setOpen(false);
+  setOpen(false);
+}
 function disposeEditors() { clearTimeout(workspaceUI.overviewTimer); for (const editor of workspaceUI.editors) editor.destroy(); workspaceUI.editors = []; workspaceUI.noteEditors.clear(); }
 function bindEditor(element, options) {
   const result = MNEditor.mount(element, options); workspaceUI.editors.push(result); return result;
@@ -49,9 +75,10 @@ async function workspaceHome(key = null, archive = false) {
     <button id="childStream">Add child workstream</button>${key !== 'other' ? `<button id="renameStream">Rename</button><button id="archiveStream">${stream.archived ? 'Restore' : 'Archive'} workstream</button>` : ''}
     ${key !== 'other' ? `<label>Parent <select id="streamParent"><option value="">Top level</option>${workspaceUI.streams.filter(candidate => !data.descendant_ids.includes(candidate.id)).map(candidate => `<option value="${esc(candidate.id)}" ${stream.parent_id === candidate.id ? 'selected' : ''}>${esc(candidate.name)}</option>`).join('')}</select></label>` : ''}
     </div></details></div>
-    <label class="overview-status">Current status<textarea id="overviewStatus" rows="2" maxlength="400"></textarea></label>
-    <label>Explanation + Summary<textarea id="overviewSummary" rows="2"></textarea></label>
-    <div id="overviewSave" class="compact-save"></div><div class="row"><span id="overviewState" class="muted" role="status"></span><button id="updateOverview">Update overview</button></div><div id="overviewSources" class="muted"></div></section>
+    <label class="overview-status">Current status<textarea id="overviewStatus" rows="2" maxlength="400" aria-describedby="statusHint"></textarea></label>
+    <p id="statusHint" class="muted">Generated from finished context daily at 6 p.m. local time, with catch-up after sleep. Edits last until the next automatic update.</p>
+    <label>Summary<textarea id="overviewSummary" rows="2"></textarea></label>
+    <div id="overviewSave" class="compact-save"></div><div class="row"><span id="overviewState" class="muted" role="status"></span><button id="updateStatus">Refresh status</button><button id="updateOverview">Refresh summary</button></div><div id="overviewSources" class="muted"></div></section>
     <div id="workspaceTodos"></div>
     <section class="card"><div class="row"><h2>Notes</h2><div class="actions"><button id="newPage">+ Note</button><button id="newMeeting">+ Meeting</button></div></div><div id="workspaceNotes"></div></section>
     </section></div>`;
@@ -83,11 +110,13 @@ async function workspaceHome(key = null, archive = false) {
   $('button', statusBox).onclick = () => { if (overview.document.explanation || !overview.dirty) overview.edit({ summaryEdited: true }); overview.save(); };
   $('.reload', statusBox).onclick = () => { if (confirm('Discard local overview draft?')) { overview.reload(); applyOverview(); } };
   $('.keep', statusBox).onclick = () => overview.keepDraft();
-  const states = { ready: 'Overview ready', pending: 'Overview update queued', waiting_signin: 'Overview waiting for Snowflake sign-in', error: 'Overview update failed; will retry' };
+  const states = { ready: 'Status current', pending: 'Status update queued', waiting_signin: 'Status waiting for Snowflake sign-in', error: 'Status update failed; will retry' };
+  const sourceLabels = provenance => (provenance.citations || []).map(source => `${source.title || source.id} (${source.date})`).join(' · ')
+    + (provenance.coverage ? ` · Bounded excerpts: ${provenance.coverage.entities_in_prompt} of ${provenance.coverage.entities_considered} context entities` : '');
   $('#overviewState').textContent = states[stream.overview_state] || '';
   try {
     const provenance = JSON.parse(stream.overview_provenance || '[]');
-    $('#overviewSources').textContent = (provenance.citations || []).map(source => `${source.id} (${source.date})`).join(' · ');
+    $('#overviewSources').textContent = sourceLabels(provenance);
   } catch { /* legacy metadata remains readable */ }
   const pollOverview = async () => {
     if (epoch !== workspaceUI.epoch || !statusBox.isConnected) return;
@@ -100,22 +129,23 @@ async function workspaceHome(key = null, archive = false) {
         overview.remote = combinedOverview(latest); overview.document = structuredClone(overview.remote);
         applyOverview(); overview.changed();
         const provenance = JSON.parse(latest.overview_provenance || '[]');
-        $('#overviewSources').textContent = (provenance.citations || []).map(source => `${source.id} (${source.date})`).join(' · ');
+        $('#overviewSources').textContent = sourceLabels(provenance);
       }
-      if (['pending', 'waiting_signin', 'error'].includes(latest.overview_state) || latest.revision !== overview.remote.revision)
-        workspaceUI.overviewTimer = setTimeout(pollOverview, 5000);
+      workspaceUI.overviewTimer = setTimeout(pollOverview, ['pending', 'waiting_signin', 'error'].includes(latest.overview_state) ? 5000 : 60000);
     } catch { workspaceUI.overviewTimer = setTimeout(pollOverview, 10000); }
   };
-  if (['pending', 'waiting_signin', 'error'].includes(stream.overview_state)) workspaceUI.overviewTimer = setTimeout(pollOverview, 5000);
-  $('#updateOverview').onclick = async () => {
-    const button = $('#updateOverview'); button.disabled = true;
+  workspaceUI.overviewTimer = setTimeout(pollOverview, 10000);
+  const refreshOverview = async (refreshSummary, button) => {
+    button.disabled = true;
     try {
-      if (overview.dirty && !await overview.save()) return;
+      if (!await overview.finish()) return;
       const latest = (await api(`/api/workstreams/${encodeURIComponent(key)}`)).workstream;
-      await api(`/api/workstreams/${encodeURIComponent(key)}/overview`, { method: 'POST', body: { base_revision: latest.revision } });
+      await api(`/api/workstreams/${encodeURIComponent(key)}/overview`, { method: 'POST', body: { base_revision: latest.revision, refresh_summary: refreshSummary } });
       await workspaceHome(key);
     } catch (error) { alertErr(error); } finally { button.disabled = false; }
   };
+  $('#updateOverview').onclick = () => refreshOverview(true, $('#updateOverview'));
+  $('#updateStatus').onclick = () => refreshOverview(false, $('#updateStatus'));
   const mutate = async fields => {
     if (overview.dirty && !await overview.save()) throw new Error('Save or resolve the overview draft first.');
     const latest = (await api(`/api/workstreams/${encodeURIComponent(key)}`)).workstream;

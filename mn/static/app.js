@@ -282,12 +282,12 @@ function todoRenderItems(focusId, focusEnd = true) {
     return `
     <div class="todo-item${t.done ? " done" : ""}${t.in_progress && !t.done ? " wip" : ""}" data-id="${esc(t.id)}">
       <span class="drag" title="Drag within the same deadline (or undated items)">${!t.done && !snz ? "⋮⋮" : ""}</span>
-      <button class="tgl${t.body ? " has-body" : ""}" title="Details">${todo.open.has(t.id) ? "▾" : "▸"}</button>
+      <button class="tgl${t.body ? " has-body" : ""}" title="Details" aria-label="TODO details" aria-expanded="${todo.open.has(t.id)}">${todo.open.has(t.id) ? "▾" : "▸"}</button>
       <input type="checkbox" class="chk" aria-label="${t.done ? 'Restore' : 'Complete'} TODO: ${esc(t.title)}" ${t.done ? "checked" : ""}>
-      <input class="tt" placeholder="To do…">
+      <input class="tt" placeholder="To do…" aria-label="TODO title">
       ${t.done ? "<span></span><span></span>" : `<button class="prog${t.in_progress ? " on" : ""}" title="${t.in_progress ? "Mark not started" : "Mark in progress"}">${t.in_progress ? "In progress" : "Start"}</button>
       <button class="snz" title="${snz ? "Bring back now" : "Hide for one week"}">${snz ? `Until ${esc(until)} ×` : "Snooze 1w"}</button>`}
-      <button class="del" title="Delete">×</button>
+      <button class="del" title="Delete" aria-label="Delete TODO">×</button>
       <span class="due-label muted">${esc(streamLabel(t.workstream_id))}${t.due_date ? ` · <span class="${!t.done && t.due_date < localDateString() ? 'err' : ''}">${esc(deadlineLabel(t.due_date))}</span>` : ''}</span>
       <div class="tb${todo.open.has(t.id) ? "" : " hidden"}">${slackProvenance(t)}<label>Workstream <select class="task-workstream">${streamOptions(t.workstream_id || 'other')}</select></label><div class="deadline-editor"><label>Deadline <input type="date" class="due-date" value="${esc(t.due_date || "")}"></label><button class="due-clear linkish" ${t.due_date ? "" : "disabled"}>Clear deadline</button></div><textarea class="body" placeholder="Details, links, sub-steps…"></textarea></div>
     </div>`;
@@ -452,6 +452,7 @@ async function todoLoad() {
       todo.open.has(id) ? todo.open.delete(id) : todo.open.add(id);
       $(".tb", row).classList.toggle("hidden", !todo.open.has(id));
       b.textContent = todo.open.has(id) ? "▾" : "▸";
+      b.setAttribute('aria-expanded', String(todo.open.has(id)));
       if (todo.open.has(id)) $(".body", row).focus();
       return;
     }

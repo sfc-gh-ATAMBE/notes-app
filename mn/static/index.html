@@ -9,7 +9,7 @@
 <body>
   <header>
     <a href="#/" class="brand">Meeting Notes</a>
-    <nav id="tabs"><a href="#/" data-tab="home">Home</a><a href="#/todos" data-tab="todos">TODOs &amp; Notes</a><a href="#/upcoming" data-tab="upcoming">Upcoming</a></nav>
+    <nav id="tabs" aria-label="Main navigation"><a href="#/" data-tab="home">Home</a><div id="notesNavigation" class="notes-navigation"><a href="#/todos" data-tab="todos">Notes</a><button id="notesToggle" type="button" aria-label="Choose a parent workstream" aria-expanded="false" aria-controls="notesParents">&#9662;</button><div id="notesParents" class="notes-parents" hidden></div></div><a href="#/upcoming" data-tab="upcoming">Upcoming</a></nav>
     <form id="searchForm"><input id="q" type="search" placeholder="Search all meetings…"></form>
     <span id="recBadge" class="rec hidden">● Recording</span>
   </header>
