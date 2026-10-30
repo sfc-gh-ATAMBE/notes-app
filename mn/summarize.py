@@ -3,7 +3,7 @@ import json
 import re
 import time
 
-from . import config, db, snow
+from . import config, db, snow, todo_evidence
 from .deadlines import DEADLINE_POLICY, extracted_due_date, source_date
 
 
@@ -288,7 +288,8 @@ For each item write:
   "Send Will Q3 variance data" or "Review ER PRD with Patrick & Joe". Use first names, drop filler words
   ("in order to", "understand", "regarding"); put everything else in details. No owner prefix.
 - "details": 1-3 short sentences: what exactly, why, any deadline, who is involved, and the
-  decision/context someone would need weeks later.
+  decision/context someone would need weeks later. Only describe what the task entails;
+  do not include source quotes, evidence headers or From/provenance trailers.
 - "evidence": the transcript line (with its timestamp) assigning it to {me} or stating their personal plan.
 - "ts": that timestamp, mm:ss.
 
@@ -367,14 +368,20 @@ def extract_my_todos(mid, md, segs, source, cfg, m):
         if len(title) > TITLE_MAX:
             title = title[:TITLE_MAX - 1].rsplit(" ", 1)[0] + "\u2026"
         ts = str(it.get("ts") or "").strip()
-        body = "\n".join(x for x in (
-            str(it.get("details") or "").strip(),
-            f"Evidence: \u201c{str(it.get('evidence') or '').strip()[:300]}\u201d" if it.get("evidence") else "",
-            f"From \"{m['title']}\"" + (f" at {ts}" if ts else "")) if x)
+        body = str(it.get('details') or '').strip()[:6000]
         evidence = transcript_text(segs) + "\n" + meeting_notes_text(mid)
+        quote = str(it.get('evidence') or '').strip()
+        if quote and quote not in evidence and quote not in '\n'.join(lines):
+            continue
+        proof = {'meeting_id': mid, 'meeting_title': m['title']}
+        if quote:
+            proof['quote'] = quote
+        if re.fullmatch(r'\d{2,}:\d{2}(?::\d{2})?', ts):
+            proof['timestamp'] = ts
         due_date = extracted_due_date(it, reference, evidence)
         deadline = it.get("deadline_evidence")
         if isinstance(deadline, str) and deadline.strip() and deadline in evidence:
-            body += "\nDeadline evidence: " + deadline
-        items.append({"title": title, "body": body, "due_date": due_date})
+            proof['deadline_quote'] = deadline
+        items.append({"title": title, "body": body, "due_date": due_date,
+                      'evidence': todo_evidence.validate(proof)})
     return items

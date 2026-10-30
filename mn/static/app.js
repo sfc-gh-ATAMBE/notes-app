@@ -125,9 +125,9 @@ const todo = {
 };
 const newId = () => (crypto.randomUUID ? crypto.randomUUID() : Date.now().toString(36) + Math.random().toString(36).slice(2, 10));
 const snap = (items) => items.map(({ id, title, body, done, in_progress, snoozed_until, done_at, updated_at,
-                                    source, source_requester, source_url, source_message_key, source_task_index, meeting_id, workstream_id, due_date }) =>
+                                    source, source_requester, source_url, source_message_key, source_task_index, meeting_id, meeting_title, evidence, evidence_json, workstream_id, due_date }) =>
   ({ id, title, body, done: !!done, in_progress: !!in_progress, snoozed_until: snoozed_until || null,
-     done_at: done ? done_at || updated_at || null : null, due_date: due_date || null, source, source_requester, source_url, source_message_key, source_task_index, meeting_id, workstream_id: workstream_id || 'other' }));
+     done_at: done ? done_at || updated_at || null : null, due_date: due_date || null, source, source_requester, source_url, source_message_key, source_task_index, meeting_id, meeting_title, evidence, evidence_json, workstream_id: workstream_id || 'other' }));
 // Build ordinal days from local calendar components, never elapsed hours across DST.
 function calendarDay(year, month, day) {
   const date = new Date(0);
@@ -236,7 +236,7 @@ function todoMerge(base, local, server) {
       const norm = (value) => ["done", "in_progress"].includes(key) ? !!value : value ?? null;
       if (norm(l[key]) !== norm(b[key])) merged[key] = l[key];
     }
-    out.push(b ? merged : l);
+    out.push(b ? merged : { ...l, evidence: s.evidence, evidence_json: s.evidence_json });
   }
   // Our new items (and ones we edited that the other tab deleted) go after their previous neighbour.
   local.forEach((l, i) => {
@@ -287,9 +287,9 @@ function todoRenderItems(focusId, focusEnd = true) {
       <input class="tt" placeholder="To do…" aria-label="TODO title">
       ${t.done ? "<span></span><span></span>" : `<button class="prog${t.in_progress ? " on" : ""}" title="${t.in_progress ? "Mark not started" : "Mark in progress"}">${t.in_progress ? "In progress" : "Start"}</button>
       ${preview ? '' : `<button class="snz" title="${snz ? 'Bring back now' : 'Hide for one week'}">${snz ? `Until ${esc(until)} ×` : 'Snooze 1w'}</button>`}`}
-      <button class="del" title="Delete" aria-label="Delete TODO">×</button>
+      <div class="task-actions">${taskEvidenceMenu(t)}<button class="del" title="Delete" aria-label="Delete TODO">×</button></div>
       <span class="due-label muted">${esc(streamLabel(t.workstream_id))}${t.due_date ? ` · <span class="${!t.done && t.due_date < localDateString() ? 'err' : ''}">${esc(deadlineLabel(t.due_date))}</span>` : ''}</span>
-      <div class="tb${todo.open.has(t.id) ? "" : " hidden"}">${slackProvenance(t)}<label>Workstream <select class="task-workstream">${streamOptions(t.workstream_id || 'other')}</select></label><div class="deadline-editor"><label>Deadline <input type="date" class="due-date" value="${esc(t.due_date || "")}"></label><button class="due-clear linkish" ${t.due_date ? "" : "disabled"}>Clear deadline</button></div><textarea class="body" placeholder="Details, links, sub-steps…"></textarea></div>
+      <div class="tb${todo.open.has(t.id) ? "" : " hidden"}"><label>Workstream <select class="task-workstream">${streamOptions(t.workstream_id || 'other')}</select></label><div class="deadline-editor"><label>Deadline <input type="date" class="due-date" value="${esc(t.due_date || "")}"></label><button class="due-clear linkish" ${t.due_date ? "" : "disabled"}>Clear deadline</button></div><label>Description<textarea class="body" placeholder="What the task entails…"></textarea></label></div>
     </div>`;
   };
   const scoped = todo.items.filter(taskInScope);
@@ -356,12 +356,23 @@ function slackProvenance(t) {
   return `<div class="muted">From Slack${t.source_requester ? `: ${esc(t.source_requester)}` : ""}${url ? ` · <a href="${esc(url)}" target="_blank" rel="noopener noreferrer">open request</a>` : ""}</div>`;
 }
 
+function taskEvidenceMenu(t) {
+  const proof = t.evidence || {};
+  const fields = [['quote', 'Source quote'], ['ownership_quote', 'Ownership evidence'],
+    ['deadline_quote', 'Deadline evidence'], ['timestamp', 'Source timestamp'],
+    ['requester', 'Requester'], ['meeting_title', 'Meeting'], ['legacy_body', 'Original legacy description']];
+  const text = fields.filter(([key]) => typeof proof[key] === 'string' && proof[key])
+    .map(([key, label]) => `<div><strong>${label}</strong><p>${esc(proof[key])}</p></div>`).join('');
+  const meeting = t.meeting_id ? `<a href="#/m/${encodeURIComponent(t.meeting_id)}">Open meeting</a>` : '';
+  return `<details class="overflow-menu task-evidence-menu"><summary aria-label="Evidence options for ${esc(t.title)}">…</summary><div class="menu-panel"><button class="evidence-view" aria-expanded="false">Evidence</button><div class="task-evidence" hidden>${text}${meeting}${slackProvenance(t)}${!text && !meeting && t.source !== 'slack' ? '<p class="muted">No source evidence.</p>' : ''}</div></div></details>`;
+}
+
 function todoRenderSuggested() {
   const box = $(".sugg", todo.el);
   box.innerHTML = !workspaceUI.archive && view.dataset.tab !== 'home' && todo.suggested.filter(taskInScope).length ? `<div class="muted">Suggested for review (meetings and Slack):</div>` + todo.suggested.filter(taskInScope).map((t) => `
     <div class="sugg-item" data-id="${esc(t.id)}">
-      <div><div>${esc(t.title)}</div>${t.due_date ? `<div class="muted">${esc(deadlineLabel(t.due_date))}</div>` : ""}<div class="muted">${esc(t.body)}${t.meeting_id ? ` · <a href="#/m/${esc(t.meeting_id)}">open meeting</a>` : ""}</div>${slackProvenance(t)}</div>
-      <div class="actions"><button class="primary s-accept">Save</button><button class="s-dismiss">Dismiss</button></div>
+      <div><div>${esc(t.title)}</div>${t.due_date ? `<div class="muted">${esc(deadlineLabel(t.due_date))}</div>` : ""}<div class="muted">${esc(t.body)}</div></div>
+      <div class="actions">${taskEvidenceMenu(t)}<button class="primary s-accept">Save</button><button class="s-dismiss">Dismiss</button></div>
     </div>`).join("") : "";
 }
 
@@ -383,6 +394,12 @@ async function todoLoad() {
 
 (function wireTodo() {
   const el = todo.el;
+  el.addEventListener('toggle', event => {
+    const menu = event.target;
+    if (!menu.matches?.('.task-evidence-menu') || menu.open) return;
+    menu.querySelector('.task-evidence').hidden = true;
+    menu.querySelector('.evidence-view').setAttribute('aria-expanded', 'false');
+  }, true);
   // Drag to reorder (open items only), by the grip so text stays selectable.
   let dragId = null;
   const clearMarks = () => el.querySelectorAll(".drop-before,.drop-after").forEach((r) => r.classList.remove("drop-before", "drop-after"));
@@ -452,6 +469,10 @@ async function todoLoad() {
   });
   el.addEventListener("click", async (e) => {
     const b = e.target.closest("button"); if (!b) return;
+    if (b.classList.contains('evidence-view')) {
+      const panel = b.parentElement.querySelector('.task-evidence');
+      panel.hidden = !panel.hidden; b.setAttribute('aria-expanded', String(!panel.hidden)); return;
+    }
     if (b.classList.contains("todo-save")) return todoSave();
     if (b.classList.contains("todo-add")) return todoInsertAfter(todo.items.length - 1);
     const hit = itemOf(e);
@@ -482,6 +503,7 @@ async function todoLoad() {
     }
     const s = e.target.closest(".sugg-item"); if (!s) return;
     const sid = s.dataset.id, accept = b.classList.contains("s-accept");
+    if (!accept && !b.classList.contains('s-dismiss')) return;
     b.disabled = true;
     try {
       const r = await api(`/api/todos/${encodeURIComponent(sid)}/${accept ? "accept" : "dismiss"}`, { method: "POST" });
@@ -503,6 +525,15 @@ async function todoLoad() {
     } catch (err) { b.disabled = false; alertErr(err); }
   });
   el.addEventListener("keydown", (e) => {
+    if (e.key === 'Escape') {
+      const menu = e.target.closest('.task-evidence-menu');
+      if (menu) {
+        e.preventDefault(); menu.open = false;
+        menu.querySelector('.task-evidence').hidden = true;
+        menu.querySelector('.evidence-view').setAttribute('aria-expanded', 'false');
+        menu.querySelector('summary').focus(); return;
+      }
+    }
     if (!e.target.classList.contains("tt")) return;
     const [, i] = itemOf(e);
     const t = todo.items[i];

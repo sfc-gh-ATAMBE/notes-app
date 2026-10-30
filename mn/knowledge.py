@@ -11,7 +11,7 @@ import time
 from datetime import datetime, timezone
 from urllib.parse import urlsplit
 
-from . import db, richdoc, snow, workspace
+from . import db, richdoc, snow, todo_evidence, workspace
 
 MAX_SOURCES = 24
 MAX_TEXT = 2400
@@ -224,7 +224,8 @@ def context(con, entity_id):
                     sources.append({'id': 'document:' + key + ':' + block_id, 'text': text,
                                     'date': _date(finished['date']), 'url': url + '?block=' + block_id})
         for task in con.execute("select * from todos where meeting_id=? and status!='dismissed' order by updated_at desc limit 12", (key,)):
-            sources.append({'id': 'todo:' + task['id'], 'text': task['title'] + '\n' + task['body'],
+            sources.append({'id': 'todo:' + task['id'], 'text': todo_evidence.inference_text(task),
+                            **todo_evidence.context(task),
                             'date': _date(task['updated_at']), 'url': safe_url(task['source_url']) or '#/tasks'})
         for summary in con.execute('select * from summaries where meeting_id=? order by source', (key,)):
             sources.append({'id': 'summary:' + key + ':' + summary['source'], 'text': summary['markdown'],
@@ -239,7 +240,7 @@ def context(con, entity_id):
         entity = workspace.decode(con.execute('select * from todos where id=?', (key,)).fetchone())
         if entity['status'] == 'dismissed':
             return None
-        sources.append({'id': entity_id, 'text': entity['title'] + '\n' + entity['body'], 'date': _date(entity['updated_at']), 'url': safe_url(entity['source_url']) or '#/tasks'})
+        sources.append({'id': entity_id, 'text': todo_evidence.inference_text(entity), **todo_evidence.context(entity), 'date': _date(entity['updated_at']), 'url': safe_url(entity['source_url']) or '#/tasks'})
         if entity.get('meeting_id'):
             for summary in con.execute('select * from summaries where meeting_id=? order by source limit 3', (entity['meeting_id'],)):
                 sources.append({'id': 'summary:' + entity['meeting_id'] + ':' + summary['source'], 'text': summary['markdown'],

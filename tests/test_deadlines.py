@@ -149,7 +149,8 @@ class Deadlines(unittest.TestCase):
             result = slack_todos.extract(message, {"id": "U123"})
         self.assertEqual(result[0]["due_date"], "2026-11-04")
         self.assertIn('"source_date": "2026-10-28"', complete.call_args.args[0])
-        self.assertIn("next week", result[0]["body"])
+        self.assertEqual(result[0]['body'], 'Review plan')
+        self.assertEqual(result[0]['evidence']['deadline_quote'], 'next week')
 
     def test_explicit_named_and_numeric_dates(self):
         for quote in ("by November 5", "by 5 November", "by 11/05/2026"):

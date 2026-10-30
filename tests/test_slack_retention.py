@@ -124,7 +124,8 @@ class Offline(unittest.TestCase):
             with self.subTest(body_length=len(body)), mock.patch.object(
                     snow, "complete_existing", return_value=model(quote=quote, body=body)):
                 items = slack_todos.extract(message, {"id": UID})
-                self.assertEqual(items[0]["body"], body[:6000] + "\n\nOwnership evidence:\n" + quote)
+                self.assertEqual(items[0]["body"], body[:6000])
+                self.assertEqual(items[0]['evidence']['ownership_quote'], quote)
         self.assertEqual(db.suggest_slack(message, items), 1)
         self.assertEqual(db.list_todos("suggested")[0]["body"], items[0]["body"])
 

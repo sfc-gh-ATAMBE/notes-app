@@ -37,7 +37,8 @@
 .todo-see-more { display:none; }
 .todo-preview .todo-see-more { display:inline-block; margin-top:8px; }
 .todo-preview .sugg, .todo-preview .slack-status, .todo-preview .snz, .todo-preview .overflow-menu, .todo-preview .drag, .todo-preview .del { display:none; }
-.todo-preview .todo-item { grid-template-columns:24px 20px minmax(0,1fr) auto; }
+.todo-preview .task-evidence-menu { display:block; }
+.todo-preview .todo-item { grid-template-columns:24px 20px minmax(0,1fr) auto auto; }
 .todo-preview .tb, .todo-preview .due-label { grid-column:3 / -1; }
 .compact-insights { margin-top:8px; }
 .compact-insights > summary { cursor:pointer; color:var(--muted); }
@@ -109,7 +110,14 @@ textarea { min-height:70px; resize:vertical; }
 .todo .grow { flex:1; }
 .todo-status.err { color:var(--red); }
 .todo .items { margin:8px 0 4px; }
-.todo-item { display:grid; grid-template-columns: 14px 22px 20px 1fr auto auto 24px; align-items:center; gap:5px; padding:1px 0; min-height:29px; }
+.task-actions { display:flex; align-items:center; gap:4px; }
+.task-evidence-menu { position:relative; }
+.task-evidence-menu > summary { cursor:pointer; min-width:24px; min-height:24px; text-align:center; }
+.task-evidence-menu .menu-panel { width:320px; max-width:75vw; max-height:60vh; overflow:auto; }
+.task-evidence { white-space:pre-wrap; overflow-wrap:anywhere; font-size:13px; }
+.task-evidence p { margin:4px 0 10px; }
+.task-evidence-menu :focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
+.todo-item { display:grid; grid-template-columns: 14px 22px 20px minmax(0,1fr) auto auto auto; align-items:center; gap:5px; padding:1px 0; min-height:29px; }
 .todo-item .tt { border:0; outline:0; font:inherit; line-height:1.35; padding:3px 2px; background:transparent; width:100%; }
 .todo-item .tt:focus { background:#f2f9fc; border-radius:6px; }
 .todo-item.done .tt { text-decoration:line-through; color:var(--muted); }
@@ -125,7 +133,7 @@ textarea { min-height:70px; resize:vertical; }
 .deadline-editor input { font:inherit; padding:3px 6px; border:1px solid var(--line); border-radius:6px; }
 .todo-item .tt { min-width:0; }
 @media (max-width:600px) {
-  .todo-item { grid-template-columns:14px 22px 20px minmax(0,1fr) auto auto 24px; }
+  .todo-item { grid-template-columns:14px 22px 20px minmax(0,1fr) auto auto auto; }
   .todo-item .prog, .todo-item .snz { padding:2px 4px; font-size:11px; }
 }
 .todo .empty { padding:6px 0; }

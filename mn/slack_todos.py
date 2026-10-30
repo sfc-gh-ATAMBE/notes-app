@@ -4,7 +4,7 @@ import re
 import time
 from urllib.parse import urlparse
 
-from . import db, nova, snow
+from . import db, nova, snow, todo_evidence
 from .deadlines import DEADLINE_POLICY, extracted_due_date, source_date
 
 POLL_SECONDS = 600
@@ -124,8 +124,9 @@ scheduling chatter without an outstanding action. For replies, require explicit 
 by the conversation. Never invent responsibilities, collaborators or deadlines.
 Return ONLY JSON {"tasks":[{"title":"...", "body":"...", "ownership_evidence":"exact quote",
 "owned_by_current_user":true, "duplicate_of":null, "due_date":null, "deadline_evidence":null}]} or {"tasks":[]}.
-Title: concise action, max 55 characters. Body: useful contextual details, requester, collaborators
-and deadline if evidenced; plain text only, no markdown or HTML. Extract multiple distinct tasks
+Title: concise action, max 55 characters. Body: only what the task entails, useful context,
+collaborators and deadline if evidenced; no source quotes, evidence headers or provenance.
+Plain text only, no markdown or HTML. Extract multiple distinct tasks
 when appropriate. Compare meaning against ALL existing active/suggested TODOs and each other;
 if the same task already exists, put its id in duplicate_of (even if worded differently).
 ownership_evidence must be an exact nonempty quote from the message or context showing this
@@ -140,7 +141,7 @@ def extract(message, identity):
     existing = [t for status in ("active", "suggested") for t in db.list_todos(status)]
     reference = source_date(message["ts"])
     data = {"source_date": reference.isoformat(), "current_user": identity, "message": message,
-            "existing_todos": [{"id": t["id"], "title": t["title"], "body": t["body"]} for t in existing]}
+            "existing_todos": [{"id": t["id"], "title": t["title"], "body": t["body"], **todo_evidence.context(t)} for t in existing]}
     out = payload(snow.complete_existing(PROMPT + DEADLINE_POLICY + json.dumps(data), max_tokens=2000))
     tasks = out.get("tasks")
     if not isinstance(tasks, list):
@@ -162,10 +163,12 @@ def extract(message, identity):
         if title:
             due_date = extracted_due_date(task, reference, message["text"])
             deadline = task.get("deadline_evidence")
-            context = body.strip()[:6000] + "\n\nOwnership evidence:\n" + quote
-            if isinstance(deadline, str) and deadline in evidence and deadline != quote:
-                context += "\nDeadline evidence:\n" + deadline
-            items.append({"title": title, "body": context, "due_date": due_date})
+            proof = {'ownership_quote': quote, 'timestamp': message['ts'],
+                     'requester': message['requester'], 'url': source_url(message.get('url'))}
+            if isinstance(deadline, str) and deadline.strip() and deadline in message['text']:
+                proof['deadline_quote'] = deadline
+            items.append({"title": title, "body": body.strip()[:6000], "due_date": due_date,
+                          'evidence': todo_evidence.validate(proof)})
     return items
 
 

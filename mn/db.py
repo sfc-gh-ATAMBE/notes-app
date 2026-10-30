@@ -5,7 +5,7 @@ import time
 import uuid
 from contextlib import contextmanager
 
-from . import config
+from . import config, todo_evidence
 from .deadlines import validate_due_date
 
 DB_PATH = config.DATA_DIR / "meetings.db"
@@ -110,6 +110,7 @@ MIGRATIONS = [
     "alter table todos add column source_task_index integer",
     "alter table todos add column source_requester text",
     "alter table todos add column source_url text",
+    "alter table todos add column evidence_json text",
 ]
 
 
@@ -150,6 +151,7 @@ def init():
     from . import workspace
     with connect() as con:
         workspace.migrate(con)
+        todo_evidence.migrate(con)
     with connect() as con:
         columns = {row['name'] for row in con.execute('pragma table_info(summaries)')}
         if 'revision' not in columns:
@@ -355,10 +357,11 @@ def suggest_slack(message, items):
                 continue
             seen.add(title.casefold())
             con.execute("insert into todos(id,title,body,status,source,source_message_key,source_task_index,"
-                        "source_requester,source_url,position,created_at,updated_at,due_date)"
-                        " values(?,?,?,'suggested','slack',?,?,?,?,?,?,?,?)",
+                        "source_requester,source_url,position,created_at,updated_at,due_date,evidence_json)"
+                        " values(?,?,?,'suggested','slack',?,?,?,?,?,?,?,?,?)",
                         (uuid.uuid4().hex, title, item["body"], message["key"], idx,
-                         message["requester"], message["url"], added, now, now, validate_due_date(item.get("due_date"))))
+                         message["requester"], message["url"], added, now, now, validate_due_date(item.get("due_date")),
+                         todo_evidence.encode(item.get('evidence'))))
             added += 1
         if message.get('user'):
             from . import knowledge
@@ -382,7 +385,7 @@ TODO_STATUSES = ("active", "suggested", "dismissed")
 
 def list_todos(status):
     with connect() as con:
-        return [dict(r) for r in con.execute(
+        return [todo_evidence.decode(r) for r in con.execute(
             "select t.*, m.title as meeting_title from todos t left join meetings m on m.id = t.meeting_id"
             " where t.status=? order by t.position, t.created_at", (status,))]
 
@@ -458,7 +461,7 @@ def todo_snapshot():
     with connect() as con:
         con.execute("begin")
         def rows(status):
-            return [dict(row) for row in con.execute(
+            return [todo_evidence.decode(row) for row in con.execute(
                 "select t.*,m.title as meeting_title,w.name as workstream_name from todos t "
                 "left join meetings m on m.id=t.meeting_id left join workstreams w on w.id=t.workstream_id "
                 "where t.status=? order by t.position,t.created_at", (status,))]
@@ -490,8 +493,9 @@ def suggest_todos(mid, items):
             if title.strip().lower() in seen:
                 continue
             seen.add(title.strip().lower())
-            con.execute("insert into todos(id,title,body,status,meeting_id,position,created_at,updated_at,due_date)"
-                        " values(?,?,?,'suggested',?,?,?,?,?)", (uuid.uuid4().hex, title, body, mid, added, now, now, due_date))
+            con.execute("insert into todos(id,title,body,status,meeting_id,position,created_at,updated_at,due_date,evidence_json)"
+                        " values(?,?,?,'suggested',?,?,?,?,?,?)", (uuid.uuid4().hex, title, body, mid, added, now, now, due_date,
+                        todo_evidence.encode(item.get('evidence')) if isinstance(item, dict) else None))
             added += 1
         inherited = con.execute("select workstream_id from meetings where id=?", (mid,)).fetchone()
         con.execute("update todos set workstream_id=? where meeting_id=? and workstream_id is null and workstream_manual=0", ((inherited[0] if inherited else None) or 'other', mid))

@@ -6,7 +6,7 @@ import threading
 import time
 from datetime import datetime, timezone, timedelta
 
-from . import db, richdoc, snow, workspace
+from . import db, richdoc, snow, todo_evidence, workspace
 
 SETTLE_SECONDS = 30
 MAX_SOURCES = 24
@@ -242,7 +242,7 @@ def snapshot(con, key, now=None):
         state = 'done' if task['done'] else 'in progress' if task['in_progress'] else 'open'
         sources.append({'id': 'todo:' + task['id'], 'workstream_id': task['workstream_id'],
                         'revision': task['updated_at'], 'date': task['updated_at'], 'title': task['title'],
-                        'text': task['body'], 'state': state, 'deadline': task['due_date'],
+                        'text': todo_evidence.inference_text(task), **todo_evidence.context(task), 'state': state, 'deadline': task['due_date'],
                         'meeting_id': task['meeting_id']})
     sources = [source for source in sources if source['text'].strip() or source.get('state')]
     sources.sort(key=lambda item: (item.get('updated_at', item['date']), item['id']), reverse=True)
