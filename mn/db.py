@@ -127,6 +127,18 @@ def connect():
 
 def init():
     config.DATA_DIR.mkdir(parents=True, exist_ok=True)
+    # Back up pre-graph databases once, before any migration transaction starts.
+    if DB_PATH.exists():
+        backup_path = DB_PATH.with_name('meetings.pre-knowledge-v1.db')
+        with sqlite3.connect(DB_PATH) as source:
+            old_database = source.execute("select 1 from sqlite_master where name='meetings'").fetchone()
+            graph_database = source.execute("select 1 from sqlite_master where name='knowledge_jobs'").fetchone()
+            if old_database and not graph_database and not backup_path.exists():
+                temporary = backup_path.with_suffix('.tmp')
+                with sqlite3.connect(temporary) as target:
+                    source.backup(target)
+                temporary.chmod(0o600)
+                temporary.replace(backup_path)
     with connect() as con:
         con.executescript(SCHEMA)
         cols = {r["name"] for r in con.execute("pragma table_info(meetings)")}
@@ -150,6 +162,9 @@ def init():
         from . import meeting_document
         meeting_document.migrate(con)
         overview.backfill(con)
+        from . import knowledge
+        knowledge.migrate(con)
+        knowledge.initialize_local(con)
     DB_PATH.chmod(0o600)
 
 
@@ -345,9 +360,18 @@ def suggest_slack(message, items):
                         (uuid.uuid4().hex, title, item["body"], message["key"], idx,
                          message["requester"], message["url"], added, now, now, validate_due_date(item.get("due_date"))))
             added += 1
+        if message.get('user'):
+            from . import knowledge
+            from datetime import datetime, timezone
+            knowledge.ingest_slack(con, {'id': message['user'], 'name': message['requester'],
+                                        'team_id': message.get('team_id')}, 'slack:' + message['key'],
+                                   datetime.fromtimestamp(float(message['ts']), timezone.utc).date().isoformat())
         from .workspace import classify
         for row in con.execute("select id,title from todos where source_message_key=? and workstream_id is null", (message["key"],)).fetchall():
             con.execute("update todos set workstream_id=? where id=?", (classify(row["title"]), row["id"]))
+        from . import knowledge
+        for row in con.execute('select id from todos where source_message_key=?', (message['key'],)).fetchall():
+            knowledge.queue(con, 'todo:' + row['id'])
         con.execute("insert into slack_receipts values (?,?)", (message["key"], now))
         return added
 
@@ -418,8 +442,15 @@ def save_todos(items, base_version=None):
             current = con.execute("select workstream_id,workstream_manual from todos where id=?", (it["id"],)).fetchone()
             stream_id = it.get("workstream_id") or current["workstream_id"] or classify(it["title"])
             require_stream(con, stream_id)
-            manual = current["workstream_manual"] or stream_id != current["workstream_id"]
+            manual = current['workstream_manual'] or (it.get('workstream_id') is not None and stream_id != current['workstream_id'])
+            if stream_id != current['workstream_id']:
+                from . import overview
+                overview.queue(con, current['workstream_id'] or 'other')
+                overview.queue(con, stream_id)
             con.execute("update todos set workstream_id=?,workstream_manual=? where id=?", (stream_id, int(manual), it["id"]))
+        from . import knowledge
+        for item in items:
+            knowledge.queue(con, 'todo:' + item['id'])
         return _bump_todo_version(con)
 
 
@@ -463,5 +494,8 @@ def suggest_todos(mid, items):
                         " values(?,?,?,'suggested',?,?,?,?,?)", (uuid.uuid4().hex, title, body, mid, added, now, now, due_date))
             added += 1
         inherited = con.execute("select workstream_id from meetings where id=?", (mid,)).fetchone()
-        con.execute("update todos set workstream_id=? where meeting_id=? and workstream_id is null and workstream_manual=0", ((inherited[0] if inherited else None) or "other", mid))
+        con.execute("update todos set workstream_id=? where meeting_id=? and workstream_id is null and workstream_manual=0", ((inherited[0] if inherited else None) or 'other', mid))
+        from . import knowledge
+        for row in con.execute('select id from todos where meeting_id=?', (mid,)).fetchall():
+            knowledge.queue(con, 'todo:' + row['id'])
         return added

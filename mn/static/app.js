@@ -934,6 +934,7 @@ function route() {
       if (block) view.querySelector(`[data-block-id="${CSS.escape(block)}"]`)?.scrollIntoView({ block: 'center' });
     }).catch(alertErr);
   }
+  else if (h === '#/graph') knowledgeGraph().catch(alertErr);
   else if (h === '#/tasks') home('tasks').catch(alertErr);
   else if (h === "#/todos") workspaceHome().catch(alertErr);
   else if (h === "#/upcoming") home("upcoming").catch((e) => (view.textContent = e.message));

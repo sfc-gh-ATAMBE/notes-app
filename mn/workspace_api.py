@@ -65,6 +65,41 @@ class DocumentEdit(Completion):
     body: dict
 
 
+class PersonEdit(Completion):
+    name: str = Field(min_length=1, max_length=200)
+    aliases: list[str] = Field(default_factory=list, max_length=30)
+    identifiers: list[dict[str, str]] = Field(default_factory=list, max_length=10)
+
+
+class ClaimReview(Completion):
+    decision: str
+    fields: dict[str, Any] = Field(default_factory=dict)
+
+
+@router.get('/api/knowledge')
+def knowledge_graph():
+    from . import knowledge
+    return knowledge.snapshot()
+
+
+@router.put('/api/knowledge/people/{key}')
+def knowledge_person(key: str, body: PersonEdit):
+    from . import knowledge
+    return operation(knowledge.edit_person, key, body.base_revision, body.name, body.aliases, body.identifiers)
+
+
+@router.post('/api/knowledge/claims/{key}/review')
+def knowledge_claim(key: str, body: ClaimReview):
+    from . import knowledge
+    return operation(knowledge.review, 'knowledge_claims', key, body.base_revision, body.decision, body.fields)
+
+
+@router.post('/api/knowledge/assignments/{key}/review')
+def knowledge_assignment(key: str, body: ClaimReview):
+    from . import knowledge
+    return operation(knowledge.review, 'knowledge_assignments', key, body.base_revision, body.decision, body.fields)
+
+
 @router.get('/api/meetings/{mid}/document')
 def meeting_document(mid: str):
     return operation(db.get_meeting_document, mid)

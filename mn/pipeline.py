@@ -392,6 +392,11 @@ def worker():
             log.exception("job failed")
         now = time.time()
         try:
+            from . import knowledge
+            knowledge.tick(now)
+        except Exception:
+            log.warning('Knowledge graph analysis failed; retained for retry')
+        try:
             overview.tick(now)
         except Exception:
             log.warning('Workstream overview job failed; retained for retry')

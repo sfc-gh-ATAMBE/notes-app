@@ -158,6 +158,7 @@ def create_page(title, stream_id, body):
         require_stream(con, stream_id)
         con.execute("insert into note_pages(id,title,body_json,workstream_id,created_at,updated_at) values(?,?,?,?,?,?)",
                     (key, title, json.dumps(body), stream_id, now, now))
+        con.execute('update note_pages set workstream_manual=? where id=?', (int(stream_id != 'other'), key))
         return decode(con.execute("select * from note_pages where id=?", (key,)).fetchone())
 
 
@@ -180,6 +181,11 @@ def update_page(key, revision, fields):
             raise Conflict(current)
         if "workstream_id" in fields:
             require_stream(con, fields["workstream_id"])
+            if fields['workstream_id'] != current['workstream_id']:
+                from . import overview
+                overview.queue(con, current['workstream_id'])
+                overview.queue(con, fields['workstream_id'])
+                fields['workstream_manual'] = 1
         fields.update(revision=revision + 1, updated_at=time.time())
         con.execute("update note_pages set " + ",".join(f"{field}=?" for field in fields) + " where id=?", (*fields.values(), key))
         return decode(con.execute("select * from note_pages where id=?", (key,)).fetchone())

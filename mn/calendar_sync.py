@@ -121,6 +121,9 @@ def import_snapshot(raw, stamp=None):
                                "events": events, "insight_events": normalize(raw, include_notices=True)}, indent=1))
     tmp.chmod(0o600)
     os.replace(tmp, SNAPSHOT)
+    with db.connect() as con:
+        from . import knowledge
+        knowledge.ingest_calendar(con, events)
     moved = _sync_meetings(events)
     log.info("calendar snapshot: %d events, %d meeting times updated", len(events), moved)
     return len(events), moved

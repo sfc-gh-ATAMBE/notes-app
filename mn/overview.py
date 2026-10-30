@@ -113,6 +113,8 @@ def finish(kind, key, revision, mid=None):
         if previous and previous['workstream_id'] != stream_id:
             queue(con, previous['workstream_id'])
         queue(con, stream_id)
+        from . import knowledge
+        knowledge.queue(con, ('meeting:' + str(key)) if kind == 'document' else ('meeting:' + mid) if kind == 'note' else source_id)
         return {'queued': True}
 
 
@@ -129,6 +131,8 @@ def meeting_finished(mid):
         targets.update(row[0] for row in con.execute("select distinct workstream_id from overview_sources where id like ? or id=?", (f'note:{mid}:%', 'document:' + mid)))
         for target in targets:
             queue(con, target)
+        from . import knowledge
+        knowledge.queue(con, 'meeting:' + mid)
         return True
 
 

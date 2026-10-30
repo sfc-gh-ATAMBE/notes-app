@@ -1,3 +1,22 @@
+/* Local evidence graph: bounded SVG, full searchable table and scoped review. */
+.graph-filters { display:flex; gap:12px; flex-wrap:wrap; margin:12px 0; }
+.graph-filters label { display:flex; flex-direction:column; gap:4px; }
+.graph-filters input { font:inherit; padding:6px; border:1px solid var(--line); border-radius:6px; }
+.graph-table-wrap, .graph-visual { overflow:auto; max-width:100%; }
+.graph-visual svg { display:block; width:100%; min-width:680px; max-height:600px; }
+.graph-visual line { stroke:var(--line); stroke-width:2; }
+.graph-visual circle { fill:var(--accent); }
+.graph-visual text { fill:var(--fg); font-size:12px; paint-order:stroke; stroke:white; stroke-width:4px; }
+.graph-table { border-collapse:collapse; width:100%; min-width:720px; }
+.graph-table th, .graph-table td { text-align:left; vertical-align:top; padding:10px; border-bottom:1px solid var(--line); overflow-wrap:anywhere; }
+.graph-table td { max-width:340px; white-space:pre-wrap; }
+.graph-table p { margin:6px 0; }
+.graph-review { display:flex; flex-wrap:wrap; gap:4px; margin:6px 0; }
+.graph-review button { padding:3px 8px; font-size:12px; }
+.graph-suggestion { border:1px solid var(--line); border-radius:8px; padding:12px; margin:8px 0; overflow-wrap:anywhere; }
+.graph-suggestion p { white-space:pre-wrap; }
+.graph-suggestion label { display:block; margin:8px 0; }
+.knowledge h2 { margin-top:8px; }
 /* Single-document timing and compact Home/meeting layout. */
 .home-grid { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1fr); gap:16px; align-items:start; }
 .home-grid > * { min-width:0; }

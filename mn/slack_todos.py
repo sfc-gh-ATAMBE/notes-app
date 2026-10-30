@@ -47,7 +47,21 @@ def profile(raw):
         name = match[1].strip() if match else uid
     if not re.fullmatch(r"U[A-Z0-9]+", uid):
         raise ValueError("Invalid Slack identity")
-    return {"id": uid, "name": name}
+    result = {"id": uid, "name": name}
+    if isinstance(user, dict) and user.get('id'):
+        # Only explicit connector fields can bind an email/workspace to this ID.
+        if info.get('email'):
+            result['email'] = info['email']
+        if user.get('team_id') or data.get('team_id'):
+            result['team_id'] = user.get('team_id') or data.get('team_id')
+    else:
+        match = re.search(r'^Email:\s*([^\s]+)\s*$', text, re.M)
+        if match:
+            result['email'] = match[1]
+        match = re.search(r'^(?:Team ID|Workspace ID):\s*(T[A-Z0-9]+)\s*$', text, re.M)
+        if match:
+            result['team_id'] = match[1]
+    return result
 
 
 def source_url(value):
@@ -172,6 +186,9 @@ def poll(now=None):
             raise RuntimeError("Required read-only Slack tools unavailable")
         identity = profile(session.call("slack_read_user_profile", {}))
         uid = identity["id"]
+        with db.connect() as con:
+            from . import knowledge
+            knowledge.ingest_slack(con, identity, 'slack-profile:' + (identity.get('team_id') or 'unknown'))
         added = 0
         for stream in STREAMS:
             key = uid + ":" + stream
@@ -199,6 +216,7 @@ def poll(now=None):
                 reply = stream == "reply" and uid in message["context"]
                 if not message["dm"] and not mention and not reply:
                     continue
+                message['team_id'] = identity.get('team_id')
                 added += db.suggest_slack(message, extract(message, identity))
             window.update(cursor=cursor, complete=cursor is None)
             db.save_slack_state(key, window)
