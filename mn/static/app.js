@@ -173,7 +173,7 @@ todo.el.innerHTML = `
   <div class="slack-status muted"></div>
   <div class="sugg"></div>
   <div class="items"></div>
-  <button class="todo-add linkish">+ Add item</button>`;
+  <a class="todo-see-more" href="#/tasks">See more</a><button class="todo-add linkish">+ Add item</button>`;
 
 function todoStatus() {
   const st = $(".todo-status", todo.el), btn = $(".todo-save", todo.el);
@@ -286,18 +286,22 @@ function todoRenderItems(focusId, focusEnd = true) {
       <input type="checkbox" class="chk" aria-label="${t.done ? 'Restore' : 'Complete'} TODO: ${esc(t.title)}" ${t.done ? "checked" : ""}>
       <input class="tt" placeholder="To do…" aria-label="TODO title">
       ${t.done ? "<span></span><span></span>" : `<button class="prog${t.in_progress ? " on" : ""}" title="${t.in_progress ? "Mark not started" : "Mark in progress"}">${t.in_progress ? "In progress" : "Start"}</button>
-      <button class="snz" title="${snz ? "Bring back now" : "Hide for one week"}">${snz ? `Until ${esc(until)} ×` : "Snooze 1w"}</button>`}
+      ${preview ? '' : `<button class="snz" title="${snz ? 'Bring back now' : 'Hide for one week'}">${snz ? `Until ${esc(until)} ×` : 'Snooze 1w'}</button>`}`}
       <button class="del" title="Delete" aria-label="Delete TODO">×</button>
       <span class="due-label muted">${esc(streamLabel(t.workstream_id))}${t.due_date ? ` · <span class="${!t.done && t.due_date < localDateString() ? 'err' : ''}">${esc(deadlineLabel(t.due_date))}</span>` : ''}</span>
       <div class="tb${todo.open.has(t.id) ? "" : " hidden"}">${slackProvenance(t)}<label>Workstream <select class="task-workstream">${streamOptions(t.workstream_id || 'other')}</select></label><div class="deadline-editor"><label>Deadline <input type="date" class="due-date" value="${esc(t.due_date || "")}"></label><button class="due-clear linkish" ${t.due_date ? "" : "disabled"}>Clear deadline</button></div><textarea class="body" placeholder="Details, links, sub-steps…"></textarea></div>
     </div>`;
   };
   const scoped = todo.items.filter(taskInScope);
-  const shown = urgencyOrder(scoped.filter((t) => !t.done && !isSnoozed(t))), snoozed = scoped.filter(isSnoozed);
+  const preview = view.dataset.tab === 'home';
+  todo.el.classList.toggle('todo-preview', preview);
+  todo.el.querySelector('.slack-status').hidden = view.dataset.tab === 'home';
+  $('.todo-see-more', todo.el).hidden = !preview;
+  const shown = urgencyOrder(scoped.filter((t) => !t.done && !isSnoozed(t))).slice(0, preview ? 3 : Infinity), snoozed = preview ? [] : scoped.filter(isSnoozed);
   const completed = scoped.filter((t) => t.done).sort((a, b) => (b.done_at || 0) - (a.done_at || 0));
   const wasOpen = $("details.snoozed", box)?.open;
   $('.todo-archive', todo.el).href = workspaceUI.key ? `#/w/${encodeURIComponent(workspaceUI.key)}/archive` : '#/archive';
-  $('.todo-add', todo.el).hidden = !!workspaceUI.archive;
+  $('.todo-add', todo.el).hidden = !!workspaceUI.archive || preview;
   box.innerHTML = workspaceUI.archive
     ? (completed.map(t => row(t).replace('<span></span><span></span>', `<span></span><span class="muted done-when">${t.done_at ? esc(fmtDate(t.done_at)) : ''}</span>`)).join('') || '<p class="muted">No completed TODOs.</p>')
     : (shown.map(row).join("") || `<div class="muted empty">Nothing here yet. Click “Add item” or save a suggestion.</div>`)
@@ -350,7 +354,7 @@ function slackProvenance(t) {
 
 function todoRenderSuggested() {
   const box = $(".sugg", todo.el);
-  box.innerHTML = !workspaceUI.archive && todo.suggested.filter(taskInScope).length ? `<div class="muted">Suggested for review (meetings and Slack):</div>` + todo.suggested.filter(taskInScope).map((t) => `
+  box.innerHTML = !workspaceUI.archive && view.dataset.tab !== 'home' && todo.suggested.filter(taskInScope).length ? `<div class="muted">Suggested for review (meetings and Slack):</div>` + todo.suggested.filter(taskInScope).map((t) => `
     <div class="sugg-item" data-id="${esc(t.id)}">
       <div><div>${esc(t.title)}</div>${t.due_date ? `<div class="muted">${esc(deadlineLabel(t.due_date))}</div>` : ""}<div class="muted">${esc(t.body)}${t.meeting_id ? ` · <a href="#/m/${esc(t.meeting_id)}">open meeting</a>` : ""}</div>${slackProvenance(t)}</div>
       <div class="actions"><button class="primary s-accept">Save</button><button class="s-dismiss">Dismiss</button></div>
@@ -519,12 +523,15 @@ const noteItems = (notes) => notes.map((n) => `<li><span class="ts" data-ts="${f
 
 // Another tab changed something: refresh just that part, never the box you're typing in.
 if (tabs) tabs.onmessage = async ({ data: msg }) => {
-  if (msg?.type === "todos") return todoRefresh();
-  if (msg?.type === "notes" && [`#/m/${msg.mid}`, `#/m/${encodeURIComponent(msg.mid)}`].includes(location.hash)) {
-    const ul = $("ul.notes");
-    const d = ul && await api(`/api/meetings/${encodeURIComponent(msg.mid)}`).catch(() => null);
-    if (d && document.body.contains(ul)) renderMeetingNotes(d.notes);
+  if (msg?.type === 'document' && location.hash === `#/m/${encodeURIComponent(msg.mid)}`) {
+    const controller = workspaceUI.meetingDocument;
+    if (!controller || controller.session.dirty || controller.session.saving) return;
+    const latest = await api(`/api/meetings/${encodeURIComponent(msg.mid)}/document`).catch(() => null);
+    if (!latest || controller !== workspaceUI.meetingDocument || controller.session.dirty || controller.session.saving) return;
+    controller.session.remote = latest; controller.session.document = structuredClone(latest);
+    controller.editor.commands.setContent(latest.body, { emitUpdate: false }); controller.session.changed(); return;
   }
+  if (msg?.type === "todos") return todoRefresh();
 };
 // A tab that was in the background (or asleep) may have missed messages: catch up when shown.
 document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") todoRefresh(); });
@@ -553,17 +560,19 @@ async function home(tab = "home") {
   if (todo.loaded) todoRenderKeepFocus();
   if (!workspaceUI.streams.length) await loadStreams();
   document.querySelectorAll("#tabs a").forEach((a) => a.classList.toggle("active", a.dataset.tab === tab));
-  const wantTodo = tab !== "upcoming", full = tab === "todos";
+  const wantTodo = tab !== "upcoming", full = tab === "tasks";
   if (view.dataset.tab !== tab || !view.querySelector("#homeRest") || (wantTodo && !view.contains(todo.el))) {
     view.dataset.tab = tab;
-    view.innerHTML = '<div id="calendarInsights"></div><div id="homeRest"></div>';
-    if (wantTodo) $("#calendarInsights").after(todo.el);  // kept across refreshes so typing is never interrupted
+    view.classList.toggle('task-page', full);
+    view.innerHTML = '<div class="home-grid"><div id="homeTasks"></div><aside id="homeRest"></aside></div><div id="calendarInsights"></div>';
+    if (wantTodo) $('#homeTasks').append(todo.el);
   }
   if (todo.full !== full) { todo.full = full; if (todo.loaded) todoRenderKeepFocus(); }
+  if (todo.loaded) { todoRenderItems(); todoRenderSuggested(); }
   if (wantTodo) todoLoad().catch(() => {});
   const [s, insights] = await Promise.all([api("/api/state"), api("/api/calendar/insights").catch(() => null)]);
   if (view.dataset.tab !== tab || !$("#calendarInsights")) return;
-  $("#calendarInsights").innerHTML = tab === "todos" ? "" : calendarInsightsHtml(insights);
+  $("#calendarInsights").innerHTML = full ? '' : `<details class="compact-insights"><summary>Calendar insights</summary>${calendarInsightsHtml(insights)}</details>`;
   $("#recBadge").classList.toggle("hidden", !s.recording);
   const up = s.upcoming.map((e) => {
     const cls = startCls(e.start_ts);
@@ -586,12 +595,13 @@ async function home(tab = "home") {
   const pastHtml = `<h2>Meetings &amp; notes</h2>
     <div class="list">${past || `<div class="muted">No meetings yet.</div>`}</div>`;
   $("#homeRest").innerHTML = `
+    ${full ? '' : upHtml}
     ${s.recording ? `<div class="card row"><span class="rec">● Recording in progress</span><a href="#/m/${esc(s.recording)}">Open notes →</a></div>` : ""}
-    <div class="card row">
+    <div class="card row" ${full ? 'hidden' : ''}>
       <input id="adhoc" class="text" placeholder="Meeting title (optional — generated from the discussion if blank)">
       <button id="adhocBtn" class="primary">${s.recording ? "Stop current &amp; record new" : "Record now"}</button>
     </div>
-    ${tab === "todos" ? pastHtml : upHtml}`;
+    `;
   $("#adhocBtn").onclick = async () => {
     const { id } = await api("/api/meetings", { method: "POST", body: { title: $("#adhoc").value } }).catch(alertErr);
     if (id) location.hash = `#/m/${id}`;
@@ -671,10 +681,11 @@ async function loadPrep(mid, poll = 0, startTs = 0) {
 async function renderNotesThenJoin(mid, token) {
   clearTimeout(timer);
   await meeting(mid);
+  const joinedHash = location.hash;
   if (!token) return;
   const note = $("#note");
   await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-  if (location.hash !== `#/m/${encodeURIComponent(mid)}` || !note || $("#note") !== note
+  if (location.hash !== joinedHash || !note || $("#note") !== note
       || !note.isConnected || document.visibilityState !== "visible") {
     throw new Error("Notes are no longer ready; meeting was not joined.");
   }
@@ -741,23 +752,21 @@ async function meeting(mid) {
   view.innerHTML = `
     <div class="row">
       <div><h2 style="margin:0">${esc(m.title)}</h2>
-        <div class="muted">${esc(fmtDate(m.rec_started_at || m.start_ts))} · ${esc(m.attendees || "")}</div></div>
+        <div class="muted meeting-metadata"><span>${esc(fmtDate(m.rec_started_at || m.start_ts))} · ${esc(m.attendees || '')}</span><details><summary>See all</summary><div>${esc(m.attendees || 'No attendees')}</div></details></div></div>
       <div>
         <span class="pill ${esc(m.status)}">${esc(m.status)}</span>
-        ${d.recording ? `<span class="rec" id="clock">● ${fmtTs(elapsed)}</span> <span class="muted" id="silence"></span> <button class="danger" id="stop">Stop &amp; summarize</button>`
+        ${d.recording ? `<span class="rec" id="clock">● ${fmtTs(elapsed)}</span> <span class="muted" id="silence"></span> <button class="danger stop-icon" id="stop" title="Stop and summarize" aria-label="Stop and summarize"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="1"/></svg></button>`
           : m.status === "scheduled" ? `${d.recorder.meeting_id ? `<span class="muted">Stops the current recording →</span> ` : ""}<button id="start" class="${d.join_url ? "" : startCls(m.start_ts)}">Take notes</button>${d.join_url ? ` <button class="${startCls(m.start_ts)}" id="startJoin">Join &amp; take notes</button>` : ""}` : ""}
       </div>
     </div>
     <div id="meetingAssignment"></div>
     ${m.status === "processing" ? progressBar(m) : ""}
     ${m.error ? `<div class="card err">${esc(m.error)}</div>` : ""}
+    ${m.cal_uid ? `<div class="card compact-background" id="prepCard"><div class="row"><strong>Background</strong><span class="muted" id="prepStatus">…</span></div><details open><summary>Background details</summary><div id="prepBody"></div></details></div>` : ''}
     <div class="grid" style="margin-top:16px">
       <div>
-        ${m.cal_uid ? `<div class="card" id="prepCard"><div class="row"><strong>Background</strong><span class="muted" id="prepStatus">…</span></div><div id="prepBody"></div></div>` : ""}
         <div class="card">
-          <div class="row"><strong>My notes</strong><span class="muted">timestamped to the recording</span></div>
-          <ul class="notes">${noteItems(d.notes)}</ul>
-          <p class="muted">Autosaved timestamped note. Cmd/Ctrl+Enter finishes this note and starts another.</p>
+          <div class="row"><strong>My notes</strong><span class="muted">Line timing records authoring, not spoken evidence</span></div>
           <div id="note" tabindex="0"></div>
         </div>
         ${sources.length ? `<div class="card">
@@ -767,7 +776,7 @@ async function meeting(mid) {
           <strong>Ask this meeting</strong>
           <div class="row" style="margin-top:8px"><input id="question" class="text" placeholder="e.g. What did we decide about the budget?"><button id="askBtn">Ask</button></div>
           <div class="answer md" id="answer"></div></div>` : ""}
-        <div class="card muted">Files: ${esc(d.folder)}
+        <div class="card muted">
           <details class="meeting-actions"><summary aria-label="More meeting actions">…</summary><div>${m.status !== "recording" && m.status !== "scheduled" ? `${d.audio_available && m.status !== "processing" ? `<button id="reprocess">Re-transcribe</button> ` : `<span>${m.audio_deleted_at ? "Audio expired; transcript and notes are preserved." : "Audio unavailable or processing."}</span> `}<button id="zoom">Check Zoom transcript</button>` : ""}</div></details></div>
       </div>
       <details class="card transcript" id="transcript" ${transcriptOpen ? 'open' : ''}>
@@ -825,10 +834,15 @@ async function meeting(mid) {
   act("#stop", "stop"); act("#reprocess", "reprocess"); act("#zoom", "zoom");
   if (m.cal_uid) loadPrep(mid, 0, m.start_ts);
 
+  workspaceUI.meetingTiming = { recording: d.recording, startedAt: m.rec_started_at };
   if (persistentNote) {
     $('#note').replaceWith(persistentNote);
     meetingAssignment(mid, d);
-    renderMeetingNotes(d.notes);
+    const controller = workspaceUI.meetingDocument;
+    if (controller && d.document && !controller.session.dirty && !controller.session.saving && d.document.revision !== controller.session.remote.revision) {
+      controller.session.remote = d.document; controller.session.document = structuredClone(d.document);
+      controller.editor.commands.setContent(d.document.body, { emitUpdate: false });
+    }
   } else {
     disposeEditors();
     await meetingEditors(mid, d);
@@ -883,7 +897,7 @@ view.addEventListener("click", (e) => {
 async function search(q) {
   const rows = await api(`/api/search?q=${encodeURIComponent(q)}`);
   view.innerHTML = `<h2>Results for “${esc(q)}”</h2>` + (rows.map((r) => `
-    <a href="#/m/${esc(r.meeting_id)}" style="color:inherit;text-decoration:none"><div class="card">
+    <a href="#/m/${esc(r.meeting_id)}${r.kind === 'document' && r.ref ? '?block=' + encodeURIComponent(r.ref) : ''}" style="color:inherit;text-decoration:none"><div class="card">
       <div class="row"><strong>${esc(r.title)}</strong><span class="muted">${esc(fmtDate(r.rec_started_at || r.start_ts))} · ${esc(r.kind)}${r.ref && r.kind !== "summary" ? " @ " + fmtTs(+r.ref) : ""}</span></div>
       <div>${r.speaker ? `<strong>${esc(r.speaker)}:</strong> ` : ""}${esc(r.snippet).replace(/\[(.+?)\]/g, "<mark>$1</mark>")}</div>
     </div></a>`).join("") || `<div class="muted">No matches.</div>`);
@@ -896,12 +910,14 @@ function route() {
   if (liveES) { liveES.close(); liveES = null; }
   const h = location.hash;
   let m;
-  if ((m = h.match(/^#\/m\/([^?]+)(?:\?join=([A-Za-z0-9_-]+))?$/))) {
+  if ((m = h.match(/^#\/m\/([^?]+)(?:\?(?:join=([A-Za-z0-9_-]+)|block=([A-Za-z0-9-]+)))?$/))) {
     const mid = decodeURIComponent(m[1]), token = m[2];
     // Remove the one-shot token before any refresh; only this navigation may consume it.
     if (token) history.replaceState(null, "", `#/m/${encodeURIComponent(mid)}`);
     renderedHash = location.hash;
-    renderNotesThenJoin(mid, token).catch(alertErr);
+    renderNotesThenJoin(mid, token).then(() => {
+      if (m[3]) view.querySelector(`[data-block-id="${CSS.escape(m[3])}"]`)?.scrollIntoView({ block: 'center' });
+    }).catch(alertErr);
   }
   else if ((m = h.match(/^#\/search\/(.+)$/))) search(decodeURIComponent(m[1])).catch((e) => (view.textContent = e.message));
   else if ((m = h.match(/^#\/w\/([^/]+)\/archive$/))) workspaceHome(decodeURIComponent(m[1]), true).catch(alertErr);
@@ -912,8 +928,13 @@ function route() {
     const mid = decodeURIComponent(m[1]), nid = m[2];
     history.replaceState(null, '', `#/m/${encodeURIComponent(mid)}`);
     renderedHash = location.hash;
-    meeting(mid).then(() => $(`[data-note-key="${CSS.escape(mid + ':' + nid)}"] button`)?.click()).catch(alertErr);
+    meeting(mid).then(async () => {
+      const note = await api(`/api/meetings/${encodeURIComponent(mid)}/notes/${nid}`);
+      const block = note.block_ids?.[0];
+      if (block) view.querySelector(`[data-block-id="${CSS.escape(block)}"]`)?.scrollIntoView({ block: 'center' });
+    }).catch(alertErr);
   }
+  else if (h === '#/tasks') home('tasks').catch(alertErr);
   else if (h === "#/todos") workspaceHome().catch(alertErr);
   else if (h === "#/upcoming") home("upcoming").catch((e) => (view.textContent = e.message));
   else home().catch((e) => (view.textContent = e.message));

@@ -229,71 +229,26 @@ function meetingAssignment(mid, data) {
 async function meetingEditors(mid, data) {
   await loadStreams();
   meetingAssignment(mid, data);
-  renderMeetingNotes(data.notes);
-  let created = null;
-  const target = localStorage.getItem(`composer-target:${mid}`);
-  if (target) {
-    try { created = await api(`/api/meetings/${encodeURIComponent(mid)}/notes/${encodeURIComponent(target)}`); }
-    catch { /* retain local draft even if its target was removed */ }
-  }
-  const localKey = `composer:${mid}`;
-  const legacyDraft = sessionStorage.getItem('draft:' + mid);
-  const initial = created || { body: legacyDraft ? { type: 'doc', content: [{ type: 'paragraph', content: [{ type: 'text', text: legacyDraft }] }] } : MNEditor.empty(), revision: 0 };
-  const composer = bindEditor($('#note'), { key: localKey, document: initial,
+  const endpoint = `/api/meetings/${encodeURIComponent(mid)}/document`;
+  const saved = data.document || await api(endpoint);
+  const recovered = MNEditor.recoverMeetingDrafts(mid, saved);
+  let recoveryPending = false;
+  const controller = bindEditor($('#note'), { key: `meeting-document:${mid}`, document: saved,
+    meeting: true, label: 'Meeting notes document', timingContext: () => workspaceUI.meetingTiming || { recording: false },
     save: async (value, revision) => {
-      if (!created && !value.body.content.some(node => node.content?.length)) return { ...value, revision };
-      if (!created) {
-        created = await api(`/api/meetings/${encodeURIComponent(mid)}/notes`, { method: 'POST', body: { body: value.body } });
-        localStorage.setItem(`composer-target:${mid}`, String(created.id));
-      } else created = await api(`/api/meetings/${encodeURIComponent(mid)}/notes/${created.id}`, { method: 'PUT', body: { base_revision: revision, body: value.body, workstream_id: value.workstream_id !== undefined ? value.workstream_id : created.workstream_id } });
-      const latest = await api(`/api/meetings/${encodeURIComponent(mid)}`); renderMeetingNotes(latest.notes); announce({ type: 'notes', mid });
-      return { ...created, revision: created.revision };
+      const result = await api(endpoint, { method: 'PUT', body: { base_revision: revision, body: value.body } });
+      if (recoveryPending) { recovered.acknowledge(); recoveryPending = false; }
+      announce({ type: 'document', mid }); return result;
     },
-    onFinish: value => created ? api(`/api/meetings/${encodeURIComponent(mid)}/notes/${created.id}/finish`, { method: 'POST', body: { base_revision: value.revision } }) : Promise.resolve(),
-    onSubmit: async (session, editor) => {
-      if (!await session.finish()) return;
-      created = null; localStorage.removeItem(`composer-target:${mid}`); sessionStorage.removeItem('draft:' + mid);
-      session.remote = { body: MNEditor.empty(), revision: 0 }; session.document = structuredClone(session.remote);
-      editor.commands.setContent(MNEditor.empty(), { emitUpdate: false }); session.changed();
-      const latest = await api(`/api/meetings/${encodeURIComponent(mid)}`); renderMeetingNotes(latest.notes);
-    } });
-  if (legacyDraft && !created) composer.session.edit({ body: initial.body });
-  $('#note').focus = () => composer.editor.commands.focus();
-}
-function renderMeetingNotes(notes) {
-  const list = $('ul.notes'); if (!list) return;
-  list.replaceChildren();
-  for (const note of notes) {
-    if (localStorage.getItem(`composer-target:${note.meeting_id}`) === String(note.id)) continue;
-    const row = document.createElement('li');
-    const timestamp = document.createElement('span'); timestamp.className = 'ts'; timestamp.dataset.ts = fmtTs(note.offset_s); timestamp.textContent = fmtTs(note.offset_s);
-    const key = `${note.meeting_id}:${note.id}`;
-    row.dataset.noteKey = key;
-    const edit = document.createElement('button'); edit.className = 'linkish'; edit.textContent = 'Edit note'; edit.setAttribute('aria-label', `Edit note at ${fmtTs(note.offset_s)}`);
-    const label = document.createElement('span'); label.className = 'muted';
-    label.textContent = note.workstream_id ? ' · ' + streamLabel(note.effective_workstream_id) + ' (override)' : '';
-    const content = document.createElement('div'); content.className = 'timestamp-note-content';
-    const existing = workspaceUI.noteEditors.get(key);
-    content.append(existing ? existing.element : MNEditor.render(note.body));
-    if (existing) edit.textContent = 'Done editing';
-    row.append(timestamp, edit, label, content); list.append(row);
-    edit.onclick = async () => {
-      const current = workspaceUI.noteEditors.get(key);
-      if (current) {
-        if (!await current.controller.session.finish()) return;
-        const saved = current.controller.session.document; current.controller.destroy(); workspaceUI.noteEditors.delete(key);
-        workspaceUI.editors = workspaceUI.editors.filter(controller => controller !== current.controller);
-        Object.assign(note, saved); content.replaceChildren(MNEditor.render(saved.body)); edit.textContent = 'Edit note'; return;
-      }
-      try {
-        const endpoint = `/api/meetings/${encodeURIComponent(note.meeting_id)}/notes/${note.id}`;
-        const saved = await api(endpoint); if (!row.isConnected) return;
-        const element = document.createElement('div'); content.replaceChildren(element);
-        const controller = bindEditor(element, { key: `note:${key}`, document: saved,
-          onFinish: value => api(endpoint + '/finish', { method: 'POST', body: { base_revision: value.revision } }),
-          save: (value, revision) => api(endpoint, { method: 'PUT', body: { base_revision: revision, body: value.body, workstream_id: value.workstream_id ?? null } }) });
-        workspaceUI.noteEditors.set(key, { element, controller }); edit.textContent = 'Done editing';
-      } catch (error) { alertErr(error); }
-    };
+    onFinish: value => api(endpoint + '/finish', { method: 'POST', body: { base_revision: value.revision } }),
+  });
+  workspaceUI.meetingDocument = controller;
+  recoveryPending = !!controller.session.document.recoveredLegacy;
+  if (recovered.changed && !controller.session.recovered) {
+    recoveryPending = true;
+    controller.editor.commands.setContent(recovered.body);
+    controller.session.edit({ recoveredLegacy: true });
   }
+  $('#note').onkeydown = event => { if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') { event.preventDefault(); controller.session.finish(); } };
+  $('#note').focus = () => controller.editor.commands.focus();
 }

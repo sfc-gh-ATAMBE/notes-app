@@ -147,6 +147,8 @@ def init():
     from . import overview
     with connect() as con:
         con.execute('begin immediate')
+        from . import meeting_document
+        meeting_document.migrate(con)
         overview.backfill(con)
     DB_PATH.chmod(0o600)
 
@@ -206,16 +208,23 @@ def list_meetings(limit=200):
 
 
 def add_note(mid, text, offset_s):
-    with connect() as con:
-        cur = con.execute("insert into notes(meeting_id,offset_s,text,created_at) values(?,?,?,?)",
-                          (mid, offset_s, text, time.time()))
-        return cur.lastrowid
+    from . import meeting_document
+    return meeting_document.add(mid, text, offset_s)
 
 
 def get_notes(mid):
-    from .workspace import decode
+    from . import meeting_document
+    return meeting_document.notes(mid)
+
+
+def get_meeting_document(mid):
+    from . import meeting_document
+    return meeting_document.read(mid)
+
+
+def get_legacy_notes(mid):
     with connect() as con:
-        return [decode(r) for r in con.execute("select n.*,coalesce(n.workstream_id,m.workstream_id,'other') as effective_workstream_id from notes n join meetings m on m.id=n.meeting_id where n.meeting_id=? order by n.offset_s,n.id", (mid,))]
+        return [dict(row) for row in con.execute('select * from notes where meeting_id=? order by offset_s,id', (mid,))]
 
 
 def replace_segments(mid, source, segs):
@@ -271,9 +280,12 @@ def reindex(mid):
         for s in con.execute("select * from segments where meeting_id=?", (mid,)):
             con.execute("insert into search_fts(meeting_id,kind,ref,speaker,text) values(?,?,?,?,?)",
                         (mid, "segment:" + s["source"], str(s["start_s"]), s["speaker"], s["text"]))
-        for n in con.execute("select * from notes where meeting_id=?", (mid,)):
+        from . import meeting_document, richdoc
+        document = meeting_document.ensure(con, mid)
+        for node in meeting_document.blocks(document['body']):
             con.execute("insert into search_fts(meeting_id,kind,ref,speaker,text) values(?,?,?,?,?)",
-                        (mid, "note", str(n["offset_s"]), "note", n["text"]))
+                        (mid, 'document', node.get('attrs', {}).get('blockId', ''), 'note',
+                         richdoc.to_markdown({'type': 'doc', 'content': [node]}, plain=True)))
         for s in con.execute("select * from summaries where meeting_id=?", (mid,)):
             con.execute("insert into search_fts(meeting_id,kind,ref,speaker,text) values(?,?,?,?,?)",
                         (mid, "summary:" + s["source"], "", "", s["markdown"]))

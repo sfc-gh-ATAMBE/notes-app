@@ -61,6 +61,32 @@ class Completion(StrictBody):
     base_revision: int = Field(ge=0)
 
 
+class DocumentEdit(Completion):
+    body: dict
+
+
+@router.get('/api/meetings/{mid}/document')
+def meeting_document(mid: str):
+    return operation(db.get_meeting_document, mid)
+
+
+@router.put('/api/meetings/{mid}/document')
+def edit_meeting_document(mid: str, body: DocumentEdit):
+    from . import meeting_document, summarize
+    def update():
+        result = meeting_document.update(mid, body.base_revision, body.body)
+        db.reindex(mid)
+        summarize.export_markdown(mid)
+        return result
+    return operation(update)
+
+
+@router.post('/api/meetings/{mid}/document/finish')
+def finish_meeting_document(mid: str, body: Completion):
+    from . import overview
+    return operation(overview.finish, 'document', mid, body.base_revision)
+
+
 @router.post('/api/note-pages/{key}/finish')
 def finish_page(key: str, body: Completion):
     from . import overview

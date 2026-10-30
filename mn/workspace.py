@@ -186,7 +186,8 @@ def update_page(key, revision, fields):
 
 
 def note_row(con, mid, nid):
-    return decode(con.execute("select n.*,coalesce(n.workstream_id,m.workstream_id,'other') as effective_workstream_id from notes n join meetings m on m.id=n.meeting_id where n.id=? and n.meeting_id=?", (nid, mid)).fetchone())
+    from . import meeting_document
+    return meeting_document.alias(con, mid, nid)
 
 
 def read_note(mid, nid):
@@ -195,17 +196,8 @@ def read_note(mid, nid):
 
 
 def update_note(mid, nid, revision, body, stream_id):
-    richdoc.validate(body)
-    with db.connect() as con:
-        con.execute("begin immediate")
-        current = note_row(con, mid, nid)
-        if current["revision"] != revision:
-            raise Conflict(current)
-        if stream_id is not None:
-            require_stream(con, stream_id)
-        con.execute("update notes set text=?,body_json=?,revision=revision+1,updated_at=?,workstream_id=? where id=? and meeting_id=?",
-                    (richdoc.to_markdown(body), json.dumps(body), time.time(), stream_id, nid, mid))
-        return note_row(con, mid, nid)
+    from . import meeting_document
+    return meeting_document.edit_alias(mid, nid, revision, body, stream_id)
 
 
 def assign_meeting(mid, revision, stream_id):
@@ -220,7 +212,8 @@ def assign_meeting(mid, revision, stream_id):
             overview.queue(con, current['workstream_id'] or 'other')
             overview.queue(con, stream_id)
         con.execute("update meetings set workstream_id=?,workstream_manual=1,revision=revision+1 where id=?", (stream_id, mid))
-        con.execute("update overview_sources set workstream_id=? where id in (select 'note:' || meeting_id || ':' || id from notes where meeting_id=? and workstream_id is null)", (stream_id, mid))
+        con.execute("update overview_sources set workstream_id=? where id in (select 'note:' || meeting_id || ':' || id from meeting_note_aliases where meeting_id=? and workstream_id is null)", (stream_id, mid))
+        con.execute("update overview_sources set workstream_id=? where id=?", (stream_id, 'document:' + mid))
         changed = con.execute("update todos set workstream_id=? where meeting_id=? and workstream_manual=0", (stream_id, mid)).rowcount
         if changed:
             db._bump_todo_version(con)
@@ -235,7 +228,12 @@ def contents(stream_id):
         stream = decode(con.execute("select * from workstreams where id=?", (stream_id,)).fetchone())
         pages = [decode(row) for row in con.execute(f"select p.*,w.name as workstream_name from note_pages p join workstreams w on w.id=p.workstream_id where p.workstream_id in ({marks}) order by pinned desc,pin_order,updated_at desc", ids)]
         meetings = [dict(row) for row in con.execute(f"select m.*,w.name as workstream_name from meetings m join workstreams w on w.id=m.workstream_id where m.workstream_id in ({marks}) order by coalesce(m.rec_started_at,m.start_ts,m.created_at) desc", ids)]
-        notes = [decode(row) for row in con.execute(f"select n.*,m.title as meeting_title,coalesce(n.workstream_id,m.workstream_id,'other') as effective_workstream_id,w.name as workstream_name from notes n join meetings m on m.id=n.meeting_id join workstreams w on w.id=coalesce(n.workstream_id,m.workstream_id,'other') where w.id in ({marks}) order by n.created_at desc", ids)]
+        from . import meeting_document
+        notes = []
+        for row in con.execute('select id,meeting_id from meeting_note_aliases order by created_at desc').fetchall():
+            note = meeting_document.alias(con, row['meeting_id'], row['id'])
+            if note['effective_workstream_id'] in ids:
+                notes.append(note)
         return {"workstream": stream, "descendant_ids": ids, "pages": pages, "meetings": meetings, "notes": notes}
 
 

@@ -1,6 +1,8 @@
 """Bounded, versioned Tiptap documents; never store or render arbitrary HTML."""
 import json
 import re
+import math
+import uuid
 from urllib.parse import urlsplit
 
 MAX_BYTES = 200_000
@@ -33,6 +35,7 @@ def validate(document):
     if len(encoded.encode()) > MAX_BYTES:
         raise ValueError("Rich document exceeds 200 KB")
     count = 0
+    block_ids = set()
 
     def visit(node, parent=None, depth=0):
         nonlocal count
@@ -48,6 +51,36 @@ def validate(document):
         if not isinstance(attrs, dict):
             raise ValueError("Invalid node attributes")
         allowed = {"heading": {"level"}, "orderedList": {"start"}, "taskItem": {"checked"}, "codeBlock": {"language"}}.get(kind, set())
+        if kind in {'paragraph', 'heading', 'codeBlock'}:
+            allowed |= {'blockId', 'timing', 'provenance'}
+            block_id = attrs.get('blockId')
+            if block_id is not None:
+                try:
+                    if not isinstance(block_id, str) or str(uuid.UUID(block_id)) != block_id or block_id in block_ids:
+                        raise ValueError('Invalid or duplicate block ID')
+                except (ValueError, AttributeError) as exc:
+                    raise ValueError('Invalid or duplicate block ID') from exc
+                block_ids.add(block_id)
+            timings = [attrs['timing']] if attrs.get('timing') is not None else []
+            provenance = attrs.get('provenance') or []
+            if not isinstance(provenance, list) or len(provenance) > 100:
+                raise ValueError('Invalid block provenance')
+            timings += provenance
+            for timing in timings:
+                if not block_id or not isinstance(timing, dict) or set(timing) - {'kind', 'authoredAt', 'offset', 'legacyNoteId', 'workstreamId'}:
+                    raise ValueError('Invalid timing metadata')
+                if timing.get('kind') not in {'recording', 'authored', 'legacy'}:
+                    raise ValueError('Invalid timing kind')
+                for field in ('authoredAt', 'offset'):
+                    value = timing.get(field)
+                    if value is not None and (type(value) not in (int, float) or not math.isfinite(value) or not 0 <= value <= 1e12):
+                        raise ValueError('Invalid timing number')
+                if timing.get('authoredAt') is None or timing['kind'] == 'recording' and timing.get('offset') is None:
+                    raise ValueError('Missing timing metadata')
+                if 'legacyNoteId' in timing and (timing['kind'] != 'legacy' or type(timing['legacyNoteId']) is not int or timing['legacyNoteId'] < 1):
+                    raise ValueError('Invalid legacy identity')
+                if timing.get('workstreamId') is not None and (not isinstance(timing['workstreamId'], str) or len(timing['workstreamId']) > 200):
+                    raise ValueError('Invalid timing workstream')
         if set(attrs) - allowed:
             raise ValueError("Unsupported node attributes")
         if kind == "heading" and (type(attrs.get("level")) is not int or attrs["level"] not in (1, 2, 3)):
@@ -161,10 +194,18 @@ def from_markdown(text):
     return {"type": "doc", "content": blocks or [{"type": "paragraph"}]}
 
 
-def to_markdown(document, plain=False):
+def to_markdown(document, plain=False, annotations=False):
     validate(document)
 
     def render(node):
+        rendered = render_node(node)
+        attrs = node.get('attrs', {})
+        if annotations and node['type'] in {'paragraph', 'heading', 'codeBlock'} and attrs.get('timing'):
+            metadata = json.dumps({field: attrs[field] for field in ('blockId', 'timing', 'provenance') if attrs.get(field) is not None}, ensure_ascii=True).replace('--', '\\u002d\\u002d')
+            return rendered + '\n<!-- meeting-block ' + metadata + ' -->'
+        return rendered
+
+    def render_node(node):
         kind, children = node["type"], node.get("content", [])
         if kind == "text":
             text = node["text"]

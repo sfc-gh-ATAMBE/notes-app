@@ -67,7 +67,7 @@ const storage = () => { const data = new Map(); return { getItem: key => data.ge
   const saveButton = [...finishedElement.querySelectorAll('button')].find(button => button.textContent === 'Save');
   assert.equal(saveButton.disabled, false); saveButton.click();
   for (let count = 0; count < 20; count++) await Promise.resolve();
-  assert.equal(finishCount, 2); finishedEditor.destroy();
+  assert.equal(finishCount, 1); finishedEditor.destroy();
 
   for (const url of ['javascript:alert(1)', 'data:text/html,x', 'https://user@host/', 'https://host/\n']) assert.equal(safeUrl(url), false);
   const unsafe = body('<img src=x onerror=alert(1)>'); unsafe.content[0].content[0].marks = [{ type: 'link', attrs: { href: 'javascript:alert(1)' } }];
@@ -76,7 +76,7 @@ const storage = () => { const data = new Map(); return { getItem: key => data.ge
 
   const element = window.document.createElement('div'); window.document.body.append(element);
   const controller = mount(element, { key: 'real-editor', document: initial, storage: storage(), save: async (sent, revision) => ({ ...sent, revision: revision + 1 }) });
-  assert.ok(element.querySelector('.ProseMirror')); assert.equal(element.querySelectorAll('.rt-bar button').length, 15);
+  assert.ok(element.querySelector('.ProseMirror')); assert.equal(element.querySelectorAll('.rt-bar button').length, 11);
   const editor = controller.editor;
   editor.commands.setContent({ type: 'doc', content: [{ type: 'paragraph', content: [{ type: 'text', text: 'Formatted', marks: [{ type: 'bold' }, { type: 'italic' }, { type: 'underline' }, { type: 'link', attrs: { href: 'https://example.org' } }] }] }] });
   assert.ok(editor.getJSON().content[0].content[0].marks.some(mark => mark.type === 'underline'));

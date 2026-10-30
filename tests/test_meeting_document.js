@@ -1,0 +1,85 @@
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const { JSDOM } = require('jsdom');
+const root = path.join(__dirname, '..');
+const dom = new JSDOM('<main></main>', { url: 'http://127.0.0.1:8787', runScripts: 'outside-only', pretendToBeVisual: true });
+const window = dom.window; window.structuredClone = structuredClone;
+window.eval(fs.readFileSync(path.join(root, 'mn/static/editor.js'), 'utf8'));
+const body = text => ({ type: 'doc', content: [{ type: 'paragraph', content: text ? [{ type: 'text', text }] : [] }] });
+let now = 100000, context = { recording: true, startedAt: 90 };
+const element = window.document.createElement('div'); window.document.body.append(element);
+const controller = window.MNEditor.mount(element, { key: 'timed', meeting: true, clock: () => now,
+  timingContext: () => context, document: { body: body(''), revision: 0 },
+  save: async (sent, revision) => ({ ...sent, revision: revision + 1 }) });
+const editor = controller.editor;
+const paragraphs = () => editor.getJSON().content;
+try {
+  editor.commands.insertContent(' ');
+  assert.equal(paragraphs()[0].attrs.timing, null);
+  now = 105000; editor.commands.insertContent('First');
+  const first = structuredClone(paragraphs()[0].attrs);
+  assert.equal(first.timing.offset, 15);
+  assert.equal(first.timing.authoredAt, 105);
+  now = 110000; editor.commands.insertContent(' edited');
+  assert.equal(paragraphs()[0].attrs.timing.authoredAt, 105);
+  editor.commands.splitBlock();
+  assert.equal(paragraphs()[1].attrs.timing, null);
+  assert.notEqual(paragraphs()[1].attrs.blockId, first.blockId);
+  now = 140000; editor.commands.insertContent('Second');
+  const second = structuredClone(paragraphs()[1].attrs);
+  assert.equal(second.timing.offset, 50);
+  assert.equal(element.querySelectorAll('.block-timestamp').length, 2);
+  assert.equal(editor.getText().includes('0:15'), false);
+  assert.equal(element.querySelector('.block-timestamp').contentEditable, 'false');
+  editor.commands.setTextSelection(editor.state.doc.child(0).nodeSize + 1);
+  assert.equal(editor.commands.joinBackward(), true);
+  assert.equal(paragraphs().length, 1);
+  assert.equal(paragraphs()[0].attrs.blockId, first.blockId);
+  assert.ok(paragraphs()[0].attrs.provenance.some(timing => timing.offset === 50));
+  editor.commands.undo();
+  // History grouping may also undo the previous typing. It must never duplicate IDs.
+  const afterUndo = paragraphs();
+  assert.equal(new Set(afterUndo.map(node => node.attrs.blockId)).size, afterUndo.length);
+  editor.commands.redo();
+  assert.equal(paragraphs()[0].attrs.blockId, first.blockId);
+  context = { recording: false, startedAt: 90 }; now = 200000;
+  editor.commands.setTextSelection(editor.state.doc.content.size - 1); editor.commands.splitBlock();
+  editor.commands.insertContent('After meeting');
+  assert.equal(paragraphs().at(-1).attrs.timing.kind, 'authored');
+  assert.equal(paragraphs().at(-1).attrs.timing.offset, undefined);
+  const paste = new window.Event('paste', { bubbles: true, cancelable: true });
+  paste.clipboardData = { getData: type => type === 'text/plain' ? 'Pasted one\nPasted two' : `<p data-block-id="${first.blockId}">Forged</p>` };
+  editor.view.dom.dispatchEvent(paste);
+  assert.ok(paste.defaultPrevented);
+  assert.equal(new Set(paragraphs().map(node => node.attrs.blockId)).size, paragraphs().length);
+  assert.equal(editor.getText().includes('Forged'), false);
+  assert.match(editor.getText(), /Pasted one/);
+  // Composition-tagged transactions exercise the same first-insertion path without synthetic spoken timing.
+  now = 220000; editor.commands.setTextSelection(editor.state.doc.content.size - 1); editor.commands.splitBlock();
+  editor.view.dispatch(editor.state.tr.insertText('日本語').setMeta('composition', 1));
+  assert.equal(paragraphs().at(-1).attrs.timing.authoredAt, 220);
+  // Mid-paragraph splits never copy an existing ID or stamp the right-hand text.
+  editor.commands.setTextSelection(3); editor.commands.splitBlock();
+  const split = paragraphs();
+  assert.equal(split[1].attrs.timing, null);
+  const splitId = split[1].attrs.blockId;
+  now = 230000; editor.commands.insertContent('typed');
+  assert.equal(paragraphs()[1].attrs.blockId, splitId);
+  assert.equal(paragraphs()[1].attrs.timing.authoredAt, 230);
+  const store = window.localStorage, temp = window.sessionStorage;
+  store.setItem('rich-draft:note:m:1', JSON.stringify({ document: { body: body('Draft one') }, baseRevision: 0 }));
+  store.setItem('rich-draft:note:m:2', JSON.stringify({ document: { body: body('Draft two') }, baseRevision: 0 }));
+  store.setItem('rich-draft:composer:m', JSON.stringify({ document: { body: body('Composer') }, baseRevision: 0 }));
+  store.setItem('composer-target:m', '2'); temp.setItem('draft:m', 'Old draft');
+  const recovered = window.MNEditor.recoverMeetingDrafts('m', { body: body('Canonical') });
+  assert.equal(recovered.changed, true);
+  assert.equal(recovered.body.content.length, 5);
+  assert.ok(store.getItem('rich-draft:note:m:1'));
+  recovered.acknowledge(); assert.equal(store.getItem('rich-draft:note:m:1'), null);
+  assert.equal(temp.getItem('draft:m'), null);
+  assert.equal(element.querySelectorAll('.rt-bar svg').length, 11);
+  assert.ok(element.querySelector('select[aria-label="Block format"]'));
+  assert.ok([...element.querySelectorAll('.rt-bar button')].every(button => button.getAttribute('aria-label') && button.title));
+  console.log('PASS first insertion, whitespace, delayed Enter, joins/provenance, undo/redo, plain paste, composition transactions, post-meeting timing, multi-draft recovery and icon toolbar');
+} finally { controller.destroy(); window.close(); }

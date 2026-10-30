@@ -75,6 +75,13 @@ def finish(kind, key, revision, mid=None):
             stream_id = document['workstream_id']
             source_id = 'page:' + str(key)
             title = document['title']
+        elif kind == 'document':
+            from . import meeting_document
+            document = meeting_document.ensure(con, key)
+            meeting = con.execute('select * from meetings where id=?', (key,)).fetchone()
+            stream_id = meeting['workstream_id'] or 'other'
+            source_id = 'document:' + str(key)
+            title = meeting['title']
         elif kind == 'note':
             document = workspace.note_row(con, mid, key)
             stream_id = document['effective_workstream_id']
@@ -84,7 +91,13 @@ def finish(kind, key, revision, mid=None):
             raise ValueError('Invalid completion source')
         if document['revision'] != revision:
             raise workspace.Conflict(document)
-        text = richdoc.to_markdown(document['body']).strip()
+        if kind == 'document':
+            from . import meeting_document
+            text = meeting_document.markdown(document['body'], annotations=True).strip()
+        else:
+            text = richdoc.to_markdown(document['body']).strip()
+        if not richdoc.to_markdown(document['body'], plain=True).strip():
+            text = ''
         previous = con.execute('select * from overview_sources where id=?', (source_id,)).fetchone()
         if previous and previous['revision'] == revision and previous['workstream_id'] == stream_id:
             return {'queued': False}
@@ -110,10 +123,10 @@ def meeting_finished(mid):
         if not meeting or meeting['status'] != 'done':
             return False
         if (not con.execute('select 1 from summaries where meeting_id=?', (mid,)).fetchone()
-                and not con.execute("select 1 from overview_sources where id like ?", (f'note:{mid}:%',)).fetchone()):
+                and not con.execute("select 1 from overview_sources where id like ? or id=?", (f'note:{mid}:%', 'document:' + mid)).fetchone()):
             return False
         targets = {meeting['workstream_id'] or 'other'}
-        targets.update(row[0] for row in con.execute("select distinct workstream_id from overview_sources where id like ?", (f'note:{mid}:%',)))
+        targets.update(row[0] for row in con.execute("select distinct workstream_id from overview_sources where id like ? or id=?", (f'note:{mid}:%', 'document:' + mid)))
         for target in targets:
             queue(con, target)
         return True
@@ -140,12 +153,12 @@ def backfill(con):
             con.execute('insert or ignore into overview_sources values(?,?,?,?,?,?)',
                         ('page:' + row['id'], row['workstream_id'], row['revision'], row['updated_at'], row['title'], text))
     for row in con.execute("""select n.*,m.title,coalesce(n.workstream_id,m.workstream_id,'other') as stream
-            from notes n join meetings m on m.id=n.meeting_id where m.status='done'""").fetchall():
-        text = richdoc.to_markdown(workspace.decode(row)['body']).strip()
+            from meeting_note_aliases n join meetings m on m.id=n.meeting_id where m.status='done'""").fetchall():
+        text = richdoc.to_markdown(workspace.note_row(con, row['meeting_id'], row['id'])['body']).strip()
         if text:
             con.execute('insert or ignore into overview_sources values(?,?,?,?,?,?)',
                         (f"note:{row['meeting_id']}:{row['id']}", row['stream'], row['revision'],
-                         row['updated_at'] or row['created_at'], row['title'], text))
+                         row['created_at'], row['title'], text))
     con.execute("insert into meta values('overview_history_v2',1)")
 
 
@@ -187,7 +200,10 @@ def snapshot(con, key, now=None):
     sources = [dict(row) for row in con.execute(f'''select s.* from overview_sources s
         where s.workstream_id in ({marks}) and (exists (
         select 1 from note_pages p where s.id='page:' || p.id and s.revision=p.revision and s.workstream_id=p.workstream_id)
-        or exists (select 1 from notes n join meetings m on m.id=n.meeting_id
+        or exists (select 1 from meeting_documents d join meetings m on m.id=d.meeting_id
+        where s.id='document:' || m.id and s.revision=d.revision
+        and s.workstream_id=coalesce(m.workstream_id,'other') and m.status='done')
+        or exists (select 1 from meeting_note_aliases n join meetings m on m.id=n.meeting_id
         where s.id='note:' || m.id || ':' || n.id and s.revision=n.revision
         and s.workstream_id=coalesce(n.workstream_id,m.workstream_id,'other') and m.status='done'))
         order by s.date desc,s.id''', ids)]
@@ -265,11 +281,16 @@ def snapshot(con, key, now=None):
     for source in sources:
         if source['id'].startswith('page:'):
             versions[source['id']] = tuple(con.execute('select revision,workstream_id from note_pages where id=?', (source['id'][5:],)).fetchone() or ())
+        elif source['id'].startswith('document:'):
+            mid = source['id'][9:]
+            source['meeting_id'] = mid
+            versions[source['id']] = tuple(con.execute('''select d.revision,m.workstream_id,m.status
+                from meeting_documents d join meetings m on m.id=d.meeting_id where m.id=?''', (mid,)).fetchone() or ())
         elif source['id'].startswith('note:'):
             _, mid, nid = source['id'].split(':')
             source['meeting_id'] = mid
             versions[source['id']] = tuple(con.execute('''select n.revision,coalesce(n.workstream_id,m.workstream_id,'other'),m.status
-                from notes n join meetings m on m.id=n.meeting_id where n.id=? and m.id=?''', (nid, mid)).fetchone() or ())
+                from meeting_note_aliases n join meetings m on m.id=n.meeting_id where n.id=? and m.id=?''', (nid, mid)).fetchone() or ())
         elif source['id'].startswith('todo:'):
             versions[source['id']] = tuple(con.execute('select updated_at,workstream_id from todos where id=?', (source['id'][5:],)).fetchone() or ())
         else:
@@ -313,6 +334,8 @@ When generating summary, use [source ID] citations inline. Do not invent sources
 Infer status from meeting evidence, finished notes and TODOs (open, in progress, done and deadlines).
 Give newer last_updated dates and recency_weight more weight, while retaining salient older context.
 Timestamped notes are part of the identified meeting, not separate meetings.
+meeting-block timing comments describe authoring, never prove words were spoken.
+kind=legacy is note-level timing; kind=authored is post-meeting authoring.
 Evidence uses bounded excerpts and compact older references; never claim literal all-content coverage.
 This is current-as-of synthesis, even for a missed day's catch-up; do not pretend it is a historical snapshot.
 Respect source dates: explicitly reconcile superseded decisions against newer evidence;

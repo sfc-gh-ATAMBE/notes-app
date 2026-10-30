@@ -184,7 +184,7 @@ def meeting(mid: str):
     m = _must(mid)
     recording = pipeline.recorder.active == mid
     segs = db.get_segments(mid, "live") if recording else db.get_segments(mid)
-    return {"meeting": m, "notes": db.get_notes(mid), "segments": segs, "live": recording,
+    return {"meeting": m, "notes": db.get_notes(mid), "document": db.get_meeting_document(mid), "segments": segs, "live": recording,
             "audio_available": audio_retention.audio_available(m),
             "summaries": db.get_summaries(mid), "recording": pipeline.recorder.active == mid,
             "recorder": pipeline.recorder.status(),
@@ -277,9 +277,8 @@ def note(mid: str, body: Note):
         text = richdoc.to_markdown(body.body) if body.body is not None else body.text.strip()
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
-    nid = db.add_note(mid, text, max(0.0, time.time() - base))
-    if body.body is not None:
-        workspace.update_note(mid, nid, 0, body.body, None)
+    from . import meeting_document
+    nid = meeting_document.add(mid, text, max(0.0, time.time() - base), body.body)
     if m["status"] == "done":
         db.reindex(mid)
         summarize.export_markdown(mid)

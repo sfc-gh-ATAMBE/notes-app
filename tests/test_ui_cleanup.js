@@ -22,6 +22,7 @@ let version = 0, writes = [], meetingCreates = [], authPosts = 0, authState = 's
 const pages = [{ id: 'pinned', title: '<img onerror=bad> Pinned', workstream_id: 'atlas', workstream_name: 'Atlas', body: body('Pinned text'), pinned: true, revision: 0, pin_order: 0 }];
 const note = { id: 1, meeting_id: 'meeting-one', offset_s: 12, body: body('Timestamp original'), workstream_id: 'other', effective_workstream_id: 'other', revision: 0 };
 const meeting = { id: 'meeting-one', title: 'Meeting', workstream_id: 'atlas', revision: 0, status: 'done', start_ts: 1000, workstream_name: 'Atlas' };
+const documentNote = { meeting_id: 'meeting-one', body: body('Timestamp original'), revision: 0 };
 let failNoteSave = false, todoConflict = false;
 win.fetch = async (url, options = {}) => {
   const sent = options.body ? JSON.parse(options.body) : null;
@@ -46,6 +47,14 @@ win.fetch = async (url, options = {}) => {
     else value = { items, version, suggested: [], slack_poll: { status: 'needs_signin', error: 'Long private diagnostics should not show' } };
   } else if (url === '/api/meetings') { meetingCreates.push(sent); value = { id: 'meeting-one' }; }
   else if (url === '/api/meetings/meeting-one') value = { meeting, notes: [note], segments: [], summaries: {}, recording: false, recorder: {}, folder: 'offline', my_names: [] };
+  else if (url === '/api/meetings/meeting-one/document') {
+    if (options.method === 'PUT') {
+      if (failNoteSave) return { ok: false, status: 503, statusText: 'offline', json: async () => ({ detail: 'offline' }) };
+      assert.equal(sent.base_revision, documentNote.revision);
+      Object.assign(documentNote, { body: sent.body, revision: documentNote.revision + 1 });
+    }
+    value = documentNote;
+  }
   else if (url === '/api/meetings/meeting-one/notes/1') {
     if (options.method === 'PUT') {
       if (failNoteSave) return { ok: false, status: 503, statusText: 'offline', json: async () => ({ detail: 'offline' }) };
@@ -164,22 +173,33 @@ const input = (element, value, type = 'input') => { element.value = value; eleme
   assert.deepEqual(meetingCreates, [{ title: 'Meeting title', workstream_id: 'atlas', start_recording: true, join: false }]);
   assert.equal(win.location.hash, '#/m/meeting-one');
   assert.equal(doc.querySelector('ul.notes a[href^="#/n/"]'), null);
-  doc.querySelector('ul.notes button').click(); await flush();
-  const editor = doc.querySelector('ul.notes .ProseMirror'); assert.ok(editor); assert.equal(win.location.hash, '#/m/meeting-one');
+  const editor = doc.querySelector('#note .ProseMirror'); assert.ok(editor); assert.equal(win.location.hash, '#/m/meeting-one');
+  assert.equal(doc.querySelector('ul.notes'), null, 'one document replaces saved entry list');
   editor.textContent = 'Inline changed'; editor.dispatchEvent(new win.Event('input', { bubbles: true })); await new Promise(resolve => win.setTimeout(resolve, 20));
-  await win.MNEditor.flush(); assert.match(JSON.stringify(note.body), /Inline changed/); assert.equal(note.workstream_id, 'other');
-  doc.querySelector('ul.notes button').click(); await flush();
-  assert.equal(doc.querySelector('ul.notes .ProseMirror'), null); assert.match(doc.querySelector('ul.notes').textContent, /Inline changed/);
-  await navigate('#/n/meeting-one/1'); assert.equal(win.location.hash, '#/m/meeting-one'); assert.ok(doc.querySelector('ul.notes .ProseMirror'));
+  await win.MNEditor.flush(); assert.match(JSON.stringify(documentNote.body), /Inline changed/); assert.equal(note.workstream_id, 'other');
+  await navigate('#/n/meeting-one/1'); assert.equal(win.location.hash, '#/m/meeting-one'); assert.ok(doc.querySelector('#note .ProseMirror'));
   failNoteSave = true;
-  const draftEditor = doc.querySelector('ul.notes .ProseMirror'); draftEditor.textContent = 'Retained draft'; draftEditor.dispatchEvent(new win.Event('input', { bubbles: true }));
+  const draftEditor = doc.querySelector('#note .ProseMirror'); draftEditor.textContent = 'Retained draft'; draftEditor.dispatchEvent(new win.Event('input', { bubbles: true }));
   await new Promise(resolve => win.setTimeout(resolve, 20)); await win.MNEditor.flush();
   await navigate('#/w/atlas');
   assert.equal(win.location.hash, '#/m/meeting-one', 'failed navigation flush keeps editor alive');
-  assert.match(doc.querySelector('ul.notes .ProseMirror').textContent, /Retained draft/);
+  assert.match(doc.querySelector('#note .ProseMirror').textContent, /Retained draft/);
   failNoteSave = false;
   await navigate('#/w/atlas'); await navigate('#/m/meeting-one');
-  doc.querySelector('ul.notes button').click(); await flush(); assert.match(doc.querySelector('ul.notes .ProseMirror').textContent, /Retained draft/);
+  assert.match(doc.querySelector('#note .ProseMirror').textContent, /Retained draft/);
+  await navigate('#/');
+  items.push(...Array.from({ length: 5 }, (_, index) => ({ id: `preview-${index}`, title: `Preview ${index}`, body: '', done: false, due_date: `2026-10-${20 + index}`, workstream_id: 'other' })));
+  items.push({ id: 'snoozed-preview', title: 'Hidden snoozed', body: '', done: false, snoozed_until: Date.now() / 1000 + 86400 });
+  version++; await win.eval('todoRefresh()'); await flush();
+  assert.equal(doc.querySelectorAll('.todo-item').length, 3);
+  assert.equal(doc.querySelector('.snz'), null);
+  assert.deepEqual([...doc.querySelectorAll('.todo-item')].map(row => row.dataset.id), ['preview-0', 'preview-1', 'preview-2']);
+  assert.equal(doc.querySelector('.todo-see-more').getAttribute('href'), '#/tasks');
+  assert.ok(doc.querySelector('.home-grid > aside'));
+  input(doc.querySelector('.todo-item .tt'), 'Preview edited'); await win.eval('todoSave()'); await flush();
+  assert.equal(items.length, 10, 'Home saves all tasks, not three preview rows');
+  await navigate('#/tasks'); assert.equal(doc.querySelectorAll('.items > .todo-item').length, 7);
+  assert.ok(doc.querySelector('.snz')); assert.ok(doc.querySelector('details.snoozed'));
   assert.equal(meetingCreates.length, 1); assert.equal(errors.length, 0);
   dom.window.close(); console.log('PASS compact overview/menu, safe combined fields, scoped archive/restore/full TODO saves, explicit sign-in, scoped meeting creation, unified pinned Notes, inline timestamp editing/draft recovery');
 })().catch(error => { console.error(error); dom.window.close(); process.exitCode = 1; });

@@ -18,7 +18,15 @@ def transcript_text(segs):
 
 
 def notes_text(notes):
-    return "\n".join(f"[{fmt_ts(n['offset_s'])}] {n['text']}" for n in notes) or "(none)"
+    from . import meeting_document
+    return '\n\n'.join(meeting_document.markdown(n['body'], annotations=True) if 'body' in n
+                        else f"[{fmt_ts(n['offset_s'])}] {n['text']}" for n in notes) or '(none)'
+
+
+def meeting_notes_text(mid):
+    from . import meeting_document
+    text = meeting_document.markdown(db.get_meeting_document(mid)['body'], annotations=True)
+    return text or '(none)'
 
 
 SUMMARY_PROMPT = """You are an expert meeting note-taker writing notes for {me}.
@@ -30,7 +38,10 @@ Attendees (from calendar): {attendees}
 Below are {me}'s own notes taken during the meeting, then the full timestamped transcript.
 {speaker_guidance}
 Transcripts are machine-generated; fix obvious mis-hearings silently, never invent facts, and
-keep timestamps exactly as given.
+keep timestamps exactly as given. Note block timing is authoring metadata, not transcript evidence:
+kind=authored is post-meeting authoring, kind=legacy is imported note-level timing,
+and kind=recording is when typing began, not proof anyone spoke those words then.
+Never cite authoring dates or imported note offsets as spoken transcript timestamps.
 
 <my_notes>
 {notes}
@@ -114,7 +125,7 @@ def summarize(mid, source=None, cfg=None, progress=None):
     prompt = SUMMARY_PROMPT.format(
         me=me, speaker_guidance=guidance, title=m["title"],
         date=time.strftime("%A %d %B %Y, %H:%M", time.localtime(when)),
-        attendees=m["attendees"] or "unknown", notes=notes_text(db.get_notes(mid)),
+        attendees=m["attendees"] or "unknown", notes=meeting_notes_text(mid),
         transcript=text,
     )
     md = snow.complete(prompt).strip()
@@ -224,7 +235,7 @@ def ask(mid, question):
     cfg = config.load()
     m = db.get_meeting(mid)
     segs = db.get_segments(mid)
-    prompt = ASK_PROMPT.format(title=m["title"], notes=notes_text(db.get_notes(mid)),
+    prompt = ASK_PROMPT.format(title=m["title"], notes=meeting_notes_text(mid),
                                guidance=speaker_guidance(segs, m["transcript_source"] or "local", cfg),
                                transcript=transcript_text(segs), question=question)
     return snow.complete(prompt, max_tokens=2048).strip()
@@ -246,8 +257,9 @@ def export_markdown(mid, cfg=None):
         mark = " **[mentions you]**" if s["mentions_me"] else ""
         lines.append(f"- `[{fmt_ts(s['start_s'])}]` **{s['speaker']}:** {s['text']}{mark}")
     (d / "transcript.md").write_text(header + "\n## Transcript\n\n" + "\n".join(lines) + "\n")
-    (d / "notes.md").write_text(header + "\n## My notes\n\n" + "\n".join(
-        f"- `[{fmt_ts(n['offset_s'])}]` {n['text']}" for n in db.get_notes(mid)) + "\n")
+    from . import meeting_document
+    document = db.get_meeting_document(mid)
+    (d / "notes.md").write_text(header + "\n## My notes\n\n" + meeting_document.markdown(document['body'], annotations=True) + "\n")
 
 
 # ------------------------------------------------------------------------------- my TODOs
@@ -343,7 +355,7 @@ def extract_my_todos(mid, md, segs, source, cfg, m):
         source_date=reference.isoformat(), deadline_policy=DEADLINE_POLICY,
         me=me, first=first, tmax=TITLE_MAX, speech=speech, title=m["title"], attendees=m["attendees"] or "unknown",
         existing="\n".join(f"- {t['title']}" for t in existing if t.get("meeting_id") != mid)[:6000] or "(none)",
-        actions=(sec.group(1).strip() if sec else "(none)")[:6000], notes=notes_text(db.get_notes(mid))[:3000] or "(none)",
+        actions=(sec.group(1).strip() if sec else "(none)")[:6000], notes=meeting_notes_text(mid)[:3000] or "(none)",
         lines="\n".join(lines)[-30000:] or "(none)")
     out = snow.complete(prompt, max_tokens=2000)
     data = json.loads(out[out.find("{"):out.rfind("}") + 1])
@@ -359,7 +371,7 @@ def extract_my_todos(mid, md, segs, source, cfg, m):
             str(it.get("details") or "").strip(),
             f"Evidence: \u201c{str(it.get('evidence') or '').strip()[:300]}\u201d" if it.get("evidence") else "",
             f"From \"{m['title']}\"" + (f" at {ts}" if ts else "")) if x)
-        evidence = transcript_text(segs) + "\n" + notes_text(db.get_notes(mid))
+        evidence = transcript_text(segs) + "\n" + meeting_notes_text(mid)
         due_date = extracted_due_date(it, reference, evidence)
         deadline = it.get("deadline_evidence")
         if isinstance(deadline, str) and deadline.strip() and deadline in evidence:

@@ -1,3 +1,31 @@
+/* Single-document timing and compact Home/meeting layout. */
+.home-grid { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1fr); gap:16px; align-items:start; }
+.home-grid > * { min-width:0; }
+.task-page .home-grid { grid-template-columns:1fr; }
+.task-page #homeRest { display:none; }
+#homeRest > h2 { margin-top:0; }
+.todo-see-more { display:none; }
+.todo-preview .todo-see-more { display:inline-block; margin-top:8px; }
+.todo-preview .sugg, .todo-preview .slack-status, .todo-preview .snz, .todo-preview .overflow-menu, .todo-preview .drag, .todo-preview .del { display:none; }
+.todo-preview .todo-item { grid-template-columns:24px 20px minmax(0,1fr) auto; }
+.todo-preview .tb, .todo-preview .due-label { grid-column:3 / -1; }
+.compact-insights { margin-top:8px; }
+.compact-insights > summary { cursor:pointer; color:var(--muted); }
+.meeting-metadata { display:flex; gap:8px; min-width:0; max-width:70vw; }
+.meeting-metadata > span { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.meeting-metadata details { flex-shrink:0; position:relative; }
+.meeting-metadata details > div { position:absolute; right:0; z-index:3; width:300px; max-width:80vw; padding:12px; background:white; border:1px solid var(--line); overflow-wrap:anywhere; }
+.compact-background { margin-top:12px; padding:10px 16px; }
+.compact-background .prep-list { max-height:100px; overflow:auto; }
+.stop-icon { padding:6px; width:34px; height:34px; }
+.stop-icon svg { width:20px; height:20px; fill:currentColor; }
+.rt-bar { overflow-x:auto; }
+.rt-bar button { width:30px; height:30px; flex-shrink:0; padding:5px; }
+.rt-bar svg { width:18px; height:18px; stroke:currentColor; stroke-width:1.8; fill:none; stroke-linecap:round; stroke-linejoin:round; }
+.rt-bar button[aria-pressed="true"] { background:#e9f7fc; border-color:var(--accent); }
+.block-timestamp { display:inline-block; font-size:10px; color:var(--muted); background:#f5f5f7; border-radius:4px; padding:0 4px; margin-right:6px; user-select:none; max-width:100%; white-space:normal; vertical-align:baseline; }
+@media (max-width:750px) { .home-grid { grid-template-columns:1fr; } .meeting-metadata { max-width:90vw; } }
+
 :root { --fg:#1d1d1f; --muted:#6e6e73; --line:#e5e5ea; --accent:#29b5e8; --bg:#fafafa; --hl:#fff4c2; --red:#e5484d; }
 * { box-sizing: border-box; }
 body { margin:0; font:15px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; color:var(--fg); background:var(--bg); }

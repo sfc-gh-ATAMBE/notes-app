@@ -1,3 +1,5 @@
+import { TimestampExtension } from './timing.js';
+export { TimestampExtension, timingLabel, recoverMeetingDrafts } from './timing.js';
 import { Editor } from '@tiptap/core';
 import StarterKit from '@tiptap/starter-kit';
 import TaskList from '@tiptap/extension-task-list';
@@ -69,8 +71,11 @@ export class DraftSession {
       if (this.conflict || this.dirty && !await this.save() || this.dirty) return false;
       const generation = this.generation;
       try {
+        const signature = JSON.stringify(this.remote);
+        if (this.finishedSignature === signature) return true;
         await this.onFinish?.(structuredClone(this.remote));
         if (this.generation !== generation) return false;
+        this.finishedSignature = signature;
         this.error = null; this.changed(); return true;
       } catch (error) {
         this.error = error.message || 'Finish failed'; this.changed(); return false;
@@ -118,11 +123,15 @@ export function mount(element, options) {
     element: surface, content: session.document.body || empty(),
     extensions: [StarterKit.configure({ heading: { levels: [1, 2, 3] }, strike: false, horizontalRule: false,
       link: { openOnClick: false, autolink: false, linkOnPaste: false, isAllowedUri: safeUrl,
-        HTMLAttributes: { target: '_blank', rel: 'noopener noreferrer nofollow' } } }), TaskList, TaskItem.configure({ nested: true })],
+        HTMLAttributes: { target: '_blank', rel: 'noopener noreferrer nofollow' } } }), TaskList, TaskItem.configure({ nested: true }),
+      ...(options.meeting ? [TimestampExtension.configure({ context: options.timingContext, ...(options.clock ? { clock: options.clock } : {}) })] : [])],
     editorProps: {
       attributes: { role: 'textbox', 'aria-label': options.label || 'Note body', 'aria-multiline': 'true' },
       handlePaste: (_view, event) => {
-        event.preventDefault(); editor.commands.insertContent({ type: 'text', text: event.clipboardData.getData('text/plain') || ' ' }); return true;
+        event.preventDefault();
+        const text = event.clipboardData.getData('text/plain');
+        if (text) editor.commands.insertContent(text.split(/\r?\n/).map(line => ({ type: 'paragraph', content: line ? [{ type: 'text', text: line }] : [] })));
+        return true;
       },
       handleKeyDown: (_view, event) => {
         if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 's') {
@@ -154,10 +163,40 @@ export function mount(element, options) {
       if (url && safeUrl(url)) editor.chain().focus().extendMarkRange('link').setLink({ href: url }).run(); }],
     ['Undo', () => editor.chain().focus().undo().run()], ['Redo', () => editor.chain().focus().redo().run()],
   ];
-  for (const [label, command] of commands) {
-    const button = document.createElement('button'); button.type = 'button'; button.textContent = label;
-    button.onmousedown = event => event.preventDefault(); button.onclick = command; toolbar.append(button);
+  const format = document.createElement('select'); format.setAttribute('aria-label', 'Block format'); format.title = 'Block format';
+  for (const [value, label] of [['paragraph', 'Normal'], ['heading1', 'Heading 1'], ['heading2', 'Heading 2'], ['heading3', 'Heading 3'], ['codeBlock', 'Code block']]) {
+    const option = document.createElement('option'); option.value = value; option.textContent = label; format.append(option);
   }
+  format.onchange = () => {
+    if (format.value.startsWith('heading')) editor.chain().focus().setHeading({ level: Number(format.value.slice(-1)) }).run();
+    else if (format.value === 'codeBlock') editor.chain().focus().setCodeBlock().run();
+    else editor.chain().focus().setParagraph().run();
+  };
+  toolbar.append(format);
+  const icons = {
+    Bold: 'M7 4h6a4 4 0 010 8H7zm0 8h7a4 4 0 010 8H7z',
+    Italic: 'M10 4h10M4 20h10M15 4L9 20',
+    Underline: 'M6 4v7a6 6 0 0012 0V4M4 21h16',
+    Bullets: 'M9 6h12M9 12h12M9 18h12M3 6h1M3 12h1M3 18h1',
+    Numbered: 'M9 6h12M9 12h12M9 18h12M3 3v5M2 8h3M2 12h3l-3 5h3',
+    Checklist: 'M2 5l2 2 4-4M10 6h11M2 13l2 2 4-4M10 14h11M10 21h11',
+    Quote: 'M4 5h6v8H4zm0 8v5l6-5M14 5h6v8h-6zm0 8v5l6-5',
+    Code: 'M8 5l-6 7 6 7M16 5l6 7-6 7M14 3l-4 18',
+    Link: 'M10 14l4-4M8 16l-2 2a4 4 0 01-6-6l4-4M16 8l2-2a4 4 0 016 6l-4 4',
+    Undo: 'M8 4L2 10l6 6M2 10h12a7 7 0 017 7',
+    Redo: 'M16 4l6 6-6 6M22 10H10a7 7 0 00-7 7',
+  };
+  const states = { Bold: 'bold', Italic: 'italic', Underline: 'underline', Bullets: 'bulletList', Numbered: 'orderedList', Checklist: 'taskList', Quote: 'blockquote', Code: 'codeBlock', Link: 'link' };
+  for (const [label, command] of commands.slice(4)) {
+    const button = document.createElement('button'); button.type = 'button'; button.title = label; button.setAttribute('aria-label', label);
+    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg'); svg.setAttribute('viewBox', '0 0 24 24'); svg.setAttribute('aria-hidden', 'true');
+    const path = document.createElementNS(svg.namespaceURI, 'path'); path.setAttribute('d', icons[label]); svg.append(path); button.append(svg);
+    button.onmousedown = event => event.preventDefault(); button.onclick = command; toolbar.append(button);
+    const update = () => { if (states[label]) button.setAttribute('aria-pressed', String(editor.isActive(states[label]))); };
+    editor.on('transaction', update); update();
+  }
+  const updateFormat = () => { format.value = editor.isActive('heading') ? 'heading' + editor.getAttributes('heading').level : editor.isActive('codeBlock') ? 'codeBlock' : 'paragraph'; };
+  editor.on('transaction', updateFormat); updateFormat();
   const externalChanged = options.changed;
   session.changed = () => {
     status.textContent = session.conflict ? 'Conflict: your draft is retained. Reload server or keep draft and retry.'
