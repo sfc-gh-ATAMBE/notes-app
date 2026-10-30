@@ -6,7 +6,7 @@ from pathlib import Path
 from unittest import mock
 
 from fastapi.testclient import TestClient
-from mn import config, db, server, snow, workspace
+from mn import config, db, nova, server, snow, workspace
 
 
 class CleanupAPI(unittest.TestCase):
@@ -110,6 +110,40 @@ class CleanupAPI(unittest.TestCase):
             conn.is_closed.return_value = True
             self.assertEqual(self.client.get('/api/snowflake/session').json(), {'status': 'idle'})
             self.assertEqual(connector.call_count, 1)
+
+    def test_provider_status_local_only_and_allowlisted_signin(self):
+        with mock.patch.object(nova, '_signin_states', {}), \
+                mock.patch.object(nova, 'connected', side_effect=lambda service: service != 'drive'), \
+                mock.patch.object(nova, 'login') as login, \
+                mock.patch.object(nova.threading, 'Thread') as thread:
+            status = self.client.get('/api/signin/status').json()
+            self.assertEqual(status['snowflake']['status'], 'idle')
+            self.assertEqual(status['calendar']['status'], 'signed_in')
+            self.assertEqual(status['drive']['status'], 'idle')
+            login.assert_not_called()
+            thread.assert_not_called()
+            self.assertEqual(self.client.post('/api/signin/invalid').status_code, 404)
+            self.assertEqual(self.client.post('/api/signin/drive', headers={'Origin': 'https://evil.test'}).status_code, 403)
+            self.assertEqual(self.client.post('/api/signin/drive', headers={'Host': 'evil.test'}).status_code, 403)
+            self.assertEqual(self.client.post('/api/signin/drive').json()['status'], 'signing_in')
+            self.assertEqual(self.client.post('/api/signin/drive').json()['status'], 'signing_in')
+            self.assertEqual(self.client.post('/api/signin/slack').json()['status'], 'busy')
+            self.assertEqual(thread.call_count, 1)
+            thread.call_args.kwargs['target']()
+            login.assert_called_once_with('drive')
+            self.assertEqual(nova._signin_states['drive'], 'signed_in')
+            thread.return_value.start.side_effect = RuntimeError('secret diagnostic')
+            self.assertEqual(self.client.post('/api/signin/slack').json(), {'status': 'error'})
+            self.assertNotIn('secret', str(self.client.get('/api/signin/status').json()))
+
+    def test_provider_login_failure_retry(self):
+        with mock.patch.object(nova, '_signin_states', {}), \
+                mock.patch.object(nova, 'login', side_effect=RuntimeError('private credentials')), \
+                mock.patch.object(nova.threading, 'Thread') as thread:
+            self.client.post('/api/signin/calendar')
+            thread.call_args.kwargs['target']()
+            self.assertEqual(nova._signin_states['calendar'], 'error')
+            self.assertEqual(self.client.post('/api/signin/calendar').json(), {'status': 'signing_in'})
 
     def test_auth_failure_redacted_and_local_guards(self):
         with mock.patch.object(snow.threading, 'Thread') as thread:

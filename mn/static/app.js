@@ -317,6 +317,8 @@ function todoRenderItems(focusId, focusEnd = true) {
   }
 }
 
+const startSignin = service => api(service === 'snowflake' ? '/api/snowflake/signin' : `/api/signin/${service}`, { method: 'POST' });
+
 function todoSlackStatus(state) {
   const box = $('.slack-status', todo.el);
   if (todo.signinBusy) return;
@@ -326,13 +328,15 @@ function todoSlackStatus(state) {
     const button = document.createElement('button'); button.className = 'snow-signin'; button.textContent = 'Sign in to Snowflake';
     button.onclick = async () => {
       button.disabled = true; todo.signinBusy = true;
-      try { showSignin(await api('/api/snowflake/signin', { method: 'POST' })); }
+      try { showSignin(await startSignin('snowflake')); }
       catch (error) { todo.signinBusy = false; button.disabled = false; text.textContent = 'Sign-in could not start. Try again.'; }
     };
+    const epoch = workspaceUI.epoch;
     const showSignin = status => {
+      if (epoch !== workspaceUI.epoch || !button.isConnected || view.dataset.tab === 'home') { todo.signinBusy = false; return; }
       if (status.status === 'signing_in') {
         text.textContent = 'Snowflake sign-in in progress.'; button.disabled = true;
-        setTimeout(async () => { try { showSignin(await api('/api/snowflake/session')); } catch { todo.signinBusy = false; text.textContent = 'Sign-in status unavailable.'; button.disabled = false; } }, 1500);
+        setTimeout(async () => { if (epoch !== workspaceUI.epoch || !button.isConnected) { todo.signinBusy = false; return; } try { showSignin(await api('/api/snowflake/session')); } catch { todo.signinBusy = false; text.textContent = 'Sign-in status unavailable.'; button.disabled = false; } }, 1500);
       } else if (status.status === 'signed_in') { todo.signinBusy = false; text.textContent = 'Signed in. Slack suggestions resume on the next poll.'; button.hidden = true; }
       else { todo.signinBusy = false; text.textContent = status.status === 'error' ? 'Snowflake sign-in failed. Try again.' : 'Slack suggestions paused.'; button.disabled = false; }
     };
@@ -541,6 +545,70 @@ window.addEventListener("beforeunload", (e) => {
 });
 
 // ---------------------------------------------------------------- home
+let homeSigninTimer = null;
+function mountHomeSignin() {
+  const box = $('#homeSignin'), epoch = workspaceUI.epoch;
+  if (!box) return;
+  const labels = { snowflake: 'Snowflake', calendar: 'Calendar', slack: 'Slack', drive: 'Drive' };
+  const hints = { snowflake: 'Slack suggestions, workstream AI, and knowledge updates', calendar: 'Google Calendar', slack: 'Slack requests and context', drive: 'Google Drive context' };
+  box.innerHTML = `<button class="signin-icon" aria-label="Sign-in options" aria-expanded="false" aria-controls="signinPanel" title="Sign in for Snowflake AI, Calendar, Slack, or Drive" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="8" cy="8" r="4"/><path d="m11 11 9 9m-4-4 3-3m-6 0 3-3"/></svg></button>
+    <div id="signinPanel" class="menu-panel" hidden><div class="signin-services"></div><p class="muted" role="status" aria-live="polite"></p><button class="signin-dismiss">Dismiss</button></div>`;
+  const icon = $('.signin-icon', box), panel = $('#signinPanel', box), services = $('.signin-services', box), message = $('[role="status"]', box);
+  let posting = false, renderedState = '';
+  const current = () => epoch === workspaceUI.epoch && box.isConnected && view.dataset.tab === 'home';
+  const close = () => { panel.hidden = true; icon.setAttribute('aria-expanded', 'false'); icon.focus(); };
+  icon.onclick = () => { panel.hidden = !panel.hidden; icon.setAttribute('aria-expanded', String(!panel.hidden)); if (!panel.hidden) services.querySelector('button:not(:disabled)')?.focus(); };
+  $('.signin-dismiss', box).onclick = close;
+  box.onkeydown = event => { if (event.key === 'Escape') { event.preventDefault(); close(); } };
+  const draw = states => {
+    const busy = posting || Object.values(states).some(state => state.status === 'signing_in');
+    const needed = Object.keys(labels).filter(service => states[service]?.status !== 'signed_in');
+    icon.hidden = !needed.length;
+    icon.classList.toggle('signing-in', busy);
+    icon.setAttribute('aria-label', busy ? 'Sign-in in progress; view status' : 'Sign-in options');
+    if (!needed.length) { panel.hidden = true; icon.setAttribute('aria-expanded', 'false'); }
+    const signature = JSON.stringify([busy, needed.map(service => [service, states[service]?.status])]);
+    if (signature === renderedState) return;
+    renderedState = signature;
+    services.replaceChildren();
+    for (const service of needed) {
+      const state = states[service]?.status;
+      const button = document.createElement('button');
+      button.textContent = `${labels[service]}${state === 'signing_in' ? ' - signing in...' : state === 'error' ? ' - retry sign-in' : ' - sign in'}`;
+      button.title = hints[service]; button.disabled = busy;
+      button.onclick = async () => {
+        if (posting || !current()) return;
+        posting = true; draw(states); message.textContent = `${labels[service]} sign-in in progress.`;
+        try {
+          const result = await startSignin(service);
+          if (!current()) return;
+          states[service] = result;
+          message.textContent = result.status === 'error' ? `${labels[service]} sign-in failed. Try again.` : result.status === 'busy' ? 'Another service is signing in. Try again when it finishes.' : result.status === 'signed_in' ? `${labels[service]} signed in.` : `${labels[service]} sign-in in progress.`;
+        } catch { if (current()) message.textContent = 'Sign-in could not start. Try again.'; }
+        finally { posting = false; if (current()) { draw(states); schedule(1500); } }
+      };
+      services.append(button);
+    }
+  };
+  const schedule = delay => { clearTimeout(homeSigninTimer); homeSigninTimer = setTimeout(refresh, delay); };
+  const refresh = async () => {
+    if (!current()) return;
+    if (posting) { schedule(1500); return; }
+    try {
+      const states = await api('/api/signin/status');
+      if (!current()) return;
+      draw(states);
+      const busy = Object.values(states).some(state => state.status === 'signing_in');
+      message.textContent = busy ? 'Sign-in in progress.' : Object.values(states).some(state => state.status === 'error') ? 'Sign-in failed. Retry the service above.' : '';
+      schedule(busy ? 1500 : 15000);
+    } catch {
+      if (!current()) return;
+      icon.hidden = false; message.textContent = 'Sign-in status unavailable. Retrying.'; schedule(15000);
+    }
+  };
+  refresh();
+}
+
 function calendarInsightsHtml(data) {
   if (!data) return '<section class="card calendar-insights" aria-label="Calendar insights"><p>Calendar insights unavailable. Waiting for a successful refresh.</p></section>';
   const stale = data.status !== "ready";
@@ -556,22 +624,25 @@ function calendarInsightsHtml(data) {
 
 // Tabs: home = TODO + Upcoming; todos = full TODO list (with Completed) + meeting notes; upcoming = calendar.
 async function home(tab = "home") {
+  const epoch = workspaceUI.epoch;
   workspaceUI.scope = null; workspaceUI.key = null; workspaceUI.archive = false;
   if (todo.loaded) todoRenderKeepFocus();
   if (!workspaceUI.streams.length) await loadStreams();
+  if (epoch !== workspaceUI.epoch) return;
   document.querySelectorAll("#tabs a").forEach((a) => a.classList.toggle("active", a.dataset.tab === tab));
   const wantTodo = tab !== "upcoming", full = tab === "tasks";
   if (view.dataset.tab !== tab || !view.querySelector("#homeRest") || (wantTodo && !view.contains(todo.el))) {
     view.dataset.tab = tab;
     view.classList.toggle('task-page', full);
-    view.innerHTML = '<div class="home-grid"><div id="homeTasks"></div><aside id="homeRest"></aside></div><div id="calendarInsights"></div>';
+    view.innerHTML = (tab === 'home' ? '<div class="row home-heading"><h2>Home</h2><div id="homeSignin"></div></div>' : '') + '<div class="home-grid"><div id="homeTasks"></div><aside id="homeRest"></aside></div><div id="calendarInsights"></div>';
+    if (tab === 'home') mountHomeSignin();
     if (wantTodo) $('#homeTasks').append(todo.el);
   }
   if (todo.full !== full) { todo.full = full; if (todo.loaded) todoRenderKeepFocus(); }
   if (todo.loaded) { todoRenderItems(); todoRenderSuggested(); }
   if (wantTodo) todoLoad().catch(() => {});
   const [s, insights] = await Promise.all([api("/api/state"), api("/api/calendar/insights").catch(() => null)]);
-  if (view.dataset.tab !== tab || !$("#calendarInsights")) return;
+  if (epoch !== workspaceUI.epoch || view.dataset.tab !== tab || !$("#calendarInsights")) return;
   $("#calendarInsights").innerHTML = full ? '' : `<details class="compact-insights"><summary>Calendar insights</summary>${calendarInsightsHtml(insights)}</details>`;
   $("#recBadge").classList.toggle("hidden", !s.recording);
   const up = s.upcoming.map((e) => {
@@ -907,6 +978,8 @@ $("#searchForm").onsubmit = (e) => { e.preventDefault(); const q = $("#q").value
 
 function route() {
   clearTimeout(timer);
+  clearTimeout(homeSigninTimer);
+  todo.signinBusy = false;
   if (liveES) { liveES.close(); liveES = null; }
   const h = location.hash;
   let m;

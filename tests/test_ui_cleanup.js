@@ -63,6 +63,7 @@ win.fetch = async (url, options = {}) => {
     }
     value = note;
   } else if (url === '/api/snowflake/signin') { assert.equal(options.method, 'POST'); authPosts++; value = { status: authState }; }
+  else if (url === '/api/signin/status') value = { snowflake: { status: authState }, calendar: { status: 'signed_in' }, slack: { status: 'signed_in' }, drive: { status: 'signed_in' } };
   else if (url === '/api/snowflake/session') value = { status: authState };
   else if (url === '/api/state') value = { upcoming: [], meetings: [], recording: false };
   else if (url === '/api/calendar/insights') value = { status: 'ready', conflicts: [], notices: [] };

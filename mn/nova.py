@@ -89,6 +89,45 @@ def connected(server):
     return bool(tok and tok.get("refresh_token"))
 
 
+_signin_states = {}
+_signin_lock = threading.Lock()
+
+
+def signin_status():
+    """Local credential presence only; never call connectors or open a browser."""
+    with _signin_lock:
+        states = dict(_signin_states)
+    return {server: {"status": states.get(server) if states.get(server) in ('signing_in', 'error')
+                     else 'signed_in' if connected(server) else 'idle'} for server in SERVERS}
+
+
+def start_signin(server):
+    """Start an explicitly requested login; serialize providers sharing the callback port."""
+    if server not in SERVERS:
+        raise ValueError('unsupported sign-in service')
+    with _signin_lock:
+        if any(state == 'signing_in' for state in _signin_states.values()):
+            return {"status": 'signing_in' if _signin_states.get(server) == 'signing_in' else 'busy'}
+        _signin_states[server] = 'signing_in'
+
+    def connect():
+        try:
+            login(server)
+            state = 'signed_in'
+        except Exception:
+            state = 'error'
+        with _signin_lock:
+            _signin_states[server] = state
+
+    try:
+        threading.Thread(target=connect, daemon=True).start()
+    except Exception:
+        with _signin_lock:
+            _signin_states[server] = 'error'
+    with _signin_lock:
+        return {"status": _signin_states[server]}
+
+
 def login(server, open_browser=True, wait=300):
     """One-time interactive sign-in for one Nova server. Returns when tokens are stored."""
     resource = mcp_url(server)

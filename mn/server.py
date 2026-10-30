@@ -15,7 +15,7 @@ from .deadlines import validate_due_date
 
 from . import audio_retention, calendar_insights, calendar_nova, calendar_sync, calendar_watch, config, db, live, pipeline, prep, slack_todos, summarize
 
-from . import richdoc, snow, workspace, workspace_api
+from . import nova, richdoc, snow, workspace, workspace_api
 
 log = logging.getLogger("mn")
 STATIC = Path(__file__).parent / "static"
@@ -325,6 +325,18 @@ def snowflake_session():
 @app.post('/api/snowflake/signin')
 def snowflake_signin():
     return snow.start_signin()
+
+
+@app.get('/api/signin/status')
+def signin_status():
+    return {"snowflake": snow.session_status(), **nova.signin_status()}
+
+
+@app.post('/api/signin/{service}')
+def service_signin(service: str):
+    if service not in nova.SERVERS:
+        raise HTTPException(404, 'unsupported sign-in service')
+    return nova.start_signin(service)
 
 
 @app.get("/api/todos")

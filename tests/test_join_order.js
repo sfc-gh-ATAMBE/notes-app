@@ -14,7 +14,7 @@ function harness() {
   let renderResolve, renderReject;
   const note = {isConnected: true, focus: () => events.push('focus')};
   const context = vm.createContext({
-    timer: 1, liveES: null, view: {dataset: {}}, workspaceUI: {epoch: 0}, disposeEditors: () => {},
+    timer: 1, homeSigninTimer: null, todo: {}, liveES: null, view: {dataset: {}}, workspaceUI: {epoch: 0}, disposeEditors: () => {},
     MNEditor: { finishAll: async () => true },
     location: {hash: '#/upcoming'}, document: {visibilityState: 'visible'},
     currentNote: note, requestAnimationFrame: callback => frames.push(callback),

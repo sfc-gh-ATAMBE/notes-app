@@ -18,6 +18,17 @@
 .graph-suggestion label { display:block; margin:8px 0; }
 .knowledge h2 { margin-top:8px; }
 /* Single-document timing and compact Home/meeting layout. */
+.home-heading { margin-bottom:12px; }
+.home-heading h2 { margin:0; }
+#homeSignin { position:relative; }
+.signin-icon { display:flex; align-items:center; justify-content:center; width:34px; height:34px; padding:6px; }
+.signin-icon[hidden] { display:none; }
+.signin-icon svg { width:20px; height:20px; fill:none; stroke:currentColor; stroke-width:1.8; stroke-linecap:round; }
+.signin-icon:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
+.signin-icon.signing-in svg { animation:signin-pulse 1s ease-in-out infinite alternate; }
+#signinPanel p:empty { display:none; }
+@keyframes signin-pulse { to { opacity:.3; } }
+@media (prefers-reduced-motion:reduce) { .signin-icon.signing-in svg { animation:none; } }
 .home-grid { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1fr); gap:16px; align-items:start; }
 .home-grid > * { min-width:0; }
 .task-page .home-grid { grid-template-columns:1fr; }
