@@ -156,9 +156,12 @@ def create_page(title, stream_id, body):
     with db.connect() as con:
         con.execute("begin immediate")
         require_stream(con, stream_id)
+        from . import context_refs
+        context_refs.validate_links(con, body)
         con.execute("insert into note_pages(id,title,body_json,workstream_id,created_at,updated_at) values(?,?,?,?,?,?)",
                     (key, title, json.dumps(body), stream_id, now, now))
         con.execute('update note_pages set workstream_manual=? where id=?', (int(stream_id != 'other'), key))
+        context_refs.replace_index(con, 'page:' + key, body)
         return decode(con.execute("select * from note_pages where id=?", (key,)).fetchone())
 
 
@@ -179,6 +182,9 @@ def update_page(key, revision, fields):
         current = decode(con.execute("select * from note_pages where id=?", (key,)).fetchone())
         if current["revision"] != revision:
             raise Conflict(current)
+        from . import context_refs
+        body = json.loads(fields['body_json']) if 'body_json' in fields else current['body']
+        context_refs.validate_links(con, body, current['body'])
         if "workstream_id" in fields:
             require_stream(con, fields["workstream_id"])
             if fields['workstream_id'] != current['workstream_id']:
@@ -188,6 +194,7 @@ def update_page(key, revision, fields):
                 fields['workstream_manual'] = 1
         fields.update(revision=revision + 1, updated_at=time.time())
         con.execute("update note_pages set " + ",".join(f"{field}=?" for field in fields) + " where id=?", (*fields.values(), key))
+        context_refs.replace_index(con, 'page:' + key, body)
         return decode(con.execute("select * from note_pages where id=?", (key,)).fetchone())
 
 

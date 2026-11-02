@@ -4,6 +4,7 @@ import json
 import logging
 import threading
 import time
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 import uvicorn
@@ -19,7 +20,30 @@ from . import nova, richdoc, snow, workspace, workspace_api
 
 log = logging.getLogger("mn")
 STATIC = Path(__file__).parent / "static"
-app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+
+
+@asynccontextmanager
+async def lifespan(app):
+    from . import task_plans, task_runs
+    # The CLI initializes schema before serving. Recovery never replays work.
+    task_plans.recover()
+    task_runs.recover()
+    stop = threading.Event()
+    worker = threading.Thread(target=task_plans.watch, args=(stop,), daemon=True)
+    worker.start()
+    execution_worker = threading.Thread(target=task_runs.watch, args=(stop,), daemon=True)
+    execution_worker.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        await asyncio.to_thread(task_plans.recover)
+        await asyncio.to_thread(task_runs.recover)
+        await asyncio.to_thread(worker.join, 2)
+        await asyncio.to_thread(execution_worker.join, 3)
+
+
+app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
 app.include_router(workspace_api.router)
 
 
@@ -31,7 +55,7 @@ async def local_only(request: Request, call_next):
     if request.headers.get("host") not in allowed:
         return JSONResponse({"detail": "forbidden host"}, status_code=403)
     origin = request.headers.get("origin")
-    if request.method != "GET" and origin and origin.removeprefix("http://") not in allowed:
+    if origin and origin not in {f"http://{host}" for host in allowed}:
         return JSONResponse({"detail": "forbidden origin"}, status_code=403)
     resp = await call_next(request)
     resp.headers["Content-Security-Policy"] = "default-src 'self'; style-src 'self' 'unsafe-inline'"

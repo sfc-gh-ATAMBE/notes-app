@@ -57,6 +57,9 @@ def ensure(con, mid):
     now = time.time()
     con.execute('insert into meeting_documents(meeting_id,body_json,created_at,updated_at) values(?,?,?,?)',
                 (mid, json.dumps(body), now, now))
+    if con.execute("select 1 from sqlite_master where name='context_links'").fetchone():
+        from . import context_refs
+        context_refs.replace_index(con, 'document:' + mid, body)
     return workspace.decode(con.execute('select * from meeting_documents where meeting_id=?', (mid,)).fetchone())
 
 
@@ -68,9 +71,13 @@ def read(mid):
 
 def save(con, mid, body):
     richdoc.validate(body)
+    from . import context_refs
+    current = ensure(con, mid)
+    context_refs.validate_links(con, body, current['body'])
     con.execute('update meeting_documents set body_json=?,revision=revision+1,updated_at=? where meeting_id=?',
                 (json.dumps(body), time.time(), mid))
     con.execute('update meeting_note_aliases set revision=revision+1 where meeting_id=?', (mid,))
+    context_refs.replace_index(con, 'document:' + mid, body)
     return ensure(con, mid)
 
 

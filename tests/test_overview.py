@@ -290,8 +290,9 @@ class OverviewTest(unittest.TestCase):
 
     def test_daily_claim_catchup_status_only_and_manual_status_refresh(self):
         from datetime import datetime
-        page = self.page(); self.finish(page)
         evening = datetime(2026, 10, 30, 19).timestamp()
+        self.enterContext(mock.patch.object(overview.time, 'time', return_value=evening - 60))
+        page = self.page(); self.finish(page)
         morning = datetime(2026, 11, 1, 9).timestamp()
         with mock.patch.object(snow, 'complete_existing', side_effect=self.model) as model:
             self.assertTrue(overview.tick(evening))

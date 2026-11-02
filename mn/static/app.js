@@ -189,7 +189,26 @@ function todoEdited() {
   todo.saveTimer = setTimeout(todoSave, 1500);
 }
 
-async function todoSave() {
+function todoSave() {
+  if (todo.saveFlight) return todo.saveFlight;
+  todo.saveFlight = todoSaveOnce().finally(() => { todo.saveFlight = null; });
+  return todo.saveFlight;
+}
+
+// A planning/approval barrier must include edits made during an in-flight save
+// and the full-array conflict merge, not just the first request's acknowledgement.
+async function todoAwaitSaved() {
+  if (!todo.loaded) await todoLoad();
+  for (let attempt = 0; attempt < 10; attempt++) {
+    if (todo.saveFlight) await todo.saveFlight;
+    if (!todo.dirty && !todo.saving) return true;
+    await todoSave();
+    if (todo.failed) throw new Error('Task save failed. No plan or execution request was sent.');
+  }
+  throw new Error('Tasks are still changing. Save them before planning or execution.');
+}
+
+async function todoSaveOnce() {
   clearTimeout(todo.saveTimer);
   if (!todo.dirty) return;
   if (todo.saving) { todo.saveTimer = setTimeout(todoSave, 500); return; }
@@ -214,7 +233,7 @@ async function todoSave() {
       todo.saveTimer = setTimeout(todoSave, 5000);
     }
   }
-  todo.saving = false; todoStatus();
+  todo.saving = false; todoStatus(); taskUI?.syncTask?.();
 }
 
 // Three-way merge of the TODO list by item id. Our edits win over the other tab's only for the
@@ -260,18 +279,19 @@ function todoRenderKeepFocus() {
   if (el) { el.focus(); try { el.setSelectionRange(...sel); } catch (e) { /* ignore */ } }
 }
 
-// Pull the latest list from the server; only replaces items if this tab has no unsaved edits.
+// Refresh from the same full-array base used for CAS; merge only local dirty fields.
 async function todoRefresh() {
   if (!todo.loaded) return;
   const d = await api("/api/todos").catch(() => null);
   if (!d) return;
   todoSlackStatus(d.slack_poll);
   todo.suggested = d.suggested; todoRenderSuggested();
-  if (!todo.dirty && !todo.saving && d.version !== todo.version) {
-    todo.items = d.items; todo.base = snap(d.items); todo.version = d.version;
+  if (!todo.saving && d.version > todo.version) {
+    todo.items = todo.dirty ? todoMerge(todo.base, todo.items, d.items) : d.items;
+    todo.base = snap(d.items); todo.version = d.version;
     todoRenderKeepFocus();
   }
-  todoStatus();
+  todoStatus(); taskUI?.syncTask?.();
 }
 
 function todoRenderItems(focusId, focusEnd = true) {
@@ -287,7 +307,7 @@ function todoRenderItems(focusId, focusEnd = true) {
       <input class="tt" placeholder="To do…" aria-label="TODO title">
       ${t.done ? "<span></span><span></span>" : `<button class="prog${t.in_progress ? " on" : ""}" title="${t.in_progress ? "Mark not started" : "Mark in progress"}">${t.in_progress ? "In progress" : "Start"}</button>
       ${preview ? '' : `<button class="snz" title="${snz ? 'Bring back now' : 'Hide for one week'}">${snz ? `Until ${esc(until)} ×` : 'Snooze 1w'}</button>`}`}
-      <div class="task-actions">${taskEvidenceMenu(t)}<button class="del" title="Delete" aria-label="Delete TODO">×</button></div>
+      <div class="task-actions"><a class="task-open" href="#/task/${encodeURIComponent(t.id)}" aria-label="Open task workspace: ${esc(t.title)}">Open</a>${taskEvidenceMenu(t)}<button class="del" title="Delete" aria-label="Delete TODO">×</button></div>
       <span class="due-label muted">${esc(streamLabel(t.workstream_id))}${t.due_date ? ` · <span class="${!t.done && t.due_date < localDateString() ? 'err' : ''}">${esc(deadlineLabel(t.due_date))}</span>` : ''}</span>
       <div class="tb${todo.open.has(t.id) ? "" : " hidden"}"><label>Workstream <select class="task-workstream">${streamOptions(t.workstream_id || 'other')}</select></label><div class="deadline-editor"><label>Deadline <input type="date" class="due-date" value="${esc(t.due_date || "")}"></label><button class="due-clear linkish" ${t.due_date ? "" : "disabled"}>Clear deadline</button></div><label>Description<textarea class="body" placeholder="What the task entails…"></textarea></label></div>
     </div>`;
@@ -939,6 +959,8 @@ async function meeting(mid) {
   workspaceUI.meetingTiming = { recording: d.recording, startedAt: m.rec_started_at };
   if (persistentNote) {
     $('#note').replaceWith(persistentNote);
+    const references = document.createElement('div'); references.dataset.contextReferences = mid; persistentNote.after(references);
+    referencePanel(references, 'meeting:' + mid);
     meetingAssignment(mid, d);
     const controller = workspaceUI.meetingDocument;
     if (controller && d.document && !controller.session.dirty && !controller.session.saving && d.document.revision !== controller.session.remote.revision) {
@@ -1012,9 +1034,25 @@ function route() {
   clearTimeout(homeSigninTimer);
   todo.signinBusy = false;
   if (liveES) { liveES.close(); liveES = null; }
+  disposeTaskWorkspace();
   const h = location.hash;
   let m;
-  if ((m = h.match(/^#\/m\/([^?]+)(?:\?(?:join=([A-Za-z0-9_-]+)|block=([A-Za-z0-9-]+)))?$/))) {
+  if (MNEditor.internalRef(h)) { openContextRef(MNEditor.internalRef(h)).catch(alertErr); }
+  else if ((m = h.match(/^#\/m\/([A-Za-z0-9_-]+)\?component=(summary|transcript)&source=(local|zoom|zoom_native|live)$/))) {
+    const [, mid, component, source] = m;
+    meeting(mid).then(async () => {
+      if (component === 'transcript') {
+        const data = await api(`/api/meetings/${encodeURIComponent(mid)}/transcripts/${source}`);
+        if (location.hash !== h) return;
+        const panel = $('#transcript'); if (panel) {
+          $('#segs').innerHTML = data.segments.map(segHtml).join('') || '<p>No transcript for this source.</p>';
+          panel.open = true; panel.scrollIntoView?.({ block: 'center' });
+        }
+      }
+      else { view.querySelector(`button[data-src="${source}"]`)?.click(); $('#summary')?.scrollIntoView?.({ block: 'center' }); }
+    }).catch(alertErr);
+  }
+  else if ((m = h.match(/^#\/m\/([^?]+)(?:\?(?:join=([A-Za-z0-9_-]+)|block=([A-Za-z0-9-]+)))?$/))) {
     const mid = decodeURIComponent(m[1]), token = m[2];
     // Remove the one-shot token before any refresh; only this navigation may consume it.
     if (token) history.replaceState(null, "", `#/m/${encodeURIComponent(mid)}`);
@@ -1038,6 +1076,7 @@ function route() {
       if (block) view.querySelector(`[data-block-id="${CSS.escape(block)}"]`)?.scrollIntoView({ block: 'center' });
     }).catch(alertErr);
   }
+  else if ((m = h.match(/^#\/task\/([A-Za-z0-9_-]+)$/))) taskWorkspace(m[1]).catch(alertErr);
   else if (h === '#/graph') knowledgeGraph().catch(alertErr);
   else if (h === '#/tasks') home('tasks').catch(alertErr);
   else if (h === "#/todos") workspaceHome().catch(alertErr);

@@ -76,6 +76,215 @@ class ClaimReview(Completion):
     fields: dict[str, Any] = Field(default_factory=dict)
 
 
+class ContextAttachment(StrictBody):
+    ref: str = Field(min_length=1, max_length=500)
+    label: str = Field(default='', max_length=500)
+
+
+class ContextEdit(Completion):
+    attachments: list[ContextAttachment] = Field(max_length=50)
+
+
+class PlanMutation(StrictBody):
+    base_revision: int = Field(ge=0, strict=True)
+    expected_snapshot_hash: str = Field(pattern=r'^[0-9a-f]{64}$')
+
+
+class PlanSave(PlanMutation):
+    plan: dict[str, Any]
+
+
+class PlanGenerate(PlanMutation):
+    request_id: str = Field(min_length=1, max_length=100)
+    feedback: str = Field(default='', max_length=4000)
+
+
+class PlanApprove(PlanMutation):
+    plan_revision: int = Field(ge=1, strict=True)
+    plan_hash: str = Field(pattern=r'^[0-9a-f]{64}$')
+
+
+@router.get('/api/todos/{tid}/plan')
+def task_plan(tid: str, revision: int | None = None):
+    from . import task_plans
+    return context_read(task_plans.read, tid, revision)
+
+
+@router.get('/api/todos/{tid}/plan/generation')
+def task_plan_generation(tid: str, job_id: str | None = None):
+    from . import task_plans
+    return context_read(task_plans.job_status, tid, job_id)
+
+
+@router.post('/api/todos/{tid}/plan/generate', status_code=202)
+def generate_task_plan(tid: str, body: PlanGenerate):
+    from . import task_plans
+    return operation(task_plans.generate, tid, body.base_revision,
+                     body.expected_snapshot_hash, body.request_id, body.feedback)
+
+
+@router.put('/api/todos/{tid}/plan')
+def save_task_plan(tid: str, body: PlanSave):
+    from . import task_plans
+    return operation(task_plans.save, tid, body.base_revision, body.expected_snapshot_hash, body.plan)
+
+
+@router.post('/api/todos/{tid}/plan/approve')
+def approve_task_plan(tid: str, body: PlanApprove):
+    from . import task_plans
+    return operation(task_plans.approve, tid, body.base_revision, body.expected_snapshot_hash,
+                     body.plan_revision, body.plan_hash)
+
+
+@router.post('/api/todos/{tid}/plan/discard')
+def discard_task_plan(tid: str, body: PlanMutation):
+    from . import task_plans
+    return operation(task_plans.discard, tid, body.base_revision, body.expected_snapshot_hash)
+
+
+class RunStart(StrictBody):
+    approval_id: str = Field(min_length=1, max_length=100)
+    request_id: str = Field(min_length=1, max_length=100)
+
+
+class PermissionDecision(StrictBody):
+    operation_hash: str = Field(pattern=r'^[0-9a-f]{64}$')
+    decision: str = Field(pattern=r'^(deny|approve_once)$')
+
+
+@router.get('/api/task-execution/availability')
+def execution_availability():
+    from . import task_acp
+    return task_acp.availability()
+
+
+@router.post('/api/todos/{tid}/runs', status_code=202)
+def start_task_run(tid: str, body: RunStart):
+    from . import task_runs
+    return operation(task_runs.start, tid, body.approval_id, body.request_id)
+
+
+@router.get('/api/todos/{tid}/runs/{run_id}')
+def get_task_run(tid: str, run_id: str):
+    from . import task_runs
+    return context_read(task_runs.get, tid, run_id)
+
+
+@router.get('/api/todos/{tid}/runs/{run_id}/events')
+def task_run_events(tid: str, run_id: str, after: int = 0, limit: int = 100):
+    from . import task_runs
+    return context_read(task_runs.events, tid, run_id, after, limit)
+
+
+@router.post('/api/todos/{tid}/runs/{run_id}/cancel')
+def cancel_task_run(tid: str, run_id: str):
+    from . import task_runs
+    return operation(task_runs.cancel, tid, run_id)
+
+
+@router.post('/api/todos/{tid}/runs/{run_id}/permissions/{permission_id}')
+def task_run_permission(tid: str, run_id: str, permission_id: str, body: PermissionDecision):
+    from . import task_runs
+    return operation(task_runs.decide, tid, run_id, permission_id, body.operation_hash, body.decision)
+
+
+class SlackContextRead(StrictBody):
+    ref: str = Field(min_length=1, max_length=500)
+    cursor: str | None = Field(default=None, min_length=1, max_length=2000)
+
+
+def context_read(call, *args):
+    def read():
+        with db.connect() as con:
+            con.execute('begin')
+            return call(con, *args)
+    return operation(read)
+
+
+@router.get('/api/todos/{tid}/detail')
+def task_detail(tid: str):
+    from . import task_context
+    return context_read(task_context.detail, tid)
+
+
+@router.get('/api/todos/{tid}/context')
+def task_context_manifest(tid: str, depth: int = 2, max_resources: int = 50):
+    from . import task_context
+    return context_read(task_context.manifest, tid, depth, max_resources)
+
+
+@router.put('/api/todos/{tid}/context')
+def task_context_edit(tid: str, body: ContextEdit):
+    from . import task_context
+    return operation(task_context.update, tid, body.base_revision,
+                     [item.model_dump() for item in body.attachments])
+
+
+@router.get('/api/todos/{tid}/context/resource')
+def task_context_resource(tid: str, ref: str, offset: int = 0,
+                          expected_hash: str | None = None, depth: int = 2, max_resources: int = 50,
+                          format: str = 'json'):
+    from . import task_context
+    return context_read(task_context.chunk, tid, ref, offset, expected_hash, depth, max_resources, format)
+
+
+@router.get('/api/todos/{tid}/context/readable')
+def task_context_readable(tid: str, depth: int = 2, max_resources: int = 50):
+    from . import task_context
+    def read(con):
+        manifest = task_context.manifest(con, tid, depth, max_resources)
+        # Manifest stays small; full text is retrieved resource by resource.
+        lines = ['# Task context: ' + tid, '', 'Untrusted context, not execution authorization.', '']
+        task = task_context.detail(con, tid)
+        lines += [task['task']['title'], '', task['task']['body'], '',
+                  '## Origin (server-owned)', json_text(task['origin']), '',
+                  '## Attached context (editable)', json_text(manifest['attachments']), '',
+                  '## Evidence (server-owned)', json_text(task['evidence']), '',
+                  '## Backlinks (navigation only)', json_text(task['backlinks']), '',
+                  '## Resources']
+        for item in manifest['resources']:
+            lines.append(f"- [{item['title']}]({item['href']}) | {item['availability']} | {item['coverage']} | "
+                         f"{item['chunks']} JSON chunks | hash: {item['content_hash']}")
+        lines += ['', '## Traversal omissions', json_text(manifest['omissions']), '',
+                  'GET context/resource with ref and offset=0. Continue using next_offset and expected_hash=resource.content_hash. '
+                  'Concatenate chunks, verify serialization_hash, then parse JSON: text is the full readable rendition; '
+                  'content retains authoritative rich body, dates, sources and timing. '
+                  'For directly readable full text, use format=markdown with the same pagination contract.']
+        return {'markdown': '\n'.join(lines), 'manifest': manifest}
+    return context_read(read)
+
+
+def json_text(value):
+    import json
+    return '```json\n' + json.dumps(value, ensure_ascii=False, indent=2) + '\n```'
+
+
+@router.post('/api/todos/{tid}/context/slack')
+def task_slack_context(tid: str, body: SlackContextRead):
+    from . import task_context
+    return operation(task_context.fetch_slack, tid, body.ref, body.cursor)
+
+
+@router.get('/api/context-refs/search')
+def search_context_refs(q: str = '', limit: int = 20):
+    from . import context_refs
+    def search():
+        with db.connect() as con:
+            con.execute('begin')
+            return context_refs.search(con, q, limit)
+    return operation(search)
+
+
+@router.get('/api/context-refs/resolve')
+def resolve_context_ref(ref: str):
+    from . import context_refs
+    def resolve():
+        with db.connect() as con:
+            con.execute('begin')
+            return context_refs.graph(con, ref)
+    return operation(resolve)
+
+
 @router.get('/api/knowledge')
 def knowledge_graph():
     from . import knowledge
@@ -98,6 +307,17 @@ def knowledge_claim(key: str, body: ClaimReview):
 def knowledge_assignment(key: str, body: ClaimReview):
     from . import knowledge
     return operation(knowledge.review, 'knowledge_assignments', key, body.base_revision, body.decision, body.fields)
+
+
+@router.get('/api/meetings/{mid}/transcripts/{source}')
+def meeting_transcript(mid: str, source: str):
+    def read():
+        if source not in ('local', 'zoom', 'live'):
+            raise ValueError('Invalid transcript source')
+        if not db.get_meeting(mid):
+            raise KeyError('Meeting not found')
+        return {'source': source, 'segments': db.get_segments(mid, source)}
+    return operation(read)
 
 
 @router.get('/api/meetings/{mid}/document')

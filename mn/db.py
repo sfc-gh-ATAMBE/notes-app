@@ -163,6 +163,14 @@ def init():
         con.execute('begin immediate')
         from . import meeting_document
         meeting_document.migrate(con)
+        from . import context_refs
+        context_refs.migrate(con)
+        from . import task_context
+        task_context.migrate(con)
+        from . import task_plans
+        task_plans.migrate(con)
+        from . import task_runs
+        task_runs.migrate(con)
         overview.backfill(con)
         from . import knowledge
         knowledge.migrate(con)

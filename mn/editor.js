@@ -1,7 +1,8 @@
 import { TimestampExtension } from './timing.js';
 export { TimestampExtension, timingLabel, recoverMeetingDrafts } from './timing.js';
-import { Editor } from '@tiptap/core';
+import { Editor, mergeAttributes } from '@tiptap/core';
 import StarterKit from '@tiptap/starter-kit';
+import Link from '@tiptap/extension-link';
 import TaskList from '@tiptap/extension-task-list';
 import TaskItem from '@tiptap/extension-task-item';
 import { MarkdownManager } from '@tiptap/markdown';
@@ -11,40 +12,80 @@ export const fromMarkdown = text => markdown.parse(text);
 export const toMarkdown = body => markdown.serialize(body);
 
 export const empty = () => ({ type: 'doc', content: [{ type: 'paragraph' }] });
+export function internalRef(value) {
+  const id = '[A-Za-z0-9_-]{1,200}', block = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}';
+  const pattern = new RegExp(`^#/ref/((?:page|meeting|todo):${id}|document:${id}(?::${block})?|summary:${id}:(?:local|zoom|zoom_native)|transcript:${id}:(?:local|zoom|live)|note:${id}:[1-9][0-9]{0,18}|slack:[CDG][A-Z0-9]+:[0-9]{1,20}\\.[0-9]{1,10})$`);
+  return typeof value === 'string' && !/[\s\u0000-\u001f\u007f]/.test(value) ? pattern.exec(value)?.[1] || null : null;
+}
 export function safeUrl(value) {
-  if (typeof value !== 'string' || /[\s\u0000-\u001f\u007f]/.test(value)) return false;
+  if (typeof value !== 'string' || value.length > 4096 || /[\s\u0000-\u001f\u007f]/.test(value)) return false;
+  if (internalRef(value)) return true;
   try { const url = new URL(value); return ['http:', 'https:'].includes(url.protocol) && !!url.hostname && !url.username && !url.password
     || url.protocol === 'mailto:' && !!url.pathname; } catch { return false; }
 }
 
+const SafeLink = Link.extend({
+  renderHTML({ HTMLAttributes }) {
+    const attrs = mergeAttributes(this.options.HTMLAttributes, HTMLAttributes);
+    if (!safeUrl(attrs.href)) return ['span', {}, 0];
+    if (internalRef(attrs.href)) { delete attrs.target; delete attrs.rel; attrs.title = 'Ctrl/Cmd-click to open internal link'; }
+    return ['a', attrs, 0];
+  },
+}).configure({ openOnClick: false, autolink: false, linkOnPaste: false, isAllowedUri: safeUrl,
+  HTMLAttributes: { target: '_blank', rel: 'noopener noreferrer nofollow' } });
+
+// A reopened session owns the shared key, including while an old request finishes.
+const draftOwners = new WeakMap();
+
 // A draft is deleted only after the exact sent generation has been acknowledged.
 export class DraftSession {
-  constructor({ key, document, save, onFinish, storage = localStorage, changed = () => {} }) {
+  constructor({ key, document, save, onFinish, autosave = true, storage = localStorage, changed = () => {} }) {
     this.key = `rich-draft:${key}`; this.storage = storage; this.remote = document;
     this.document = structuredClone(document); this.send = save; this.changed = changed; this.onFinish = onFinish;
+    this.autosave = autosave; this.owner = crypto.randomUUID();
+    if (!draftOwners.has(storage)) draftOwners.set(storage, new Map());
+    draftOwners.get(storage).set(this.key, this.owner);
     this.generation = 0; this.savedGeneration = 0; this.saving = false; this.conflict = null; this.error = null; this.disposed = false;
     try {
-      const draft = JSON.parse(storage.getItem(this.key));
+      this.lastDraft = storage.getItem(this.key);
+      const draft = JSON.parse(this.lastDraft);
       if (draft?.document) {
         this.document = draft.document; this.generation = 1;
         if (draft.baseRevision !== document.revision) this.conflict = document;
         this.recovered = true;
       }
     } catch { this.error = 'Local draft storage unavailable'; }
+    if (this.recovered) this.retain();
   }
   get dirty() { return this.generation !== this.savedGeneration; }
+  ownsDraft() {
+    return draftOwners.get(this.storage)?.get(this.key) === this.owner
+      && this.storage.getItem(this.key) === this.lastDraft;
+  }
+  removeDraft(generation = this.generation) {
+    if (!this.ownsDraft()) return;
+    const draft = JSON.parse(this.storage.getItem(this.key));
+    if (draft?.owner === this.owner && draft.generation === generation) {
+      this.storage.removeItem(this.key); this.lastDraft = null;
+    }
+  }
   retain() {
-    try { this.storage.setItem(this.key, JSON.stringify({ document: this.document, baseRevision: this.remote.revision })); }
+    try {
+      if (!this.ownsDraft()) return;
+      const draft = JSON.stringify({ document: this.document, baseRevision: this.remote.revision,
+        owner: this.owner, generation: this.generation });
+      this.storage.setItem(this.key, draft); this.lastDraft = draft;
+    }
     catch { this.error = 'Could not retain local draft. Keep this page open and save.'; }
   }
   edit(fields) {
     Object.assign(this.document, fields); this.generation++; this.retain(); this.changed();
-    clearTimeout(this.timer); if (!this.conflict) this.timer = setTimeout(() => this.save(), 900);
+    clearTimeout(this.timer); if (this.autosave && !this.conflict && !this.disposed) this.timer = setTimeout(() => this.save(), 900);
   }
   async save() {
     clearTimeout(this.timer);
-    if (!this.dirty || this.conflict) return false;
-    if (this.saving) { this.timer = setTimeout(() => this.save(), 150); return false; }
+    if (!this.dirty || this.conflict || this.disposed) return false;
+    if (this.saving) { if (this.autosave) this.timer = setTimeout(() => this.save(), 150); return false; }
     const generation = this.generation, sent = structuredClone(this.document);
     this.saving = true; this.error = null; this.changed();
     try {
@@ -52,7 +93,7 @@ export class DraftSession {
       this.remote = result; this.document.revision = result.revision; this.savedGeneration = generation;
       if (!this.dirty) {
         this.document = structuredClone(result);
-        try { this.storage.removeItem(this.key); } catch { /* saved server-side */ }
+        try { this.removeDraft(generation); } catch { /* saved server-side */ }
       } else this.retain();
       this.recovered = false;
       return true;
@@ -61,7 +102,7 @@ export class DraftSession {
       this.error = error.message || 'Save failed'; this.retain(); return false;
     } finally {
       this.saving = false; this.changed();
-      if (!this.disposed && this.dirty && !this.conflict && !this.error) this.timer = setTimeout(() => this.save(), 0);
+      if (this.autosave && !this.disposed && this.dirty && !this.conflict && !this.error) this.timer = setTimeout(() => this.save(), 0);
     }
   }
   async finish() {
@@ -87,7 +128,7 @@ export class DraftSession {
     clearTimeout(this.timer); this.remote = this.conflict || this.remote;
     this.document = structuredClone(this.remote); this.savedGeneration = this.generation;
     this.conflict = null; this.error = null; this.recovered = false;
-    this.storage.removeItem(this.key); this.changed();
+    this.removeDraft(); this.changed();
   }
   keepDraft() {
     if (!this.conflict) return;
@@ -102,8 +143,12 @@ export class DraftSession {
 const sessions = new Set();
 export function track(session) { sessions.add(session); return () => { session.dispose(); sessions.delete(session); }; }
 export const pending = () => [...sessions].some(session => session.dirty || session.saving);
-export async function flush() { await Promise.all([...sessions].map(session => session.save())); }
-export async function finishAll() { return (await Promise.all([...sessions].map(session => session.onFinish ? session.finish() : session.dirty ? session.save() : true))).every(Boolean); }
+export async function flush() { await Promise.all([...sessions].filter(session => session.autosave).map(session => session.save())); }
+export async function finishAll() { return (await Promise.all([...sessions].map(session => {
+  // Navigation retains explicitly reviewed drafts; it never authorizes a plan PUT.
+  if (!session.autosave) { if (session.dirty) session.retain(); return true; }
+  return session.onFinish ? session.finish() : session.dirty ? session.save() : true;
+}))).every(Boolean); }
 export function detach() { for (const session of sessions) session.dispose(); sessions.clear(); }
 
 export function mount(element, options) {
@@ -122,8 +167,7 @@ export function mount(element, options) {
   const editor = new Editor({
     element: surface, content: session.document.body || empty(),
     extensions: [StarterKit.configure({ heading: { levels: [1, 2, 3] }, strike: false, horizontalRule: false,
-      link: { openOnClick: false, autolink: false, linkOnPaste: false, isAllowedUri: safeUrl,
-        HTMLAttributes: { target: '_blank', rel: 'noopener noreferrer nofollow' } } }), TaskList, TaskItem.configure({ nested: true }),
+      link: false }), SafeLink, TaskList, TaskItem.configure({ nested: true }),
       ...(options.meeting ? [TimestampExtension.configure({ context: options.timingContext, ...(options.clock ? { clock: options.clock } : {}) })] : [])],
     editorProps: {
       attributes: { role: 'textbox', 'aria-label': options.label || 'Note body', 'aria-multiline': 'true' },
@@ -144,6 +188,12 @@ export function mount(element, options) {
       },
     },
     onUpdate: () => session.edit({ body: editor.getJSON() }),
+  });
+  surface.addEventListener('click', event => {
+    const anchor = event.target.closest?.('a');
+    if (anchor && internalRef(anchor.getAttribute('href')) && (event.metaKey || event.ctrlKey)) {
+      event.preventDefault(); window.location.hash = anchor.getAttribute('href');
+    }
   });
   const commands = [
     ['Paragraph', () => editor.chain().focus().setParagraph().run()],
@@ -195,6 +245,44 @@ export function mount(element, options) {
     const update = () => { if (states[label]) button.setAttribute('aria-pressed', String(editor.isActive(states[label]))); };
     editor.on('transaction', update); update();
   }
+  if (options.searchRefs) {
+    const pickerButton = document.createElement('button'); pickerButton.type = 'button';
+    pickerButton.textContent = 'Internal link'; pickerButton.setAttribute('aria-label', 'Insert internal link');
+    pickerButton.onmousedown = event => event.preventDefault();
+    pickerButton.onclick = () => {
+      const selection = { from: editor.state.selection.from, to: editor.state.selection.to };
+      const panel = document.createElement('div'); panel.setAttribute('role', 'group'); panel.setAttribute('aria-label', 'Internal link picker');
+      const input = document.createElement('input'); input.type = 'search'; input.maxLength = 200; input.setAttribute('aria-label', 'Search local notes and meetings');
+      const results = document.createElement('div'), message = document.createElement('div'); message.setAttribute('role', 'status');
+      const close = document.createElement('button'); close.type = 'button'; close.textContent = 'Cancel';
+      let sequence = 0;
+      const dismiss = () => { sequence++; panel.remove(); pickerButton.disabled = false; pickerButton.focus(); };
+      close.onclick = dismiss; panel.onkeydown = event => { if (event.key === 'Escape') { event.preventDefault(); dismiss(); } };
+      const search = async () => {
+        const request = ++sequence; results.replaceChildren(); message.textContent = 'Searching...';
+        try {
+          const entries = await options.searchRefs(input.value);
+          if (request !== sequence || !panel.isConnected) return;
+          message.textContent = entries.length ? '' : 'No matching notes or meetings.';
+          for (const entry of entries) {
+            if (!internalRef(entry.href) || entry.availability === 'missing') continue;
+            const choice = document.createElement('button'); choice.type = 'button';
+            choice.textContent = `${entry.title} (${entry.kind}${entry.archived ? ', archived' : ''})`;
+            choice.onclick = () => {
+              editor.chain().focus().setTextSelection(selection).run();
+              if (selection.from === selection.to) editor.commands.insertContent({ type: 'text', text: entry.title, marks: [{ type: 'link', attrs: { href: entry.href } }] });
+              else editor.chain().focus().setLink({ href: entry.href }).run();
+              dismiss();
+            };
+            results.append(choice);
+          }
+        } catch { if (request === sequence && panel.isConnected) message.textContent = 'Search failed. Type to retry.'; }
+      };
+      input.oninput = search; panel.append(input, message, results, close); controls.before(panel);
+      pickerButton.disabled = true; input.focus(); search();
+    };
+    toolbar.append(pickerButton);
+  }
   const updateFormat = () => { format.value = editor.isActive('heading') ? 'heading' + editor.getAttributes('heading').level : editor.isActive('codeBlock') ? 'codeBlock' : 'paragraph'; };
   editor.on('transaction', updateFormat); updateFormat();
   const externalChanged = options.changed;
@@ -228,7 +316,8 @@ export function render(documentBody) {
         const tag = { bold: 'strong', italic: 'em', underline: 'u', code: 'code', link: 'a' }[mark.type];
         if (!tag || tag === 'a' && !safeUrl(mark.attrs?.href)) continue;
         const wrapper = document.createElement(tag);
-        if (tag === 'a') { wrapper.href = mark.attrs.href; wrapper.target = '_blank'; wrapper.rel = 'noopener noreferrer'; }
+        if (tag === 'a') { wrapper.href = mark.attrs.href;
+          if (!internalRef(mark.attrs.href)) { wrapper.target = '_blank'; wrapper.rel = 'noopener noreferrer'; } }
         wrapper.append(element); element = wrapper;
       }
       return element;

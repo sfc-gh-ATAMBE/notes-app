@@ -19,6 +19,9 @@ CHILDREN = {
 def safe_url(value):
     if not isinstance(value, str) or len(value) > 4096 or re.search(r"[\s\x00-\x1f\x7f]", value):
         return False
+    from .context_refs import internal_ref
+    if internal_ref(value):
+        return True
     try:
         url = urlsplit(value)
         return (url.scheme.lower() in ("http", "https") and bool(url.hostname) and not url.username and not url.password

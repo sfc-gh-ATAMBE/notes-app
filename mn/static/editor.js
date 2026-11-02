@@ -27,6 +27,7 @@ var MNEditor = (() => {
     finishAll: () => finishAll,
     flush: () => flush,
     fromMarkdown: () => fromMarkdown,
+    internalRef: () => internalRef,
     mount: () => mount,
     pending: () => pending,
     recoverMeetingDrafts: () => recoverMeetingDrafts,
@@ -20764,6 +20765,7 @@ ${prefix}
       return plugins;
     }
   });
+  var src_default = Link;
 
   // node_modules/@tiptap/extension-list/dist/index.js
   var ListItemName$1 = "listItem";
@@ -23168,13 +23170,13 @@ ${prefix}
       return extensions;
     }
   });
-  var src_default = StarterKit;
+  var src_default2 = StarterKit;
 
   // node_modules/@tiptap/extension-task-list/dist/index.js
-  var src_default2 = TaskList;
+  var src_default3 = TaskList;
 
   // node_modules/@tiptap/extension-task-item/dist/index.js
-  var src_default3 = TaskItem;
+  var src_default4 = TaskItem;
 
   // node_modules/marked/lib/marked.esm.js
   function M() {
@@ -25788,12 +25790,18 @@ ${line}
   });
 
   // mn/editor.js
-  var markdown = new MarkdownManager({ extensions: [src_default, src_default2, src_default3] });
+  var markdown = new MarkdownManager({ extensions: [src_default2, src_default3, src_default4] });
   var fromMarkdown = (text) => markdown.parse(text);
   var toMarkdown = (body) => markdown.serialize(body);
   var empty2 = () => ({ type: "doc", content: [{ type: "paragraph" }] });
+  function internalRef(value) {
+    const id2 = "[A-Za-z0-9_-]{1,200}", block = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
+    const pattern = new RegExp(`^#/ref/((?:page|meeting|todo):${id2}|document:${id2}(?::${block})?|summary:${id2}:(?:local|zoom|zoom_native)|transcript:${id2}:(?:local|zoom|live)|note:${id2}:[1-9][0-9]{0,18}|slack:[CDG][A-Z0-9]+:[0-9]{1,20}\\.[0-9]{1,10})$`);
+    return typeof value === "string" && !/[\s\u0000-\u001f\u007f]/.test(value) ? pattern.exec(value)?.[1] || null : null;
+  }
   function safeUrl(value) {
-    if (typeof value !== "string" || /[\s\u0000-\u001f\u007f]/.test(value)) return false;
+    if (typeof value !== "string" || value.length > 4096 || /[\s\u0000-\u001f\u007f]/.test(value)) return false;
+    if (internalRef(value)) return true;
     try {
       const url = new URL(value);
       return ["http:", "https:"].includes(url.protocol) && !!url.hostname && !url.username && !url.password || url.protocol === "mailto:" && !!url.pathname;
@@ -25801,8 +25809,27 @@ ${line}
       return false;
     }
   }
+  var SafeLink = src_default.extend({
+    renderHTML({ HTMLAttributes }) {
+      const attrs = mergeAttributes(this.options.HTMLAttributes, HTMLAttributes);
+      if (!safeUrl(attrs.href)) return ["span", {}, 0];
+      if (internalRef(attrs.href)) {
+        delete attrs.target;
+        delete attrs.rel;
+        attrs.title = "Ctrl/Cmd-click to open internal link";
+      }
+      return ["a", attrs, 0];
+    }
+  }).configure({
+    openOnClick: false,
+    autolink: false,
+    linkOnPaste: false,
+    isAllowedUri: safeUrl,
+    HTMLAttributes: { target: "_blank", rel: "noopener noreferrer nofollow" }
+  });
+  var draftOwners = /* @__PURE__ */ new WeakMap();
   var DraftSession = class {
-    constructor({ key: key2, document: document2, save, onFinish, storage = localStorage, changed = () => {
+    constructor({ key: key2, document: document2, save, onFinish, autosave = true, storage = localStorage, changed = () => {
     } }) {
       this.key = `rich-draft:${key2}`;
       this.storage = storage;
@@ -25811,6 +25838,10 @@ ${line}
       this.send = save;
       this.changed = changed;
       this.onFinish = onFinish;
+      this.autosave = autosave;
+      this.owner = crypto.randomUUID();
+      if (!draftOwners.has(storage)) draftOwners.set(storage, /* @__PURE__ */ new Map());
+      draftOwners.get(storage).set(this.key, this.owner);
       this.generation = 0;
       this.savedGeneration = 0;
       this.saving = false;
@@ -25818,7 +25849,8 @@ ${line}
       this.error = null;
       this.disposed = false;
       try {
-        const draft = JSON.parse(storage.getItem(this.key));
+        this.lastDraft = storage.getItem(this.key);
+        const draft = JSON.parse(this.lastDraft);
         if (draft?.document) {
           this.document = draft.document;
           this.generation = 1;
@@ -25828,13 +25860,33 @@ ${line}
       } catch {
         this.error = "Local draft storage unavailable";
       }
+      if (this.recovered) this.retain();
     }
     get dirty() {
       return this.generation !== this.savedGeneration;
     }
+    ownsDraft() {
+      return draftOwners.get(this.storage)?.get(this.key) === this.owner && this.storage.getItem(this.key) === this.lastDraft;
+    }
+    removeDraft(generation = this.generation) {
+      if (!this.ownsDraft()) return;
+      const draft = JSON.parse(this.storage.getItem(this.key));
+      if (draft?.owner === this.owner && draft.generation === generation) {
+        this.storage.removeItem(this.key);
+        this.lastDraft = null;
+      }
+    }
     retain() {
       try {
-        this.storage.setItem(this.key, JSON.stringify({ document: this.document, baseRevision: this.remote.revision }));
+        if (!this.ownsDraft()) return;
+        const draft = JSON.stringify({
+          document: this.document,
+          baseRevision: this.remote.revision,
+          owner: this.owner,
+          generation: this.generation
+        });
+        this.storage.setItem(this.key, draft);
+        this.lastDraft = draft;
       } catch {
         this.error = "Could not retain local draft. Keep this page open and save.";
       }
@@ -25845,13 +25897,13 @@ ${line}
       this.retain();
       this.changed();
       clearTimeout(this.timer);
-      if (!this.conflict) this.timer = setTimeout(() => this.save(), 900);
+      if (this.autosave && !this.conflict && !this.disposed) this.timer = setTimeout(() => this.save(), 900);
     }
     async save() {
       clearTimeout(this.timer);
-      if (!this.dirty || this.conflict) return false;
+      if (!this.dirty || this.conflict || this.disposed) return false;
       if (this.saving) {
-        this.timer = setTimeout(() => this.save(), 150);
+        if (this.autosave) this.timer = setTimeout(() => this.save(), 150);
         return false;
       }
       const generation = this.generation, sent = structuredClone(this.document);
@@ -25866,7 +25918,7 @@ ${line}
         if (!this.dirty) {
           this.document = structuredClone(result);
           try {
-            this.storage.removeItem(this.key);
+            this.removeDraft(generation);
           } catch {
           }
         } else this.retain();
@@ -25880,7 +25932,7 @@ ${line}
       } finally {
         this.saving = false;
         this.changed();
-        if (!this.disposed && this.dirty && !this.conflict && !this.error) this.timer = setTimeout(() => this.save(), 0);
+        if (this.autosave && !this.disposed && this.dirty && !this.conflict && !this.error) this.timer = setTimeout(() => this.save(), 0);
       }
     }
     async finish() {
@@ -25918,7 +25970,7 @@ ${line}
       this.conflict = null;
       this.error = null;
       this.recovered = false;
-      this.storage.removeItem(this.key);
+      this.removeDraft();
       this.changed();
     }
     keepDraft() {
@@ -25947,10 +25999,16 @@ ${line}
   }
   var pending = () => [...sessions].some((session) => session.dirty || session.saving);
   async function flush() {
-    await Promise.all([...sessions].map((session) => session.save()));
+    await Promise.all([...sessions].filter((session) => session.autosave).map((session) => session.save()));
   }
   async function finishAll() {
-    return (await Promise.all([...sessions].map((session) => session.onFinish ? session.finish() : session.dirty ? session.save() : true))).every(Boolean);
+    return (await Promise.all([...sessions].map((session) => {
+      if (!session.autosave) {
+        if (session.dirty) session.retain();
+        return true;
+      }
+      return session.onFinish ? session.finish() : session.dirty ? session.save() : true;
+    }))).every(Boolean);
   }
   function detach() {
     for (const session of sessions) session.dispose();
@@ -25984,20 +26042,15 @@ ${line}
       element: surface,
       content: session.document.body || empty2(),
       extensions: [
-        src_default.configure({
+        src_default2.configure({
           heading: { levels: [1, 2, 3] },
           strike: false,
           horizontalRule: false,
-          link: {
-            openOnClick: false,
-            autolink: false,
-            linkOnPaste: false,
-            isAllowedUri: safeUrl,
-            HTMLAttributes: { target: "_blank", rel: "noopener noreferrer nofollow" }
-          }
+          link: false
         }),
-        src_default2,
-        src_default3.configure({ nested: true }),
+        SafeLink,
+        src_default3,
+        src_default4.configure({ nested: true }),
         ...options.meeting ? [TimestampExtension.configure({ context: options.timingContext, ...options.clock ? { clock: options.clock } : {} })] : []
       ],
       editorProps: {
@@ -26023,6 +26076,13 @@ ${line}
         }
       },
       onUpdate: () => session.edit({ body: editor.getJSON() })
+    });
+    surface.addEventListener("click", (event) => {
+      const anchor = event.target.closest?.("a");
+      if (anchor && internalRef(anchor.getAttribute("href")) && (event.metaKey || event.ctrlKey)) {
+        event.preventDefault();
+        window.location.hash = anchor.getAttribute("href");
+      }
     });
     const commands = [
       ["Paragraph", () => editor.chain().focus().setParagraph().run()],
@@ -26095,6 +26155,74 @@ ${line}
       editor.on("transaction", update);
       update();
     }
+    if (options.searchRefs) {
+      const pickerButton = document.createElement("button");
+      pickerButton.type = "button";
+      pickerButton.textContent = "Internal link";
+      pickerButton.setAttribute("aria-label", "Insert internal link");
+      pickerButton.onmousedown = (event) => event.preventDefault();
+      pickerButton.onclick = () => {
+        const selection = { from: editor.state.selection.from, to: editor.state.selection.to };
+        const panel = document.createElement("div");
+        panel.setAttribute("role", "group");
+        panel.setAttribute("aria-label", "Internal link picker");
+        const input = document.createElement("input");
+        input.type = "search";
+        input.maxLength = 200;
+        input.setAttribute("aria-label", "Search local notes and meetings");
+        const results = document.createElement("div"), message = document.createElement("div");
+        message.setAttribute("role", "status");
+        const close2 = document.createElement("button");
+        close2.type = "button";
+        close2.textContent = "Cancel";
+        let sequence = 0;
+        const dismiss = () => {
+          sequence++;
+          panel.remove();
+          pickerButton.disabled = false;
+          pickerButton.focus();
+        };
+        close2.onclick = dismiss;
+        panel.onkeydown = (event) => {
+          if (event.key === "Escape") {
+            event.preventDefault();
+            dismiss();
+          }
+        };
+        const search = async () => {
+          const request = ++sequence;
+          results.replaceChildren();
+          message.textContent = "Searching...";
+          try {
+            const entries2 = await options.searchRefs(input.value);
+            if (request !== sequence || !panel.isConnected) return;
+            message.textContent = entries2.length ? "" : "No matching notes or meetings.";
+            for (const entry of entries2) {
+              if (!internalRef(entry.href) || entry.availability === "missing") continue;
+              const choice = document.createElement("button");
+              choice.type = "button";
+              choice.textContent = `${entry.title} (${entry.kind}${entry.archived ? ", archived" : ""})`;
+              choice.onclick = () => {
+                editor.chain().focus().setTextSelection(selection).run();
+                if (selection.from === selection.to) editor.commands.insertContent({ type: "text", text: entry.title, marks: [{ type: "link", attrs: { href: entry.href } }] });
+                else editor.chain().focus().setLink({ href: entry.href }).run();
+                dismiss();
+              };
+              results.append(choice);
+            }
+          } catch {
+            if (request === sequence && panel.isConnected) message.textContent = "Search failed. Type to retry.";
+          }
+        };
+        input.oninput = search;
+        panel.append(input, message, results, close2);
+        controls.before(panel);
+        pickerButton.disabled = true;
+        input.focus();
+        search();
+      };
+      toolbar.append(pickerButton);
+    }
     const updateFormat = () => {
       format.value = editor.isActive("heading") ? "heading" + editor.getAttributes("heading").level : editor.isActive("codeBlock") ? "codeBlock" : "paragraph";
     };
@@ -26147,8 +26275,10 @@ ${line}
           const wrapper = document.createElement(tag2);
           if (tag2 === "a") {
             wrapper.href = mark.attrs.href;
-            wrapper.target = "_blank";
-            wrapper.rel = "noopener noreferrer";
+            if (!internalRef(mark.attrs.href)) {
+              wrapper.target = "_blank";
+              wrapper.rel = "noopener noreferrer";
+            }
           }
           wrapper.append(element2);
           element2 = wrapper;

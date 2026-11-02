@@ -46,6 +46,47 @@ const storage = () => { const data = new Map(); return { getItem: key => data.ge
   session = new DraftSession({ key: 'stale', document: latest, storage: store, save: async () => latest });
   assert.equal(session.conflict.revision, 4); assert.equal(await session.save(), false); assert.ok(store.data.size); session.dispose();
 
+  // Late success/409/error from a disposed session cannot erase or replace a reopened draft.
+  for (const outcome of ['success', '409', 'error']) {
+    for (const newerDuringSave of [false, true]) {
+      store = storage(); let settle;
+      const old = new DraftSession({ key: 'reopened', document: initial, storage: store,
+        save: sent => new Promise((resolve, reject) => { settle = () => outcome === 'success'
+          ? resolve({ ...sent, revision: 4 })
+          : reject(Object.assign(new Error(outcome), outcome === '409' ? { status: 409, data: { document: latest } } : {})); }) });
+      old.edit({ title: 'Old sent' }); const flight = old.save();
+      if (newerDuringSave) old.edit({ title: 'Old unsent' });
+      old.dispose();
+      const reopened = new DraftSession({ key: 'reopened', document: initial, storage: store, autosave: false,
+        save: async sent => ({ ...sent, revision: 5 }) });
+      reopened.edit({ title: 'New session draft' });
+      const retained = store.getItem('rich-draft:reopened');
+      settle(); await flight;
+      assert.equal(store.getItem('rich-draft:reopened'), retained, outcome + ' leaves newer owner/generation untouched');
+      old.dispose(); assert.equal(store.getItem('rich-draft:reopened'), retained);
+      reopened.dispose();
+    }
+  }
+  // Storage writes from another tab also supersede this session's last retained value.
+  store = storage(); let settleOtherTab;
+  const otherTab = new DraftSession({ key: 'other-tab', document: initial, storage: store,
+    save: sent => new Promise(resolve => { settleOtherTab = () => resolve({ ...sent, revision: 4 }); }) });
+  otherTab.edit({ title: 'This tab' }); const otherTabFlight = otherTab.save(); otherTab.dispose();
+  const externalDraft = JSON.stringify({ document: { ...initial, title: 'Other tab' }, baseRevision: 3, owner: 'external', generation: 7 });
+  store.setItem('rich-draft:other-tab', externalDraft); settleOtherTab(); await otherTabFlight;
+  assert.equal(store.getItem('rich-draft:other-tab'), externalDraft);
+  // Explicit-save sessions participate in pending/navigation without implicit writes.
+  store = storage(); let settleExplicit, explicitWrites = 0;
+  const explicit = new DraftSession({ key: 'explicit', document: initial, storage: store, autosave: false,
+    save: sent => { explicitWrites++; return new Promise(resolve => { settleExplicit = () => resolve({ ...sent, revision: 4 }); }); } });
+  const untrack = window.MNEditor.track(explicit);
+  explicit.edit({ title: 'Reviewed' }); assert.equal(window.MNEditor.pending(), true);
+  await window.MNEditor.flush(); await window.MNEditor.finishAll(); assert.equal(explicitWrites, 0);
+  const explicitFlight = explicit.save(); explicit.edit({ title: 'Not reviewed yet' }); settleExplicit(); await explicitFlight;
+  await new Promise(resolve => window.setTimeout(resolve, 1000));
+  assert.equal(explicitWrites, 1); assert.ok(explicit.dirty); assert.equal(explicit.timer, undefined);
+  assert.ok(store.getItem('rich-draft:explicit')); untrack(); assert.equal(window.MNEditor.pending(), false);
+
   // Completion is distinct from autosave, including finish while a save is in flight.
   let completions = [], acknowledged;
   const completion = new DraftSession({ key: 'completion', document: initial, storage: storage(),

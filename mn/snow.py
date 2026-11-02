@@ -94,9 +94,10 @@ def start_signin():
     return session_status()
 
 
-def complete_existing(prompt: str, model: str | None = None, max_tokens: int = 8192) -> str:
+def complete_existing(prompt: str, model: str | None = None, max_tokens: int = 8192,
+                      *, timeout: int | None = None) -> str:
     try:
-        return complete(prompt, model, max_tokens, existing_session_only=True)
+        return complete(prompt, model, max_tokens, existing_session_only=True, timeout=timeout)
     except snowflake.connector.Error as exc:
         if str(getattr(exc, 'sqlstate', '')).startswith(('08', '28')) or getattr(exc, 'errno', None) in (390110, 390111, 390112, 390114):
             with _lock:
@@ -106,14 +107,14 @@ def complete_existing(prompt: str, model: str | None = None, max_tokens: int = 8
 
 
 def complete(prompt: str, model: str | None = None, max_tokens: int = 8192,
-             *, existing_session_only=False) -> str:
+             *, existing_session_only=False, timeout=None) -> str:
     cfg = config.load()
     if existing_session_only:
         with _lock:
             conn = _conns.get(cfg["snowflake_role"])
             if conn is None or conn.is_closed():
                 raise SessionRequired("Sign in to Snowflake to enable Slack suggestions.")
-        query = lambda role, sql, params: _query_existing(conn, sql, params)
+        query = lambda role, sql, params: _query_existing(conn, sql, params, timeout=timeout)
     else:
         query = _query
     rows = query(
@@ -128,11 +129,14 @@ def complete(prompt: str, model: str | None = None, max_tokens: int = 8192,
     return out
 
 
-def _query_existing(conn, sql, params):
+def _query_existing(conn, sql, params, *, timeout=None):
     # Never reconnect here: even an expired session must fail without opening an SSO browser.
     cur = conn.cursor()
     try:
-        cur.execute(sql, params)
+        if timeout is None:
+            cur.execute(sql, params)
+        else:
+            cur.execute(sql, params, timeout=timeout)
         return cur.fetchall()
     finally:
         cur.close()

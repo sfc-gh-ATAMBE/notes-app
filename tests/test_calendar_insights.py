@@ -262,11 +262,18 @@ class CalendarInsights(unittest.TestCase):
             failed.assert_called_once()
         session = mock.Mock()
         session.call_json.return_value = {"events": [], "nextPageToken": "more"}
-        with mock.patch.object(calendar_nova.nova, "Session", return_value=session):
+        class FixedDateTime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return cls.fromtimestamp(self.now, tz)
+
+        with mock.patch.object(calendar_nova.nova, "Session", return_value=session), \
+                mock.patch.object(calendar_nova, "datetime", FixedDateTime):
             with self.assertRaises(ValueError):
                 calendar_nova.fetch_raw()
             self.assertEqual(session.call_json.call_count, 10)
-            self.assertIn("T00:00:00-07:00", session.call_json.call_args_list[0].args[1]["timeMin"])
+            self.assertEqual(session.call_json.call_args_list[0].args[1]["timeMin"],
+                             "2026-10-28T00:00:00-07:00")
 
     def test_successful_pull_runs_check_and_reminders_skip_location(self):
         with mock.patch.object(calendar_nova, "fetch_raw", return_value={"ok": True, "source": "nova", "events": []}), \

@@ -7,6 +7,12 @@ const root = path.join(__dirname, '..');
 const html = fs.readFileSync(path.join(root, 'mn/static/index.html'), 'utf8').replace(/<script[^>]*><\/script>/g, '');
 const dom = new JSDOM(html, { url: 'http://127.0.0.1:8787/#/w/atlas', runScripts: 'outside-only', pretendToBeVisual: true });
 const win = dom.window, doc = win.document;
+const RealDate = win.Date;
+const fixedNow = new RealDate(2026, 10, 1, 12).getTime();
+win.Date = class FixedDate extends RealDate {
+  constructor(...args) { super(...(args.length ? args : [fixedNow])); }
+  static now() { return fixedNow; }
+};
 win.structuredClone = structuredClone; win.CSS = { escape: value => value }; win.confirm = () => true;
 const errors = []; win.alert = message => errors.push(message); win.prompt = () => 'Meeting title';
 const body = text => ({ type: 'doc', content: [{ type: 'paragraph', content: [{ type: 'text', text }] }] });

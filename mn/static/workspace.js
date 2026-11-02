@@ -40,7 +40,9 @@ function renderNotesNavigation() {
 }
 function disposeEditors() { clearTimeout(workspaceUI.overviewTimer); for (const editor of workspaceUI.editors) editor.destroy(); workspaceUI.editors = []; workspaceUI.noteEditors.clear(); }
 function bindEditor(element, options) {
-  const result = MNEditor.mount(element, options); workspaceUI.editors.push(result); return result;
+  const result = MNEditor.mount(element, { ...options,
+    ...(/^(page:|meeting-document:)/.test(options.key) ? { searchRefs: q => api('/api/context-refs/search?q=' + encodeURIComponent(q)) } : {}) });
+  workspaceUI.editors.push(result); return result;
 }
 function workspaceTree(selected) {
   const branch = parent => workspaceUI.streams.filter(stream => stream.parent_id === parent).map(stream =>
@@ -186,7 +188,8 @@ async function notePage(key) {
     <label><input id="pagePinned" type="checkbox"> Pinned</label></div>
     <label>Title <input id="pageTitle" class="text"></label><label>Pin order <input id="pinOrder" type="number" min="0" max="100000"></label>
     <label>Workstream <select id="pageAssignment">${streamOptions(document.workstream_id)}</select></label><div id="pageEditor"></div>
-    <button id="pageExport">Download Markdown</button></section>`;
+    <button id="pageExport">Download Markdown</button><div id="pageReferences"></div></section>`;
+  referencePanel($('#pageReferences'), 'page:' + key);
   const controller = bindEditor($('#pageEditor'), { key: `page:${key}`, document,
     save: (value, revision) => api(endpoint, { method: 'PUT', body: { base_revision: revision, fields: { title: value.title, body: value.body, workstream_id: value.workstream_id, pinned: !!value.pinned, pin_order: value.pin_order } } }),
     onFinish: value => api(endpoint + '/finish', { method: 'POST', body: { base_revision: value.revision } }),
@@ -214,7 +217,466 @@ async function notePage(key) {
     } catch (error) { alertErr(error); }
   };
 }
+async function referencePanel(element, ref) {
+  element.setAttribute('aria-label', 'Document links and backlinks');
+  const title = document.createElement('h3'); title.textContent = 'Links and backlinks';
+  const refresh = document.createElement('button'); refresh.type = 'button'; refresh.textContent = 'Refresh links';
+  const content = document.createElement('div'); content.setAttribute('role', 'status'); element.replaceChildren(title, refresh, content);
+  let sequence = 0;
+  const load = async () => {
+    const request = ++sequence; content.textContent = 'Loading links...';
+    try {
+      const data = await api('/api/context-refs/resolve?ref=' + encodeURIComponent(ref));
+      if (request !== sequence || !element.isConnected) return;
+      content.replaceChildren();
+      for (const [label, entries, field] of [['Links', data.links, 'target'], ['Backlinks', data.backlinks, 'source']]) {
+        const heading = document.createElement('strong'); heading.textContent = label; content.append(heading);
+        const list = document.createElement('ul');
+        for (const entry of entries) {
+          const resource = entry[field], row = document.createElement('li');
+          const link = document.createElement('a'); link.href = resource.href;
+          link.textContent = `${resource.title}${resource.availability === 'missing' ? ' (missing)' : resource.archived ? ' (archived)' : ''}`;
+          row.append(link); list.append(row);
+        }
+        if (!entries.length) { const row = document.createElement('li'); row.textContent = 'None'; list.append(row); }
+        content.append(list);
+      }
+    } catch { if (request === sequence && element.isConnected) content.textContent = 'Could not load links. Refresh to retry.'; }
+  };
+  refresh.onclick = load; load();
+}
+
+async function openContextRef(ref) {
+  const destination = location.hash;
+  const data = await api('/api/context-refs/resolve?ref=' + encodeURIComponent(ref));
+  if (location.hash !== destination) return;
+  const resource = data.resource;
+  if (resource.kind === 'todo' && resource.availability !== 'missing') {
+    history.replaceState(null, '', '#/task/' + encodeURIComponent(resource.ref.split(':')[1]));
+    renderedHash = location.hash; route(); return;
+  }
+  if (!resource.navigation_url || resource.availability === 'missing') {
+    view.textContent = `Unavailable reference: ${resource.title}. The historical reference is retained.`; return;
+  }
+  if (/^#\/(?:m|p)\//.test(resource.navigation_url) || resource.navigation_url === '#/tasks') {
+    history.replaceState(null, '', resource.navigation_url); renderedHash = location.hash; route();
+  } else {
+    view.replaceChildren();
+    const label = document.createElement('p'); label.textContent = 'Retained Slack evidence only; a complete thread has not been fetched.';
+    const link = document.createElement('a'); link.textContent = 'Open retained Slack source';
+    if (MNEditor.safeUrl(resource.navigation_url) && resource.navigation_url.startsWith('https://')) {
+      link.href = resource.navigation_url; link.target = '_blank'; link.rel = 'noopener noreferrer';
+    }
+    view.append(label, link);
+  }
+}
+
 const documentGlobal = () => window.document;
+
+// Task state is not part of the replace-all TODO array. Textarea plan drafts use
+// the shared retained-draft protocol; polling never remounts the fields/undo stack.
+let taskUI = null;
+function disposeTaskWorkspace() {
+  if (!taskUI) return;
+  taskUI.disposed = true; clearTimeout(taskUI.timer); taskUI.untrack?.(); taskUI = null;
+}
+const taskActiveRuns = new Set(['requested', 'starting', 'running', 'awaiting_approval', 'cancelling']);
+const taskActiveJobs = new Set(['queued', 'running']);
+function taskLink(resource, label) {
+  const link = document.createElement('a'); link.textContent = label || resource.title || resource.ref;
+  const href = resource.href;
+  if (MNEditor.internalRef(href)) link.href = href;
+  else if (MNEditor.safeUrl(href) && /^https?:/.test(href)) {
+    link.href = href; link.target = '_blank'; link.rel = 'noopener noreferrer';
+  }
+  return link;
+}
+function taskPlanDocument(state) {
+  return { revision: state.revision, snapshot_hash: state.snapshot_hash,
+    planText: state.plan ? JSON.stringify(state.plan.plan, null, 2) : '', feedback: '' };
+}
+async function taskWorkspace(id) {
+  const epoch = ++workspaceUI.epoch; disposeEditors(); disposeTaskWorkspace();
+  const ui = taskUI = { id, epoch, disposed: false, busy: false, events: [], after: 0 };
+  const alive = () => taskUI === ui && !ui.disposed && epoch === workspaceUI.epoch;
+  const endpoint = '/api/todos/' + encodeURIComponent(id);
+  view.dataset.tab = 'task'; view.innerHTML = '<section class="card" role="status">Loading task workspace...</section>';
+  try {
+    await todoAwaitSaved(); await todoRefresh(); if (!alive()) return;
+    const [detail, manifest, plan, job, availability] = await Promise.all([
+      api(endpoint + '/detail'), api(endpoint + '/context'), api(endpoint + '/plan'),
+      api(endpoint + '/plan/generation'), api('/api/task-execution/availability')]);
+    if (!alive()) return;
+    Object.assign(ui, { detail, manifest, plan, job, availability, attachments: detail.attached_context });
+  } catch (error) {
+    if (alive()) {
+      view.innerHTML = '<section class="card"><a href="#/tasks">Back to TODOs</a><p role="alert"></p><button>Retry task workspace</button></section>';
+      $('p', view).textContent = error.message; $('button', view).onclick = () => taskWorkspace(id);
+    }
+    return;
+  }
+  view.innerHTML = `<section class="card task-workspace" aria-label="Task workspace">
+    <div class="row"><a href="#/tasks">Back to TODOs</a><h2 tabindex="-1" id="taskHeading"></h2></div>
+    <p id="taskError" role="alert"></p>
+    <label>Title<input id="taskTitle" class="text" maxlength="500"></label>
+    <label>Description<textarea id="taskDescription" rows="3"></textarea></label>
+    <div class="row"><button id="taskSave">Save task</button><span id="taskSaveState" role="status"></span></div>
+    <details id="taskEvidence"><summary>Retained evidence (server-owned)</summary><pre></pre></details>
+    <section aria-labelledby="contextHeading"><h3 id="contextHeading">Context</h3>
+      <h4>Origins (immutable)</h4><ul id="taskOrigins"></ul>
+      <h4>Attached context</h4><ul id="taskAttachments"></ul><button id="taskAttach">Attach local context</button>
+      <div id="taskPicker" hidden role="group" aria-label="Context link picker"><label>Search notes and meetings<input type="search" maxlength="200"></label><button id="pickerClose">Close picker</button><p role="status"></p><div class="picker-results"></div></div>
+      <div id="attachmentConflict" hidden><p role="alert">Context changed elsewhere. Your proposed attachments are retained.</p><button id="attachmentReload">Reload server attachments</button><button id="attachmentKeep">Keep proposed attachments and retry</button></div>
+      <h4>Backlinks (navigation only)</h4><ul id="taskBacklinks"></ul>
+      <details><summary>Full readable context and resource links</summary><button id="taskReadable">Read task context manifest</button><ul id="taskResources"></ul><p id="taskCoverage"></p></details>
+      <div id="taskResource" hidden><h4>Readable resource</h4><p role="status"></p><pre tabindex="0"></pre><button id="resourceClose">Close readable resource</button></div>
+      <button id="contextRefresh">Refresh context and plan status</button>
+    </section>
+    <section aria-labelledby="planHeading"><h3 id="planHeading">Plan</h3><p id="taskPlanState" role="status"></p>
+      <p class="muted">Structured JSON: goal, steps, proposed_reads, proposed_changes, outputs, dependencies, questions, citations, outward_actions. Citations require current resource hashes. Generation uses bounded excerpts, not complete source coverage.</p>
+      <label>Editable plan JSON<textarea id="taskPlan" rows="12" spellcheck="false" aria-describedby="taskPlanSaveState"></textarea></label>
+      <label>Feedback for replanning<textarea id="taskFeedback" rows="2" maxlength="4000"></textarea></label>
+      <p id="taskPlanSaveState" role="status"></p>
+      <div class="row task-controls"><button id="planGenerate">Plan it</button><button id="planSave">Save plan</button><button id="planApprove">Approve saved plan</button><button id="planDiscard">Discard plan</button></div>
+      <div id="planConflict" hidden><p>Conflict: local draft retained. Review the latest context before retrying; stale citations must be updated explicitly.</p><button id="planReload">Reload server (discard local draft)</button><button id="planKeep">Keep draft against latest context</button></div>
+    </section>
+    <section aria-labelledby="runHeading"><h3 id="runHeading">Execution</h3><p id="executionReason" role="status"></p>
+      <p class="muted">App-owned runtime; separate from Desktop chat. Plan approval is not blanket tool permission. Task completion remains manual. Partial effects require review; runs are never automatically replayed.</p>
+      <div class="row"><button id="taskExecute" aria-describedby="executionReason">Execute</button><button id="runCancel" hidden>Cancel run</button></div>
+      <p id="runState" role="status"></p><div id="runPermissions"></div><pre id="runOutput" tabindex="0" aria-label="Run output and events"></pre>
+    </section></section>`;
+  const root = $('.task-workspace', view), field = selector => $(selector, root);
+  const showError = error => { if (alive()) field('#taskError').textContent = error.message || String(error); };
+  const action = async callback => {
+    if (ui.busy || !alive()) return;
+    ui.busy = true; field('#taskError').textContent = ''; controls();
+    try { await callback(); } catch (error) { showError(error); }
+    finally { ui.busy = false; if (alive()) controls(); }
+  };
+  const applyDraft = () => {
+    // Do not reset native textarea undo/selection after save or polling.
+    for (const [selector, value] of [['#taskPlan', ui.session.document.planText]]) {
+      if (field(selector).value !== value) field(selector).value = value;
+    }
+  };
+  ui.session = new MNEditor.DraftSession({ key: 'task-plan:' + id, autosave: false, document: taskPlanDocument(ui.plan),
+    save: async (draft, revision) => {
+      await todoAwaitSaved();
+      if (!alive()) throw new Error('Task workspace closed. Plan draft retained.');
+      let parsed; try { parsed = JSON.parse(draft.planText); } catch { throw new Error('Plan must be valid JSON. Draft retained.'); }
+      try {
+        const result = await api(endpoint + '/plan', { method: 'PUT', body: {
+          base_revision: revision, expected_snapshot_hash: draft.snapshot_hash, plan: parsed } });
+        ui.plan = result;
+        return { ...taskPlanDocument(result), planText: draft.planText, feedback: draft.feedback };
+      } catch (error) {
+        if (error.status === 409 && error.data?.document?.snapshot_hash) {
+          ui.plan = error.data.document; error.data.document = taskPlanDocument(ui.plan);
+        }
+        throw error;
+      }
+    }, changed: () => { if (alive()) controls(); } });
+  ui.untrack = MNEditor.track(ui.session);
+  if (ui.session.recovered && ui.session.document.snapshot_hash !== ui.plan.snapshot_hash) ui.session.conflict = taskPlanDocument(ui.plan);
+  applyDraft();
+  function controls() {
+    const session = ui.session, busy = ui.busy || session.saving;
+    field('#taskHeading').textContent = ui.detail.task.title;
+    field('#taskPlanState').textContent = `Plan: ${ui.plan.state}${ui.plan.plan ? ' - saved revision ' + ui.plan.plan.revision : ''}. Generation: ${ui.job.state}${ui.job.error ? ' - ' + ui.job.error : ''}`;
+    field('#taskPlanSaveState').textContent = session.conflict ? 'Conflict - draft retained.' : session.error ? session.error : session.saving ? 'Saving plan...' : session.dirty ? 'Unsaved local draft (retained)' : 'Saved plan acknowledged';
+    field('#planConflict').hidden = !session.conflict;
+    field('#planSave').disabled = busy || !!session.conflict || !session.dirty;
+    field('#planApprove').disabled = busy || !!session.conflict || !ui.plan.plan || !ui.plan.fresh || taskActiveJobs.has(ui.job.state);
+    field('#planGenerate').disabled = busy || !!session.conflict || taskActiveJobs.has(ui.job.state);
+    field('#planGenerate').textContent = ui.plan.plan ? 'Replan with feedback' : 'Plan it';
+    field('#planDiscard').disabled = busy || !ui.plan.plan;
+    field('#planReload').disabled = field('#planKeep').disabled = busy;
+    field('#executionReason').textContent = ui.availability.available === true ? 'Runtime available. An acknowledged, fresh approval is required.' : ui.availability.reason || 'Execution availability could not be verified; execution disabled.';
+    field('#taskExecute').disabled = busy || ui.availability.available !== true || !ui.plan.ready || session.dirty || !!session.conflict || todo.dirty || todo.saving || taskActiveRuns.has(ui.run?.state) || !!ui.attachmentConflict;
+    field('#taskSave').disabled = ui.busy; field('#taskAttach').disabled = ui.busy || !!ui.attachmentConflict;
+    field('#taskAttachments').querySelectorAll('button').forEach(button => { button.disabled = ui.busy || !!ui.attachmentConflict; });
+    field('#taskSaveState').textContent = todo.failed ? 'Task save failed' : todo.saving ? 'Saving task...' : todo.dirty ? 'Unsaved task changes' : 'Task saves acknowledged';
+    if (ui.run) renderRun();
+  }
+  const draftEdit = () => {
+    ui.session.edit({ planText: field('#taskPlan').value, feedback: field('#taskFeedback').value });
+    // The session's explicit-save mode also covers in-flight completions.
+  };
+  field('#taskPlan').oninput = draftEdit;
+  const feedbackKey = 'task-feedback:' + id;
+  try { field('#taskFeedback').value = localStorage.getItem(feedbackKey) || ui.session.document.feedback || ''; } catch { /* retain in textarea */ }
+  field('#taskFeedback').oninput = () => {
+    try { localStorage.setItem(feedbackKey, field('#taskFeedback').value); }
+    catch { showError(new Error('Feedback draft storage unavailable. Keep this page open.')); }
+  };
+  root.onkeydown = event => {
+    if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 's') {
+      event.preventDefault(); event.stopPropagation(); action(async () => { await todoAwaitSaved(); if (ui.session.dirty) await ui.session.finish(); });
+    }
+  };
+  ui.syncTask = () => {
+    if (!alive()) return;
+    const task = todo.items.find(item => item.id === id);
+    if (!task) { showError(new Error('Task no longer exists in the full TODO list. Reload before editing.')); return; }
+    ui.detail.task = structuredClone(task);
+    for (const [selector, name] of [['#taskTitle', 'title'], ['#taskDescription', 'body']]) {
+      if (field(selector).value !== task[name]) field(selector).value = task[name];
+    }
+    controls();
+  };
+  ui.syncTask();
+  for (const [selector, name] of [['#taskTitle', 'title'], ['#taskDescription', 'body']]) field(selector).oninput = event => {
+    const task = todo.items.find(item => item.id === id);
+    if (!task) { showError(new Error('Task no longer exists in the full TODO list. Reload before editing.')); return; }
+    task[name] = event.target.value; todoEdited(); controls();
+  };
+  field('#taskSave').onclick = () => action(async () => { await todoAwaitSaved(); await refresh(); });
+  field('#taskEvidence pre').textContent = JSON.stringify(ui.detail.evidence || {}, null, 2);
+  function listResources(selector, resources, removable = false) {
+    const list = field(selector); list.replaceChildren();
+    for (const resource of resources) {
+      const row = document.createElement('li'); row.append(taskLink(resource));
+      const status = document.createElement('span'); status.textContent = ` (${resource.availability || 'unresolved'}${resource.archived ? ', archived' : ''})`; row.append(status);
+      if (removable) {
+        const remove = document.createElement('button'); remove.textContent = 'Remove'; remove.disabled = ui.busy || !!ui.attachmentConflict;
+        remove.setAttribute('aria-label', 'Remove attached context: ' + resource.title);
+        remove.onclick = () => changeAttachments(ui.attachments.attachments.filter(item => item.ref !== resource.requested_ref)); row.append(remove);
+      }
+      list.append(row);
+    }
+    if (!resources.length) { const row = document.createElement('li'); row.textContent = 'None'; list.append(row); }
+  }
+  function renderContext() {
+    listResources('#taskOrigins', ui.detail.origin);
+    listResources('#taskBacklinks', ui.detail.backlinks.map(item => item.source));
+    listResources('#taskAttachments', ui.attachments.attachments.map(item => {
+      const resource = ui.manifest.resources.find(resource => resource.requested_ref === item.ref);
+      return { ...resource, requested_ref: item.ref, ref: item.ref, href: '#/ref/' + item.ref, title: item.label || resource?.title || item.ref };
+    }), true);
+    const list = field('#taskResources'); list.replaceChildren();
+    for (const resource of ui.manifest.resources) {
+      const row = document.createElement('li'); row.append(taskLink(resource));
+      const label = document.createElement('span'); label.textContent = ' - ' + resource.coverage; row.append(label);
+      const read = document.createElement('button'); read.textContent = 'Read full resource';
+      read.onclick = () => readResource(resource); row.append(read); list.append(row);
+    }
+    field('#taskCoverage').textContent = `${ui.manifest.coverage}. Omissions: ${JSON.stringify(ui.manifest.omissions)}. Slack evidence is not a complete thread.`;
+    field('#attachmentConflict').hidden = !ui.attachmentConflict;
+  }
+  async function refresh() {
+    await todoRefresh(); if (!alive()) return;
+    const [detail, manifest, plan] = await Promise.all([api(endpoint + '/detail'), api(endpoint + '/context'), api(endpoint + '/plan')]);
+    if (!alive()) return;
+    ui.detail = detail; ui.manifest = manifest; ui.plan = plan;
+    if (!ui.attachmentConflict) ui.attachments = detail.attached_context;
+    const session = ui.session;
+    if (session.dirty && (session.remote.revision !== plan.revision || session.document.snapshot_hash !== plan.snapshot_hash)) {
+      session.conflict = taskPlanDocument(plan); session.retain();
+    } else if (!session.dirty && !session.saving) {
+      session.remote = taskPlanDocument(plan); session.document = structuredClone(session.remote); applyDraft();
+    }
+    ui.syncTask(); renderContext(); controls();
+  }
+  async function changeAttachments(attachments) {
+    return action(async () => {
+      await todoAwaitSaved();
+      try {
+        ui.attachments = await api(endpoint + '/context', { method: 'PUT', body: { base_revision: ui.attachments.revision, attachments } });
+        ui.attachmentConflict = null; localStorage.removeItem(attachmentKey); await refresh();
+      } catch (error) {
+        if (error.status === 409 && error.data?.document?.attachments) {
+          ui.attachmentConflict = { proposed: attachments, server: error.data.document };
+          try { localStorage.setItem(attachmentKey, JSON.stringify(attachments)); } catch { /* draft remains in memory */ }
+          renderContext();
+        }
+        throw error;
+      }
+    });
+  }
+  const attachmentKey = 'task-attachments:' + id;
+  try {
+    const proposed = JSON.parse(localStorage.getItem(attachmentKey));
+    if (Array.isArray(proposed)) ui.attachmentConflict = { proposed, server: ui.attachments };
+  } catch { /* invalid local recovery never changes server origins */ }
+  field('#attachmentReload').onclick = () => action(async () => {
+    if (!confirm('Discard proposed local attachment changes?')) return;
+    localStorage.removeItem(attachmentKey); ui.attachmentConflict = null; await refresh();
+  });
+  field('#attachmentKeep').onclick = () => {
+    const { proposed, server } = ui.attachmentConflict; ui.attachments = server; changeAttachments(proposed);
+  };
+  let pickerSequence = 0;
+  const picker = field('#taskPicker'), pickerInput = $('input', picker);
+  const closePicker = () => { pickerSequence++; picker.hidden = true; field('#taskAttach').focus(); };
+  field('#pickerClose').onclick = closePicker;
+  picker.onkeydown = event => {
+    if (event.key === 'Escape') { event.preventDefault(); closePicker(); }
+    if (['ArrowDown', 'ArrowUp'].includes(event.key)) {
+      const choices = [...picker.querySelectorAll('.picker-results button')];
+      if (choices.length) { event.preventDefault(); const at = choices.indexOf(document.activeElement); choices[(at + (event.key === 'ArrowDown' ? 1 : -1) + choices.length) % choices.length].focus(); }
+    }
+  };
+  const searchPicker = async () => {
+    const sequence = ++pickerSequence, results = $('.picker-results', picker), status = $('[role="status"]', picker);
+    status.textContent = 'Searching...'; results.replaceChildren();
+    try {
+      const resources = await api('/api/context-refs/search?q=' + encodeURIComponent(pickerInput.value));
+      if (!alive() || sequence !== pickerSequence || picker.hidden) return;
+      status.textContent = resources.length ? '' : 'No matching local context.';
+      for (const resource of resources) {
+        if (!MNEditor.internalRef(resource.href) || resource.availability === 'missing') continue;
+        const button = document.createElement('button'); button.textContent = resource.title + (resource.archived ? ' (archived)' : '');
+        button.disabled = ui.attachments.attachments.some(item => item.ref === resource.ref);
+        button.onclick = async () => { await changeAttachments([...ui.attachments.attachments, { ref: resource.ref, label: '' }]); if (alive() && !ui.attachmentConflict) closePicker(); };
+        results.append(button);
+      }
+    } catch { if (alive() && sequence === pickerSequence) status.textContent = 'Search failed. Change the query to retry.'; }
+  };
+  pickerInput.oninput = searchPicker;
+  field('#taskAttach').onclick = () => { picker.hidden = false; pickerInput.focus(); searchPicker(); };
+  let readSequence = 0;
+  const readable = field('#taskResource'), readStatus = $('[role="status"]', readable), readText = $('pre', readable);
+  field('#resourceClose').onclick = () => { readSequence++; readable.hidden = true; field('#contextRefresh').focus(); };
+  async function readResource(resource) {
+    const sequence = ++readSequence; readable.hidden = false; readStatus.textContent = 'Loading full resource...'; readText.textContent = '';
+    let offset = 0, text = '', hash = resource.content_hash;
+    try {
+      do {
+        const chunk = await api(endpoint + '/context/resource?ref=' + encodeURIComponent(resource.requested_ref || resource.ref)
+          + '&format=markdown&offset=' + offset + '&expected_hash=' + encodeURIComponent(hash));
+        if (!alive() || sequence !== readSequence) return;
+        if (chunk.offset !== offset || chunk.resource.content_hash !== hash || (chunk.next_offset != null && chunk.next_offset <= offset)) throw new Error('Invalid resource continuation');
+        text += chunk.chunk; offset = chunk.next_offset;
+      } while (offset != null);
+      readText.textContent = text; readStatus.textContent = resource.coverage + ' - all text chunks retrieved.';
+    } catch (error) {
+      if (alive() && sequence === readSequence) { readText.textContent = ''; readStatus.textContent = error.status === 409 ? 'Resource changed during retrieval. Refresh context and read again; mixed chunks discarded.' : 'Full resource read failed: ' + error.message; }
+    }
+  }
+  field('#taskReadable').onclick = async () => {
+    const sequence = ++readSequence; readable.hidden = false; readText.textContent = ''; readStatus.textContent = 'Loading readable manifest...';
+    try { const result = await api(endpoint + '/context/readable'); if (alive() && sequence === readSequence) { readText.textContent = result.markdown; readStatus.textContent = 'Manifest only; use full resource reads for complete text.'; } }
+    catch (error) { if (alive() && sequence === readSequence) readStatus.textContent = error.message; }
+  };
+  field('#contextRefresh').onclick = () => action(refresh);
+  field('#planSave').onclick = () => action(async () => { if (!await ui.session.finish()) throw new Error(ui.session.error || 'Resolve the plan draft conflict before saving.'); });
+  field('#planReload').onclick = () => action(async () => {
+    if (!confirm('Discard local plan draft and feedback?')) return;
+    ui.session.conflict = taskPlanDocument(await api(endpoint + '/plan')); ui.session.reload(); applyDraft(); await refresh();
+  });
+  field('#planKeep').onclick = () => action(async () => {
+    // Rebase is explicit. Do not auto-submit while the user is reviewing citations.
+    ui.session.remote = ui.session.conflict; ui.session.document.revision = ui.session.remote.revision;
+    ui.session.document.snapshot_hash = ui.session.remote.snapshot_hash; ui.session.conflict = null; ui.session.error = null; ui.session.retain(); controls();
+  });
+  const mutation = () => ({ base_revision: ui.plan.revision, expected_snapshot_hash: ui.plan.snapshot_hash });
+  const planMutation = async (path, body) => {
+    try { return await api(endpoint + path, { method: 'POST', body }); }
+    catch (error) {
+      if (error.status === 409) { await refresh(); if (ui.session.dirty) { ui.session.conflict = taskPlanDocument(ui.plan); ui.session.retain(); } }
+      throw error;
+    }
+  };
+  field('#planApprove').onclick = () => action(async () => {
+    await todoAwaitSaved();
+    if (!await ui.session.finish()) throw new Error('Plan draft was not acknowledged. Resolve it before approval.');
+    if (!alive()) return;
+    const saved = ui.plan;
+    ui.plan = await planMutation('/plan/approve', { ...mutation(), plan_revision: saved.plan.revision, plan_hash: saved.plan.plan_hash });
+    await refresh();
+  });
+  field('#planGenerate').onclick = () => action(async () => {
+    await todoAwaitSaved();
+    if (ui.session.dirty && ui.session.document.planText && !await ui.session.finish()) throw new Error('Save or resolve your plan draft before replanning.');
+    if (!alive()) return;
+    // Preserve feedback through generation and navigation, independent of plan JSON.
+    const feedback = field('#taskFeedback').value;
+    ui.job = await planMutation('/plan/generate', { ...mutation(), request_id: newId(), feedback });
+    await refresh(); schedule();
+  });
+  field('#planDiscard').onclick = () => action(async () => {
+    if (!confirm('Discard the saved plan? Local drafts remain retained until explicitly reloaded.')) return;
+    await todoAwaitSaved(); ui.plan = await planMutation('/plan/discard', mutation()); await refresh();
+  });
+  const runKey = 'task-run:' + id;
+  function renderRun() {
+    const run = ui.run, active = taskActiveRuns.has(run.state);
+    field('#runState').textContent = `Run: ${run.state}${run.error ? ' - ' + run.error : ''}${run.receipt ? ' - task completion remains manual' : ''}`;
+    field('#runCancel').hidden = !active; field('#runCancel').disabled = ui.busy || run.state === 'cancelling';
+    const output = ui.events.map(event => `${event.sequence} ${event.kind}\n${JSON.stringify(event.payload, null, 2)}`).join('\n\n') + (run.receipt ? '\nReceipt:\n' + JSON.stringify(run.receipt, null, 2) : '');
+    if (field('#runOutput').textContent !== output) field('#runOutput').textContent = output;
+    const panel = field('#runPermissions'), focused = panel.contains(document.activeElement) ? document.activeElement.dataset.permissionAction : null;
+    panel.replaceChildren();
+    for (const permission of run.permissions || []) {
+      const group = document.createElement('section'); group.setAttribute('aria-label', 'Runtime permission decision');
+      const info = document.createElement('pre'); info.textContent = `${permission.state}\n${JSON.stringify(permission.operation, null, 2)}\nDeadline: ${new Date(permission.deadline * 1000).toISOString()}`; group.append(info);
+      if (permission.state === 'pending') for (const [decision, label] of [['deny', 'Deny'], ['approve_once', 'Approve this operation once']]) {
+        const button = document.createElement('button'); button.textContent = label;
+        button.dataset.permissionAction = permission.id + ':' + decision;
+        button.disabled = ui.busy || run.state !== 'awaiting_approval' || permission.deadline * 1000 <= Date.now();
+        button.onclick = () => action(async () => {
+          ui.run = await api(endpoint + '/runs/' + encodeURIComponent(run.id) + '/permissions/' + encodeURIComponent(permission.id),
+            { method: 'POST', body: { operation_hash: permission.operation_hash, decision } });
+          await pollRun();
+        }); group.append(button);
+      }
+      panel.append(group);
+    }
+    const replacement = [...panel.querySelectorAll('button')].find(button => button.dataset.permissionAction === focused && !button.disabled);
+    if (replacement) replacement.focus();
+  }
+  async function pollRun() {
+    if (!ui.run || !alive()) return;
+    const path = endpoint + '/runs/' + encodeURIComponent(ui.run.id);
+    const run = await api(path); if (!alive()) return; ui.run = run;
+    let page;
+    do {
+      page = await api(path + '/events?after=' + ui.after + '&limit=100'); if (!alive()) return;
+      for (const event of page.events) if (event.sequence > ui.after) ui.events.push(event);
+      if (page.has_more && page.next_after <= ui.after) throw new Error('Invalid run event continuation');
+      ui.after = page.next_after;
+    } while (page.has_more);
+    renderRun(); controls();
+  }
+  field('#taskExecute').onclick = () => action(async () => {
+    await todoAwaitSaved(); if (!await ui.session.finish()) throw new Error('Plan save not acknowledged.');
+    ui.availability = await api('/api/task-execution/availability');
+    if (ui.availability.available !== true) throw new Error(ui.availability.reason || 'Execution unavailable');
+    const reviewedApproval = ui.plan.approval_id;
+    await refresh(); if (!ui.plan.ready || ui.plan.approval_id !== reviewedApproval || ui.session.dirty || ui.session.conflict || ui.attachmentConflict) throw new Error('Fresh saved approval required; review changed context or approval before execution.');
+    if (!alive()) return;
+    ui.run = await api(endpoint + '/runs', { method: 'POST', body: { approval_id: ui.plan.approval_id, request_id: newId() } });
+    ui.events = []; ui.after = 0;
+    try { localStorage.setItem(runKey, ui.run.id); } catch { showError(new Error('Run started but local recovery storage failed. Run ID: ' + ui.run.id)); }
+    await pollRun(); schedule();
+  });
+  field('#runCancel').onclick = () => action(async () => {
+    ui.run = await api(endpoint + '/runs/' + encodeURIComponent(ui.run.id) + '/cancel', { method: 'POST' });
+    await pollRun(); schedule();
+  });
+  function schedule() { clearTimeout(ui.timer); if (alive()) ui.timer = setTimeout(poll, 1500); }
+  async function poll() {
+    if (!alive()) return;
+    try {
+      if (!ui.busy && !ui.session.saving) {
+        if (taskActiveJobs.has(ui.job.state)) {
+          ui.job = await api(endpoint + '/plan/generation?job_id=' + encodeURIComponent(ui.job.id));
+          if (!alive()) return; await refresh();
+        }
+        if (ui.run && taskActiveRuns.has(ui.run.state)) await pollRun();
+        if (!alive()) return; controls();
+      }
+    } catch (error) { showError(new Error('Status polling failed; retrying. ' + error.message)); }
+    schedule();
+  }
+  renderContext(); controls(); field('#taskHeading').focus();
+  try { const runId = localStorage.getItem(runKey); if (runId && /^[a-zA-Z0-9_-]{1,100}$/.test(runId)) { ui.run = { id: runId }; await pollRun(); } }
+  catch (error) { showError(new Error('Could not restore the prior run: ' + error.message)); }
+  if (alive()) schedule();
+}
+window.addEventListener('beforeunload', event => {
+  if (taskUI?.session?.dirty) { taskUI.session.retain(); event.preventDefault(); event.returnValue = ''; }
+});
 
 function meetingAssignment(mid, data) {
   const assignment = document.createElement('label'); assignment.textContent = 'Workstream ';
@@ -242,6 +704,8 @@ async function meetingEditors(mid, data) {
     },
     onFinish: value => api(endpoint + '/finish', { method: 'POST', body: { base_revision: value.revision } }),
   });
+  const references = document.createElement('div'); references.dataset.contextReferences = mid; $('#note').after(references);
+  referencePanel(references, 'meeting:' + mid);
   workspaceUI.meetingDocument = controller;
   recoveryPending = !!controller.session.document.recoveredLegacy;
   if (recovered.changed && !controller.session.recovered) {
