@@ -36,9 +36,9 @@ const storage = () => { const data = new Map(); return { getItem: key => data.ge
 
   store = storage(); const latest = { ...initial, title: 'Remote', revision: 4 };
   session = new DraftSession({ key: 'conflict', document: initial, storage: store, save: async () => { throw Object.assign(new Error('Conflict'), { status: 409, data: { document: latest } }); } });
-  session.edit({ title: 'Local' }); await session.save(); assert.equal(session.conflict.revision, 4); assert.ok(store.data.size);
+  session.edit({ title: 'Local', deliverable: true }); await session.save(); assert.equal(session.conflict.revision, 4); assert.ok(store.data.size);
   session.send = async (sent, revision) => { assert.equal(revision, 4); return { ...sent, revision: 5 }; };
-  await session.keepDraft(); assert.equal(session.document.title, 'Local'); assert.equal(store.data.size, 0); session.dispose();
+  await session.keepDraft(); assert.equal(session.document.deliverable, true); assert.equal(session.document.title, 'Local'); assert.equal(store.data.size, 0); session.dispose();
 
   session = new DraftSession({ key: 'reload', document: initial, storage: store, save: async () => initial });
   session.edit({ title: 'Lost local' }); session.conflict = latest; session.reload(); assert.equal(session.document.title, 'Remote'); assert.equal(store.data.size, 0); session.dispose();
@@ -102,13 +102,18 @@ const storage = () => { const data = new Map(); return { getItem: key => data.ge
     save: async (sent, revision) => ({ ...sent, revision: revision + 1 }), onFinish: () => { finishCount++; } });
   finishedEditor.session.edit({ title: 'Autosaved' }); await finishedEditor.session.save(); assert.equal(finishCount, 0);
   const doneButton = [...finishedElement.querySelectorAll('button')].find(button => button.textContent === 'Done editing');
-  assert.equal(doneButton.hidden, false); doneButton.click();
+  assert.equal(doneButton, undefined);
+  const shortcut = new window.KeyboardEvent('keydown', { key: 's', metaKey: true, bubbles: true, cancelable: true });
+  finishedEditor.editor.view.dom.dispatchEvent(shortcut); assert.ok(shortcut.defaultPrevented);
   for (let count = 0; count < 20; count++) await Promise.resolve();
   assert.equal(finishCount, 1);
   const saveButton = [...finishedElement.querySelectorAll('button')].find(button => button.textContent === 'Save');
   assert.equal(saveButton.disabled, false); saveButton.click();
   for (let count = 0; count < 20; count++) await Promise.resolve();
-  assert.equal(finishCount, 1); finishedEditor.destroy();
+  assert.equal(finishCount, 1);
+  finishedEditor.session.edit({ title: 'Finish next revision' }); saveButton.click();
+  for (let count = 0; count < 20; count++) await Promise.resolve();
+  assert.equal(finishCount, 2); finishedEditor.destroy();
 
   for (const url of ['javascript:alert(1)', 'data:text/html,x', 'https://user@host/', 'https://host/\n']) assert.equal(safeUrl(url), false);
   const unsafe = body('<img src=x onerror=alert(1)>'); unsafe.content[0].content[0].marks = [{ type: 'link', attrs: { href: 'javascript:alert(1)' } }];
@@ -116,8 +121,18 @@ const storage = () => { const data = new Map(); return { getItem: key => data.ge
   assert.match(rendered.textContent, /<img/);
 
   const element = window.document.createElement('div'); window.document.body.append(element);
-  const controller = mount(element, { key: 'real-editor', document: initial, storage: storage(), save: async (sent, revision) => ({ ...sent, revision: revision + 1 }) });
-  assert.ok(element.querySelector('.ProseMirror')); assert.equal(element.querySelectorAll('.rt-bar button').length, 11);
+  const controller = mount(element, { key: 'real-editor', document: initial, storage: storage(), searchRefs: async () => [], save: async (sent, revision) => ({ ...sent, revision: revision + 1 }) });
+  assert.ok(element.querySelector('.ProseMirror')); assert.equal(element.querySelectorAll('.rt-bar button').length, 12);
+  assert.equal(element.querySelectorAll('.rt-bar .rt-icon').length, 11);
+  for (const button of element.querySelectorAll('.rt-bar .rt-icon')) {
+    assert.ok(button.querySelector('svg[aria-hidden="true"]')); assert.ok(button.getAttribute('aria-label'));
+  }
+  const internalLink = element.querySelector('.rt-bar [aria-label="Insert internal link"]');
+  assert.equal(internalLink.className, 'rt-text'); assert.equal(internalLink.textContent, 'Internal link');
+  assert.equal(internalLink.disabled, false);
+  internalLink.click(); assert.equal(internalLink.disabled, true);
+  element.querySelector('[aria-label="Internal link picker"] button').click();
+  assert.equal(internalLink.disabled, false); assert.equal(window.document.activeElement, internalLink);
   const editor = controller.editor;
   editor.commands.setContent({ type: 'doc', content: [{ type: 'paragraph', content: [{ type: 'text', text: 'Formatted', marks: [{ type: 'bold' }, { type: 'italic' }, { type: 'underline' }, { type: 'link', attrs: { href: 'https://example.org' } }] }] }] });
   assert.ok(editor.getJSON().content[0].content[0].marks.some(mark => mark.type === 'underline'));
@@ -136,21 +151,22 @@ const storage = () => { const data = new Map(); return { getItem: key => data.ge
   const ui = new JSDOM(html, { url: 'http://127.0.0.1:8787/#/w/atlas', runScripts: 'outside-only', pretendToBeVisual: true });
   const client = ui.window; client.structuredClone = structuredClone; client.alert = error => { throw new Error(error); }; client.confirm = () => true;
   client.CSS = { escape: value => value };
-  let savedItems;
+  let savedItems, pageFinishes = 0;
   const streams = [{ id: 'atlas', name: 'Atlas', parent_id: null, archived: false, revision: 0, status: 'Not started', explanation: '', summary: '' },
     { id: 'other', name: 'Other', parent_id: null, archived: false, revision: 0, status: 'Not started', explanation: '', summary: '' }];
   const tasks = [{ id: 'task-one', title: 'In branch', body: '', workstream_id: 'atlas', done: false },
     { id: 'task-two', title: 'Outside branch', body: '', workstream_id: 'other', done: false }];
-  let page = { id: 'page-one', title: 'Page', workstream_id: 'atlas', body: body('Hello'), pinned: false, pin_order: 0, revision: 0 };
+  let page = { id: 'page-one', title: 'Page', workstream_id: 'atlas', body: body('Hello'), pinned: false, deliverable: false, updated_at: 1700000000, pin_order: 0, revision: 0 };
   client.fetch = async (url, options = {}) => {
     let value;
     if (url === '/api/workstreams') value = streams;
+    else if (url === '/api/note-pages/page-one/finish') { pageFinishes++; value = { queued: true }; }
     else if (url === '/api/workstreams/atlas') value = { workstream: streams[0], descendant_ids: ['atlas'], pages: [{ ...page, workstream_name: 'Atlas' }], meetings: [], notes: [] };
     else if (url === '/api/todos') {
       if (options.method === 'PUT') { savedItems = JSON.parse(options.body).items; value = { version: 1 }; }
       else value = { items: tasks, suggested: [], version: 0 };
     } else if (url === '/api/note-pages/page-one') {
-      if (options.method === 'PUT') { const sent = JSON.parse(options.body); assert.equal(sent.base_revision, page.revision); page = { ...page, ...sent.fields, revision: page.revision + 1 }; }
+      if (options.method === 'PUT') { const sent = JSON.parse(options.body); assert.equal(sent.base_revision, page.revision); page = { ...page, ...sent.fields, revision: page.revision + 1, updated_at: 1700001000 }; }
       value = page;
     } else throw new Error('Unexpected endpoint ' + url);
     return { ok: true, json: async () => structuredClone(value) };
@@ -167,10 +183,32 @@ const storage = () => { const data = new Map(); return { getItem: key => data.ge
   assert.equal(savedItems.length, 2); assert.equal(savedItems[1].id, 'task-two');
   client.location.hash = '#/p/page-one'; await new Promise(resolve => client.setTimeout(resolve, 10)); await flush();
   assert.ok(client.document.querySelector('#pageEditor .ProseMirror'));
+  assert.match(client.document.querySelector('#pageUpdated').textContent, /Last updated/);
+  assert.equal(client.document.querySelector('#pageUpdated').textContent, client.lastUpdatedLabel(page.updated_at));
   const title = client.document.querySelector('#pageTitle'); title.value = 'Renamed'; title.dispatchEvent(new client.Event('input'));
   await client.MNEditor.flush(); assert.equal(page.title, 'Renamed');
+  assert.equal(client.document.querySelector('#pageUpdated').textContent, client.lastUpdatedLabel(1700001000));
+  const deliverable = client.document.querySelector('#pageDeliverable'); deliverable.checked = true; deliverable.dispatchEvent(new client.Event('change'));
+  await client.MNEditor.flush(); assert.equal(page.deliverable, true); assert.equal(page.pinned, false);
   const pin = client.document.querySelector('#pagePinned'); pin.checked = true; pin.dispatchEvent(new client.Event('change'));
   await client.MNEditor.flush(); assert.ok(page.pinned);
+  const metadataShortcut = new client.KeyboardEvent('keydown', { key: 's', metaKey: true, bubbles: true, cancelable: true });
+  title.dispatchEvent(metadataShortcut); await flush(); assert.equal(pageFinishes, 1);
+  // Recover classification in a retained page draft, including conflict reload.
+  client.MNEditor.detach();
+  client.localStorage.setItem('rich-draft:page:page-one', JSON.stringify({ baseRevision: page.revision,
+    document: { ...page, deliverable: false } }));
+  await client.notePage('page-one');
+  assert.equal(client.document.querySelector('#pageDeliverable').checked, false);
+  await client.MNEditor.flush(); assert.equal(page.deliverable, false); assert.equal(page.pinned, true);
+  client.MNEditor.detach();
+  client.localStorage.setItem('rich-draft:page:page-one', JSON.stringify({ baseRevision: page.revision - 1,
+    document: { ...page, deliverable: true } }));
+  await client.notePage('page-one');
+  assert.equal(client.document.querySelector('#pageDeliverable').checked, true);
+  assert.match(client.document.querySelector('#pageEditor .editor-status').textContent, /Conflict/);
+  [...client.document.querySelectorAll('#pageEditor button')].find(button => button.textContent === 'Reload server (discard draft)').click();
+  assert.equal(client.document.querySelector('#pageDeliverable').checked, false);
   client.close(); window.close();
   console.log('PASS real local editor, safe paste/render, undo, autosave/draft/conflict/recovery, workspace routing and full TODO saves');
 })().catch(error => { console.error(error); window.close(); process.exitCode = 1; });

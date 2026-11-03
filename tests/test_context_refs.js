@@ -24,7 +24,7 @@ const flush = async () => { for (let count = 0; count < 30; count++) await Promi
   const host = window.document.createElement('section'); window.document.body.append(host);
   const controller = api.mount(host, { key: 'page:picker', document: { revision: 0, body: body(href) },
     save: async (sent, revision) => ({ ...sent, revision: revision + 1 }),
-    searchRefs: async query => { calls.push(query); if (reject) throw new Error('offline'); return [{ href, title: '<script>Title</script>', kind: 'page', availability: 'available', archived: true }]; } });
+    searchRefs: async query => { calls.push(query); if (reject) throw new Error('offline'); return [{ href, title: '<script>Title</script>', kind: 'page', deliverable: true, availability: 'available', archived: true }]; } });
   assert.equal(host.querySelector('.ProseMirror a').hasAttribute('target'), false);
   const click = new window.MouseEvent('click', { bubbles: true, cancelable: true, ctrlKey: true });
   host.querySelector('.ProseMirror a').dispatchEvent(click);
@@ -33,6 +33,7 @@ const flush = async () => { for (let count = 0; count < 30; count++) await Promi
   controller.editor.commands.setTextSelection({ from: 1, to: 7 });
   const open = host.querySelector('[aria-label="Insert internal link"]'); open.click(); await flush();
   const picker = host.querySelector('[aria-label="Internal link picker"]');
+  assert.match(picker.textContent, /Deliverable/);
   assert.ok(picker); assert.equal(picker.querySelector('script'), null); assert.equal(calls[0], '');
   [...picker.querySelectorAll('button')].find(button => button.textContent.includes('archived')).click();
   assert.equal(host.querySelector('[aria-label="Internal link picker"]'), null);

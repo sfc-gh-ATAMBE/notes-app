@@ -1,6 +1,5 @@
 import { Extension } from '@tiptap/core';
 import { Plugin, PluginKey } from '@tiptap/pm/state';
-import { Decoration, DecorationSet } from '@tiptap/pm/view';
 
 const timed = node => ['paragraph', 'heading', 'codeBlock'].includes(node.type.name);
 const id = () => crypto.randomUUID();
@@ -61,26 +60,6 @@ export const TimestampExtension = Extension.create({
           if (JSON.stringify(attrs) !== JSON.stringify(node.attrs)) transaction.setNodeMarkup(position, undefined, attrs);
         }
         return transaction.docChanged ? transaction.setMeta(key, true) : null;
-      },
-      props: {
-        decorations(state) {
-          const decorations = [];
-          for (const { node, position } of entries(state.doc)) {
-            if (!node.attrs.timing) continue;
-            decorations.push(Decoration.widget(position + 1, () => {
-              const span = document.createElement('span'); span.className = 'block-timestamp';
-              span.contentEditable = 'false'; span.textContent = timingLabel(node.attrs.timing);
-              span.title = span.textContent; span.setAttribute('aria-label', span.textContent);
-              if (node.attrs.timing.kind === 'recording') {
-                span.classList.add('ts');
-                const seconds = Math.floor(node.attrs.timing.offset);
-                span.dataset.ts = `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
-              }
-              return span;
-            }, { key: node.attrs.blockId + ':' + JSON.stringify(node.attrs.timing), side: -1, ignoreSelection: true }));
-          }
-          return DecorationSet.create(state.doc, decorations);
-        },
       },
     })];
   },

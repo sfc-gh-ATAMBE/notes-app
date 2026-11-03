@@ -7,6 +7,11 @@ const root = path.join(__dirname, '..');
 const html = fs.readFileSync(path.join(root, 'mn/static/index.html'), 'utf8').replace(/<script[^>]*><\/script>/g, '');
 const dom = new JSDOM(html, { url: 'http://127.0.0.1:8787/#/tasks', runScripts: 'outside-only', pretendToBeVisual: true });
 const win = dom.window, doc = win.document;
+const css = fs.readFileSync(path.join(root, 'mn/static/style.css'), 'utf8');
+const tokens = Object.fromEntries([...css.matchAll(/--([\w-]+):([^;]+);/g)].map(match => [match[1], match[2].trim()]));
+const resolve = value => value.replace(/var\(--([\w-]+)\)/g, (_, name) => resolve(tokens[name]));
+const styles = doc.createElement('style'); styles.textContent = resolve(css); doc.head.append(styles);
+const computed = selector => win.getComputedStyle(doc.querySelector(selector));
 win.structuredClone = structuredClone; win.CSS = { escape: value => value }; win.confirm = () => true;
 const alerts = []; win.alert = value => alerts.push(value);
 const hash = 'a'.repeat(64), hash2 = 'b'.repeat(64);
@@ -125,6 +130,12 @@ const count = url => calls.filter(call => call.url === url && call.method === 'P
   await flush(); assert.equal(doc.querySelector('.task-open').getAttribute('href'), '#/task/one');
   await navigate('#/task/one');
   assert.equal(doc.querySelector('#taskExecute').disabled, true); assert.equal(doc.querySelector('#executionReason').textContent, reason);
+  assert.equal(computed('#taskExecute').cursor, 'not-allowed');
+  assert.equal(computed('#taskExecute').backgroundColor, 'rgb(237, 241, 246)');
+  assert.equal(computed('.task-workspace').minWidth, '0');
+  assert.equal(computed('#taskEvidence pre').overflow, 'auto');
+  assert.equal(computed('#taskError').display, 'none');
+  assert.equal(doc.querySelector('#executionReason').getAttribute('role'), 'status');
   assert.equal(doc.querySelector('#taskOrigins button'), null, 'origins cannot be removed');
   assert.equal(doc.querySelector('#taskEvidence').open, false); assert.equal(doc.querySelector('#taskDescription').value, 'Description only');
   assert.equal(doc.querySelector('.task-workspace script, .task-workspace img'), null);
@@ -163,6 +174,8 @@ const count = url => calls.filter(call => call.url === url && call.method === 'P
   assert.equal(doc.querySelector('#taskTitle').value, 'CAS remote title');
   // Retained invalid draft survives failed save and navigation; no model request.
   input('#taskPlan', '{invalid'); await click('#planSave'); assert.match(doc.querySelector('#taskPlanSaveState').textContent, /valid JSON/);
+  assert.notEqual(computed('#taskPlanSaveState').display, 'none');
+  assert.equal(doc.querySelector('#taskPlan').getAttribute('aria-describedby'), 'taskPlanSaveState');
   assert.ok(win.localStorage.getItem('rich-draft:task-plan:one'));
   await navigate('#/tasks'); await navigate('#/task/one'); assert.equal(doc.querySelector('#taskPlan').value, '{invalid');
   input('#taskPlan', JSON.stringify(validPlan)); await click('#planSave'); assert.equal(plan.state, 'draft');

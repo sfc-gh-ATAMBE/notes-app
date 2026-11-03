@@ -4,6 +4,12 @@ const path = require('node:path');
 const { JSDOM } = require('jsdom');
 const dom = new JSDOM('<nav id="tabs"><a data-tab="graph"></a></nav><main id="view"></main>', { url: 'http://127.0.0.1:8765/#/graph', runScripts: 'outside-only' });
 const window = dom.window;
+const doc = window.document;
+const sheet = doc.createElement('style');
+const css = fs.readFileSync(path.join(__dirname, '../mn/static/style.css'), 'utf8');
+const tokens = Object.fromEntries([...css.matchAll(/--([\w-]+):([^;]+);/g)].map(match => [match[1], match[2].trim()]));
+const resolve = value => value.replace(/var\(--([\w-]+)\)/g, (_, name) => resolve(tokens[name]));
+sheet.textContent = resolve(css); doc.head.append(sheet);
 const data = { signed_in: false, jobs: [{ state: 'waiting_signin' }],
   people: [{ id: 'p1', name: 'Mira <img src=x onerror=alert(1)>', revision: 0, aliases: ['Mira'], provenance: ['calendar:e1'], unresolved: false,
     identifiers: [{ kind: 'email', realm: '', value: 'mira@example.com', verified: true }] }],
@@ -21,7 +27,22 @@ window.eval(fs.readFileSync(path.join(__dirname, '../mn/static/knowledge.js'), '
   await window.knowledgeGraph();
   assert.equal(window.document.querySelectorAll('#graphClaims tr').length, 2);
   assert.equal(window.document.querySelectorAll('#graphVisual svg line').length, 4);
-  assert.equal(window.document.querySelectorAll('#graphVisual svg circle').length, 6);
+  assert.equal(doc.querySelectorAll('#graphVisual svg circle').length, 6);
+  const edge = doc.querySelector('#graphVisual svg line');
+  assert.equal(window.getComputedStyle(edge).stroke, '#58677a', 'relationship edges use legible ink, not the faint card-border token');
+  for (const selector of ['.graph-visual', '.graph-table-wrap']) {
+    const style = window.getComputedStyle(doc.querySelector(selector));
+    assert.equal(style.overflow, 'auto'); assert.equal(style.minWidth, '0'); assert.equal(style.maxWidth, '100%');
+  }
+  assert.equal(window.getComputedStyle(doc.querySelector('.graph-table')).minWidth, '720px');
+  assert.equal(window.getComputedStyle(doc.querySelector('#graphVisual svg')).minWidth, '680px');
+  assert.equal(doc.querySelector('#graphVisual svg').getAttribute('role'), 'img');
+  assert.ok(doc.querySelector('#graphVisual svg').getAttribute('aria-label'));
+  data.claims[0].quote = 'long_unbroken_evidence_'.repeat(100);
+  window.renderKnowledge();
+  const cell = doc.querySelectorAll('#graphClaims tr:first-child td')[3];
+  assert.equal(window.getComputedStyle(cell).overflowWrap, 'anywhere');
+  assert.match(cell.textContent, /long_unbroken_evidence_/);
   assert.equal(window.document.querySelectorAll('img,script').length, 0);
   assert.equal(window.document.querySelectorAll('a[href^="javascript:"]').length, 0);
   assert.match(window.document.getElementById('graphHealth').textContent, /existing Snowflake sign-in/);

@@ -150,6 +150,61 @@ class WorkspaceTest(unittest.TestCase):
         self.assertEqual(len(workspace.contents('atlas')['pages']), 0)
         self.assertEqual(workspace.contents('finance-suite')['pages'][0]['id'], saved['id'])
 
+    def test_deliverable_migration_revision_and_atomicity(self):
+        from mn import context_refs
+        page = workspace.create_page('Output', 'atlas', richdoc.EMPTY)
+        self.assertEqual(page['deliverable'], 0)
+        # Upgrade an existing workspace, including the already-set seed marker.
+        with db.connect() as con:
+            con.execute('alter table note_pages drop column deliverable')
+        db.init(); db.init()
+        self.assertEqual(workspace.read_page(page['id'])['deliverable'], 0)
+        saved = workspace.update_page(page['id'], 0, {'deliverable': True})
+        self.assertEqual(saved['revision'], 1)
+        self.assertTrue(saved['deliverable']); self.assertFalse(saved['pinned'])
+        with db.connect() as con:
+            self.assertTrue(context_refs.search(con, 'Output')[0]['deliverable'])
+        with self.assertRaises(workspace.Conflict) as conflict:
+            workspace.update_page(page['id'], 0, {'deliverable': False})
+        self.assertTrue(conflict.exception.snapshot['deliverable'])
+        with self.assertRaises(ValueError):
+            workspace.update_page(page['id'], 1, {'deliverable': 'true'})
+        with mock.patch.object(context_refs, 'replace_index', side_effect=RuntimeError('index failure')):
+            with self.assertRaises(RuntimeError):
+                workspace.update_page(page['id'], 1, {'deliverable': False, 'pinned': True})
+        self.assertEqual(workspace.read_page(page['id']), saved)
+        updated = workspace.update_page(page['id'], 1, {'pinned': True})
+        self.assertTrue(updated['deliverable']); self.assertTrue(updated['pinned'])
+        workspace.update_page(page['id'], 2, {'deliverable': False})
+        self.assertTrue(workspace.read_page(page['id'])['pinned'])
+
+    def test_notes_list_content_dates_ignore_migration(self):
+        from mn import meeting_document
+        mid = db.create_meeting('Atlas', start_ts=100)
+        with db.connect() as con:
+            con.execute("insert into notes(meeting_id,offset_s,text,created_at,updated_at) values(?,10,'Legacy',120,130)", (mid,))
+        db.init()
+        def stamp():
+            return next(meeting['notes_updated_at'] for meeting in workspace.contents('atlas')['meetings'] if meeting['id'] == mid)
+        self.assertEqual(stamp(), 130)
+        with db.connect() as con:
+            con.execute('update meeting_documents set created_at=99999,updated_at=99999 where meeting_id=?', (mid,))
+            con.execute("insert into summaries(meeting_id,source,markdown,created_at,updated_at) values(?,'local','Summary',150,160)", (mid,))
+        self.assertEqual(stamp(), 160)
+        with db.connect() as con:
+            con.execute('update meeting_documents set revision=1,created_at=120,updated_at=170 where meeting_id=?', (mid,))
+        self.assertEqual(stamp(), 170)
+        with db.connect() as con:
+            con.execute('update summaries set revision=1,updated_at=180 where meeting_id=?', (mid,))
+        self.assertEqual(stamp(), 180)
+        with mock.patch.object(db.time, 'time', return_value=190):
+            db.save_summary(mid, 'local', 'Regenerated', 'offline-test')
+        self.assertEqual(stamp(), 190, 'regeneration created_at can be newer than human updated_at')
+        empty = db.create_meeting('Atlas empty', start_ts=90)
+        meeting_document.read(empty)
+        dates = {meeting['id']: meeting['notes_updated_at'] for meeting in workspace.contents('atlas')['meetings']}
+        self.assertEqual(dates[empty], 90)
+
     def test_rich_validation(self):
         for url in ['javascript:alert(1)', 'data:text/html,bad', 'https://user@host/', 'https://host/\n', '/relative', 'file:///etc/passwd']:
             body = richdoc.from_markdown('Text')

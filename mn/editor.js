@@ -162,8 +162,7 @@ export function mount(element, options) {
   const save = document.createElement('button'); save.textContent = 'Save';
   const reload = document.createElement('button'); reload.textContent = 'Reload server (discard draft)';
   const keep = document.createElement('button'); keep.textContent = 'Keep draft and retry';
-  const done = document.createElement('button'); done.textContent = 'Done editing'; done.hidden = !options.onFinish;
-  controls.append(save, done, reload, keep); element.replaceChildren(toolbar, surface, status, controls);
+  controls.append(save, reload, keep); element.replaceChildren(toolbar, surface, status, controls);
   const editor = new Editor({
     element: surface, content: session.document.body || empty(),
     extensions: [StarterKit.configure({ heading: { levels: [1, 2, 3] }, strike: false, horizontalRule: false,
@@ -179,7 +178,8 @@ export function mount(element, options) {
       },
       handleKeyDown: (_view, event) => {
         if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 's') {
-          event.preventDefault(); session.save(); return true;
+          event.preventDefault(); event.stopPropagation();
+          options.onFinish ? session.finish() : session.save(); return true;
         }
         if ((event.metaKey || event.ctrlKey) && event.key === 'Enter' && options.onSubmit) {
           event.preventDefault(); options.onSubmit(session, editor); return true;
@@ -238,7 +238,7 @@ export function mount(element, options) {
   };
   const states = { Bold: 'bold', Italic: 'italic', Underline: 'underline', Bullets: 'bulletList', Numbered: 'orderedList', Checklist: 'taskList', Quote: 'blockquote', Code: 'codeBlock', Link: 'link' };
   for (const [label, command] of commands.slice(4)) {
-    const button = document.createElement('button'); button.type = 'button'; button.title = label; button.setAttribute('aria-label', label);
+    const button = document.createElement('button'); button.type = 'button'; button.className = 'rt-icon'; button.title = label; button.setAttribute('aria-label', label);
     const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg'); svg.setAttribute('viewBox', '0 0 24 24'); svg.setAttribute('aria-hidden', 'true');
     const path = document.createElementNS(svg.namespaceURI, 'path'); path.setAttribute('d', icons[label]); svg.append(path); button.append(svg);
     button.onmousedown = event => event.preventDefault(); button.onclick = command; toolbar.append(button);
@@ -247,6 +247,7 @@ export function mount(element, options) {
   }
   if (options.searchRefs) {
     const pickerButton = document.createElement('button'); pickerButton.type = 'button';
+    pickerButton.className = 'rt-text';
     pickerButton.textContent = 'Internal link'; pickerButton.setAttribute('aria-label', 'Insert internal link');
     pickerButton.onmousedown = event => event.preventDefault();
     pickerButton.onclick = () => {
@@ -267,7 +268,7 @@ export function mount(element, options) {
           for (const entry of entries) {
             if (!internalRef(entry.href) || entry.availability === 'missing') continue;
             const choice = document.createElement('button'); choice.type = 'button';
-            choice.textContent = `${entry.title} (${entry.kind}${entry.archived ? ', archived' : ''})`;
+            choice.textContent = `${entry.title} (${entry.kind}${entry.deliverable ? ', Deliverable' : ''}${entry.archived ? ', archived' : ''})`;
             choice.onclick = () => {
               editor.chain().focus().setTextSelection(selection).run();
               if (selection.from === selection.to) editor.commands.insertContent({ type: 'text', text: entry.title, marks: [{ type: 'link', attrs: { href: entry.href } }] });
@@ -292,12 +293,16 @@ export function mount(element, options) {
       : session.saving ? 'Saving...' : session.dirty ? (session.recovered ? 'Recovered local draft - review and Save' : 'Unsaved changes (local draft retained)') : 'Saved';
     status.classList.toggle('err', !!session.error || !!session.conflict);
     save.disabled = session.saving || !!session.conflict || (!session.dirty && !options.onFinish);
-    done.disabled = session.saving || !!session.conflict;
     reload.hidden = keep.hidden = !session.conflict;
     externalChanged?.(session);
   };
   save.onclick = () => options.onFinish ? session.finish() : session.save();
-  done.onclick = () => options.onSubmit ? options.onSubmit(session, editor) : session.finish();
+  element.onkeydown = event => {
+    if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 's') {
+      event.preventDefault(); event.stopPropagation();
+      options.onFinish ? session.finish() : session.save();
+    }
+  };
   reload.onclick = () => { if (!confirm('Discard the retained draft and reload the server document?')) return;
     session.reload(); editor.commands.setContent(session.document.body, { emitUpdate: false }); options.onReload?.(session.document); };
   keep.onclick = () => session.keepDraft();

@@ -699,8 +699,8 @@ async function home(tab = "home") {
   const up = s.upcoming.map((e) => {
     const cls = startCls(e.start_ts);
     return `
-    <div class="card row">
-      <div><div>${esc(e.title)}</div><div class="muted">${esc(fmtDate(e.start_ts))}${e.location ? " · " + esc(e.location) : ""}</div></div>
+    <div class="card row upcoming-card">
+      <div class="meeting-copy"><div class="meeting-title">${esc(e.title)}</div><div class="muted">${esc(fmtDate(e.start_ts))}${e.location ? " · " + esc(e.location) : ""}</div></div>
       <div class="actions">
         <button data-ev='${esc(JSON.stringify(e))}' data-join="0" class="${e.join_url ? "" : cls}">Take notes</button>
         ${e.join_url ? `<button class="${cls}" data-ev='${esc(JSON.stringify(e))}' data-join="1">Join &amp; take notes</button>` : ""}
@@ -719,7 +719,7 @@ async function home(tab = "home") {
   $("#homeRest").innerHTML = `
     ${full ? '' : upHtml}
     ${s.recording ? `<div class="card row"><span class="rec">● Recording in progress</span><a href="#/m/${esc(s.recording)}">Open notes →</a></div>` : ""}
-    <div class="card row" ${full ? 'hidden' : ''}>
+    <div class="card row adhoc-card" ${full ? 'hidden' : ''}>
       <input id="adhoc" class="text" placeholder="Meeting title (optional — generated from the discussion if blank)">
       <button id="adhocBtn" class="primary">${s.recording ? "Stop current &amp; record new" : "Record now"}</button>
     </div>
@@ -872,10 +872,10 @@ async function meeting(mid) {
   const elapsed = d.recording && m.rec_started_at ? Date.now() / 1000 - m.rec_started_at : 0;
 
   view.innerHTML = `
-    <div class="row">
-      <div><h2 style="margin:0">${esc(m.title)}</h2>
+    <div class="row meeting-heading">
+      <div class="meeting-copy"><h2 style="margin:0">${esc(m.title)}</h2>
         <div class="muted meeting-metadata"><span>${esc(fmtDate(m.rec_started_at || m.start_ts))} · ${esc(m.attendees || '')}</span><details><summary>See all</summary><div>${esc(m.attendees || 'No attendees')}</div></details></div></div>
-      <div>
+      <div class="actions meeting-controls">
         <span class="pill ${esc(m.status)}">${esc(m.status)}</span>
         ${d.recording ? `<span class="rec" id="clock">● ${fmtTs(elapsed)}</span> <span class="muted" id="silence"></span> <button class="danger stop-icon" id="stop" title="Stop and summarize" aria-label="Stop and summarize"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="1"/></svg></button>`
           : m.status === "scheduled" ? `${d.recorder.meeting_id ? `<span class="muted">Stops the current recording →</span> ` : ""}<button id="start" class="${d.join_url ? "" : startCls(m.start_ts)}">Take notes</button>${d.join_url ? ` <button class="${startCls(m.start_ts)}" id="startJoin">Join &amp; take notes</button>` : ""}` : ""}
@@ -888,7 +888,7 @@ async function meeting(mid) {
     <div class="grid" style="margin-top:16px">
       <div>
         <div class="card">
-          <div class="row"><strong>My notes</strong><span class="muted">Line timing records authoring, not spoken evidence</span></div>
+          <div class="row"><strong>My notes</strong></div>
           <div id="note" tabindex="0"></div>
         </div>
         ${sources.length ? `<div class="card">

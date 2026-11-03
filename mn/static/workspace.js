@@ -5,6 +5,9 @@ function combinedOverview(document) {
   const summary = [...new Set([document.explanation, document.summary].filter(text => text !== ''))].join('\n\n');
   return { ...document, summary, combinedOverview: true };
 }
+function lastUpdatedLabel(stamp) {
+  return Number.isFinite(stamp) ? 'Last updated ' + new Date(stamp * 1000).toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' }) : '';
+}
 const streamLabel = id => workspaceUI.streams.find(stream => stream.id === id)?.name || 'Other';
 function streamOptions(selected, inherit = false) {
   return (inherit ? `<option value="" ${selected == null ? 'selected' : ''}>Inherit meeting workstream</option>` : '')
@@ -77,10 +80,10 @@ async function workspaceHome(key = null, archive = false) {
     <button id="childStream">Add child workstream</button>${key !== 'other' ? `<button id="renameStream">Rename</button><button id="archiveStream">${stream.archived ? 'Restore' : 'Archive'} workstream</button>` : ''}
     ${key !== 'other' ? `<label>Parent <select id="streamParent"><option value="">Top level</option>${workspaceUI.streams.filter(candidate => !data.descendant_ids.includes(candidate.id)).map(candidate => `<option value="${esc(candidate.id)}" ${stream.parent_id === candidate.id ? 'selected' : ''}>${esc(candidate.name)}</option>`).join('')}</select></label>` : ''}
     </div></details></div>
-    <label class="overview-status">Current status<textarea id="overviewStatus" rows="2" maxlength="400" aria-describedby="statusHint"></textarea></label>
-    <p id="statusHint" class="muted">Generated from finished context daily at 6 p.m. local time, with catch-up after sleep. Edits last until the next automatic update.</p>
-    <label>Summary<textarea id="overviewSummary" rows="2"></textarea></label>
+    <div class="overview-fields"><label class="overview-status">Current status<textarea id="overviewStatus" rows="1" maxlength="400"></textarea></label>
+    <label>Summary<textarea id="overviewSummary" rows="3"></textarea></label></div>
     <div id="overviewSave" class="compact-save"></div><div class="row"><span id="overviewState" class="muted" role="status"></span><button id="updateStatus">Refresh status</button><button id="updateOverview">Refresh summary</button></div><div id="overviewSources" class="muted"></div></section>
+    <section class="card" id="deliverablesCard" hidden><h2>Deliverables</h2><div id="workspaceDeliverables"></div></section>
     <div id="workspaceTodos"></div>
     <section class="card"><div class="row"><h2>Notes</h2><div class="actions"><button id="newPage">+ Note</button><button id="newMeeting">+ Meeting</button></div></div><div id="workspaceNotes"></div></section>
     </section></div>`;
@@ -169,11 +172,14 @@ async function workspaceHome(key = null, archive = false) {
     try { const result = await api('/api/meetings', { method: 'POST', body: { title, workstream_id: key, start_recording: true, join: false } }); await openNotes(result.id); }
     catch (error) { alertErr(error); } finally { button.disabled = false; }
   };
-  const pageRow = page => `<div class="workspace-entry"><a href="#/p/${esc(page.id)}">${esc(page.title)}</a><span class="muted">Note · ${esc(page.workstream_name)}</span></div>`;
-  const entries = [...data.pages.filter(page => !page.pinned).map(page => ({ time: page.updated_at || page.created_at || 0, html: pageRow(page) })),
+  const pageRow = page => `<div class="workspace-entry"><a href="#/p/${esc(page.id)}">${esc(page.title)}</a><span class="muted">${page.deliverable ? 'Deliverable' : 'Note'} · ${esc(page.workstream_name)} · ${esc(lastUpdatedLabel(page.updated_at))}</span></div>`;
+  const deliverables = data.pages.filter(page => page.deliverable);
+  $('#deliverablesCard').hidden = !deliverables.length;
+  $('#workspaceDeliverables').innerHTML = deliverables.map(pageRow).join('');
+  const entries = [...data.pages.filter(page => !page.pinned && !page.deliverable).map(page => ({ time: page.updated_at || page.created_at || 0, html: pageRow(page) })),
     ...data.meetings.map(meeting => ({ time: meeting.rec_started_at || meeting.start_ts || meeting.created_at || 0,
-      html: `<div class="workspace-entry"><a href="#/m/${esc(meeting.id)}">${esc(meeting.title)}</a><span class="muted">Meeting · ${esc(meeting.workstream_name)} · ${esc(meeting.status)}</span></div>` }))].sort((a, b) => b.time - a.time);
-  const pinned = data.pages.filter(page => page.pinned).map(pageRow).join('');
+      html: `<div class="workspace-entry"><a href="#/m/${esc(meeting.id)}">${esc(meeting.title)}</a><span class="muted">Meeting · ${esc(meeting.workstream_name)} · ${esc(meeting.status)} · ${esc(lastUpdatedLabel(meeting.notes_updated_at ?? meeting.rec_started_at ?? meeting.start_ts ?? meeting.created_at))}</span></div>` }))].sort((a, b) => b.time - a.time);
+  const pinned = data.pages.filter(page => page.pinned && !page.deliverable).map(pageRow).join('');
   $('#workspaceNotes').innerHTML = (pinned ? `<div class="pinned-notes"><h3>Pinned</h3>${pinned}</div>` : '') + (entries.map(entry => entry.html).join('') || (!pinned ? '<p class="muted">No notes yet.</p>' : ''));
   $('#workspaceTodos').append(todo.el); await todoLoad(); todoRenderItems(); todoRenderSuggested();
 }
@@ -185,23 +191,35 @@ async function notePage(key) {
   workspaceUI.scope = null;
   view.dataset.tab = 'note-page';
   view.innerHTML = `<section class="card"><div class="row"><a id="noteBack" href="#/w/${esc(document.workstream_id)}">Workstream</a>
-    <label><input id="pagePinned" type="checkbox"> Pinned</label></div>
+    <div class="actions"><label><input id="pageDeliverable" type="checkbox"> Deliverable</label><label><input id="pagePinned" type="checkbox"> Pinned</label></div></div>
+    <p id="pageUpdated" class="muted"></p>
     <label>Title <input id="pageTitle" class="text"></label><label>Pin order <input id="pinOrder" type="number" min="0" max="100000"></label>
     <label>Workstream <select id="pageAssignment">${streamOptions(document.workstream_id)}</select></label><div id="pageEditor"></div>
     <button id="pageExport">Download Markdown</button><div id="pageReferences"></div></section>`;
   referencePanel($('#pageReferences'), 'page:' + key);
+  const updatedLabel = $('#pageUpdated');
   const controller = bindEditor($('#pageEditor'), { key: `page:${key}`, document,
-    save: (value, revision) => api(endpoint, { method: 'PUT', body: { base_revision: revision, fields: { title: value.title, body: value.body, workstream_id: value.workstream_id, pinned: !!value.pinned, pin_order: value.pin_order } } }),
+    save: (value, revision) => api(endpoint, { method: 'PUT', body: { base_revision: revision, fields: { title: value.title, body: value.body, workstream_id: value.workstream_id, pinned: !!value.pinned, deliverable: !!value.deliverable, pin_order: value.pin_order } } }),
     onFinish: value => api(endpoint + '/finish', { method: 'POST', body: { base_revision: value.revision } }),
-    onReload: value => applyMetadata(value) });
+    onReload: value => applyMetadata(value),
+    changed: session => { updatedLabel.textContent = lastUpdatedLabel(session.remote.updated_at); } });
   const session = controller.session;
+  // Drafts retained before this flag existed must not clear an existing classification.
+  session.document.deliverable ??= document.deliverable;
   const applyMetadata = value => {
     $('#pageAssignment').value = value.workstream_id;
+    $('#pageDeliverable').checked = !!value.deliverable;
     $('#pageTitle').value = value.title; $('#pagePinned').checked = !!value.pinned; $('#pinOrder').value = value.pin_order;
   };
   applyMetadata(session.document);
+  $('#pageTitle').closest('section').onkeydown = event => {
+    if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 's') {
+      event.preventDefault(); event.stopPropagation(); session.finish();
+    }
+  };
   $('#pageAssignment').onchange = event => session.edit({ workstream_id: event.target.value });
   $('#pageTitle').oninput = event => session.edit({ title: event.target.value });
+  $('#pageDeliverable').onchange = event => session.edit({ deliverable: event.target.checked });
   $('#pagePinned').onchange = event => session.edit({ pinned: event.target.checked });
   $('#pinOrder').onchange = event => { if (event.target.validity.valid) session.edit({ pin_order: Number(event.target.value) }); };
   $('#noteBack').onclick = async event => {

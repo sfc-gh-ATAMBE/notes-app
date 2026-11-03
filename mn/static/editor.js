@@ -18179,29 +18179,6 @@ img.ProseMirror-separator {
             if (JSON.stringify(attrs) !== JSON.stringify(node.attrs)) transaction.setNodeMarkup(position, void 0, attrs);
           }
           return transaction.docChanged ? transaction.setMeta(key, true) : null;
-        },
-        props: {
-          decorations(state) {
-            const decorations = [];
-            for (const { node, position } of entries(state.doc)) {
-              if (!node.attrs.timing) continue;
-              decorations.push(Decoration.widget(position + 1, () => {
-                const span = document.createElement("span");
-                span.className = "block-timestamp";
-                span.contentEditable = "false";
-                span.textContent = timingLabel(node.attrs.timing);
-                span.title = span.textContent;
-                span.setAttribute("aria-label", span.textContent);
-                if (node.attrs.timing.kind === "recording") {
-                  span.classList.add("ts");
-                  const seconds = Math.floor(node.attrs.timing.offset);
-                  span.dataset.ts = `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
-                }
-                return span;
-              }, { key: node.attrs.blockId + ":" + JSON.stringify(node.attrs.timing), side: -1, ignoreSelection: true }));
-            }
-            return DecorationSet.create(state.doc, decorations);
-          }
         }
       })];
     }
@@ -26033,10 +26010,7 @@ ${line}
     reload.textContent = "Reload server (discard draft)";
     const keep = document.createElement("button");
     keep.textContent = "Keep draft and retry";
-    const done = document.createElement("button");
-    done.textContent = "Done editing";
-    done.hidden = !options.onFinish;
-    controls.append(save, done, reload, keep);
+    controls.append(save, reload, keep);
     element.replaceChildren(toolbar, surface, status, controls);
     const editor = new Editor({
       element: surface,
@@ -26064,7 +26038,8 @@ ${line}
         handleKeyDown: (_view, event) => {
           if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "s") {
             event.preventDefault();
-            session.save();
+            event.stopPropagation();
+            options.onFinish ? session.finish() : session.save();
             return true;
           }
           if ((event.metaKey || event.ctrlKey) && event.key === "Enter" && options.onSubmit) {
@@ -26137,6 +26112,7 @@ ${line}
     for (const [label, command2] of commands.slice(4)) {
       const button = document.createElement("button");
       button.type = "button";
+      button.className = "rt-icon";
       button.title = label;
       button.setAttribute("aria-label", label);
       const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
@@ -26158,6 +26134,7 @@ ${line}
     if (options.searchRefs) {
       const pickerButton = document.createElement("button");
       pickerButton.type = "button";
+      pickerButton.className = "rt-text";
       pickerButton.textContent = "Internal link";
       pickerButton.setAttribute("aria-label", "Insert internal link");
       pickerButton.onmousedown = (event) => event.preventDefault();
@@ -26201,7 +26178,7 @@ ${line}
               if (!internalRef(entry.href) || entry.availability === "missing") continue;
               const choice = document.createElement("button");
               choice.type = "button";
-              choice.textContent = `${entry.title} (${entry.kind}${entry.archived ? ", archived" : ""})`;
+              choice.textContent = `${entry.title} (${entry.kind}${entry.deliverable ? ", Deliverable" : ""}${entry.archived ? ", archived" : ""})`;
               choice.onclick = () => {
                 editor.chain().focus().setTextSelection(selection).run();
                 if (selection.from === selection.to) editor.commands.insertContent({ type: "text", text: entry.title, marks: [{ type: "link", attrs: { href: entry.href } }] });
@@ -26233,12 +26210,17 @@ ${line}
       status.textContent = session.conflict ? "Conflict: your draft is retained. Reload server or keep draft and retry." : session.error ? `Error: ${session.error}. Draft retained; retry Save.` : session.saving ? "Saving..." : session.dirty ? session.recovered ? "Recovered local draft - review and Save" : "Unsaved changes (local draft retained)" : "Saved";
       status.classList.toggle("err", !!session.error || !!session.conflict);
       save.disabled = session.saving || !!session.conflict || !session.dirty && !options.onFinish;
-      done.disabled = session.saving || !!session.conflict;
       reload.hidden = keep.hidden = !session.conflict;
       externalChanged?.(session);
     };
     save.onclick = () => options.onFinish ? session.finish() : session.save();
-    done.onclick = () => options.onSubmit ? options.onSubmit(session, editor) : session.finish();
+    element.onkeydown = (event) => {
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "s") {
+        event.preventDefault();
+        event.stopPropagation();
+        options.onFinish ? session.finish() : session.save();
+      }
+    };
     reload.onclick = () => {
       if (!confirm("Discard the retained draft and reload the server document?")) return;
       session.reload();

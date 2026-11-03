@@ -29,9 +29,10 @@ try {
   now = 140000; editor.commands.insertContent('Second');
   const second = structuredClone(paragraphs()[1].attrs);
   assert.equal(second.timing.offset, 50);
-  assert.equal(element.querySelectorAll('.block-timestamp').length, 2);
+  assert.equal(element.querySelectorAll('.block-timestamp').length, 0);
   assert.equal(editor.getText().includes('0:15'), false);
-  assert.equal(element.querySelector('.block-timestamp').contentEditable, 'false');
+  assert.equal(element.querySelector('.block-timestamp'), null);
+  assert.equal(first.timing.offset, 15, 'timing remains in the document, not the presentation');
   editor.commands.setTextSelection(editor.state.doc.child(0).nodeSize + 1);
   assert.equal(editor.commands.joinBackward(), true);
   assert.equal(paragraphs().length, 1);

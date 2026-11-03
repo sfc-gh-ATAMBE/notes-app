@@ -37,6 +37,7 @@ def migrate(con):
         pin_order integer not null default 0, revision integer not null default 0,
         created_at real not null, updated_at real not null)""")
     for table, columns in {
+        "note_pages": {"deliverable": "integer not null default 0"},
         "meetings": {"workstream_id": "text", "workstream_manual": "integer not null default 0", "revision": "integer not null default 0"},
         "todos": {"workstream_id": "text", "workstream_manual": "integer not null default 0"},
         "notes": {"workstream_id": "text", "body_json": "text", "body_version": "integer not null default 1",
@@ -166,15 +167,16 @@ def create_page(title, stream_id, body):
 
 
 def update_page(key, revision, fields):
-    if set(fields) - {"title", "body", "workstream_id", "pinned", "pin_order"}:
+    if set(fields) - {"title", "body", "workstream_id", "pinned", "pin_order", "deliverable"}:
         raise ValueError("Unsupported page fields")
     if "body" in fields:
         richdoc.validate(fields["body"])
         fields["body_json"] = json.dumps(fields.pop("body"))
     if "title" in fields:
         fields["title"] = checked_text(fields["title"], 500, True)
-    if "pinned" in fields and type(fields["pinned"]) is not bool:
-        raise ValueError("Invalid pin state")
+    for field in ("pinned", "deliverable"):
+        if field in fields and type(fields[field]) is not bool:
+            raise ValueError(f"Invalid {field} state")
     if "pin_order" in fields and (type(fields["pin_order"]) is not int or not 0 <= fields["pin_order"] <= 100000):
         raise ValueError("Invalid pin order")
     with db.connect() as con:
@@ -241,6 +243,14 @@ def contents(stream_id):
         stream = decode(con.execute("select * from workstreams where id=?", (stream_id,)).fetchone())
         pages = [decode(row) for row in con.execute(f"select p.*,w.name as workstream_name from note_pages p join workstreams w on w.id=p.workstream_id where p.workstream_id in ({marks}) order by pinned desc,pin_order,updated_at desc", ids)]
         meetings = [dict(row) for row in con.execute(f"select m.*,w.name as workstream_name from meetings m join workstreams w on w.id=m.workstream_id where m.workstream_id in ({marks}) order by coalesce(m.rec_started_at,m.start_ts,m.created_at) desc", ids)]
+        for meeting in meetings:
+            # Revision-zero documents were materialized by migration, not authored then.
+            stamps = [row[0] for row in con.execute('''select max(created_at,updated_at) from meeting_documents
+                where meeting_id=? and revision>0
+                union all select coalesce(updated_at,created_at) from notes where meeting_id=?
+                union all select max(created_at,coalesce(updated_at,created_at)) from summaries where meeting_id=?''',
+                (meeting['id'], meeting['id'], meeting['id'])) if row[0] is not None]
+            meeting['notes_updated_at'] = max(stamps) if stamps else (meeting['rec_started_at'] or meeting['start_ts'] or meeting['created_at'])
         from . import meeting_document
         notes = []
         for row in con.execute('select id,meeting_id from meeting_note_aliases order by created_at desc').fetchall():

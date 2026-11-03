@@ -54,7 +54,7 @@ def resolve(con, ref):
         row = con.execute('select p.*,w.archived from note_pages p left join workstreams w on w.id=p.workstream_id where p.id=?', (key,)).fetchone()
         if row:
             payload = json.loads(row['body_json'])
-            result.update(navigation_url='#/p/' + key, archived=bool(row['archived']))
+            result.update(navigation_url='#/p/' + key, archived=bool(row['archived']), deliverable=bool(row['deliverable']))
     elif kind == 'todo':
         row = con.execute('select * from todos where id=?', (key,)).fetchone()
         if row:
