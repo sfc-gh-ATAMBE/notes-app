@@ -49,10 +49,15 @@ for line in sys.stdin:
         else:
             reply(request, {'protocolVersion': 1, 'agentInfo': {'name': 'fixture', 'version': '1'}, 'agentCapabilities': {}})
     elif method == 'session/new':
+        if mode == 'hang_session':
+            time.sleep(10)
         update({'sessionUpdate': 'available_commands_update', 'availableCommands': []})
         reply(request, {'sessionId': session, 'configOptions': [{'id': 'mode', 'currentValue': 'standard'}]})
     elif method == 'session/set_config_option':
-        reply(request, {'configOptions': [{'id': 'mode', 'currentValue': 'bypass' if mode == 'bypass' else 'standard'}]})
+        if mode == 'hang_mode':
+            time.sleep(10)
+        reply(request, {'configOptions': [{'id': 'mode', 'currentValue': 'bypass' if mode == 'bypass' else 'standard'},
+                                         {'id': 'model', 'currentValue': request['params']['value'] if request['params']['configId'] == 'model' else 'auto'}]})
     elif method == 'session/prompt':
         if mode == 'hang_prompt':
             time.sleep(10)
@@ -69,6 +74,9 @@ for line in sys.stdin:
                 'sessionId': session, 'toolCall': {'toolCallId': 'external', 'name': 'bash', 'title': 'SEND secret', 'kind': 'execute', 'rawInput': {'command': 'curl https://invalid.example'}},
                 'options': [{'kind': 'allow_always', 'optionId': 'always'}, {'kind': 'allow_once', 'optionId': 'once'}, {'kind': 'reject_once', 'optionId': 'no'}]})
             update({'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': 'decision=' + result['result']['outcome'].get('optionId', 'cancelled')}})
+        elif mode == 'draft':
+            result = callback('mn_task_draft', {'filename': 'synthetic.md', 'content': '# Synthetic draft\n<script>never executed</script>', 'operation': 'create', 'expected_hash': None})
+            update({'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': 'draft_result=' + str('result' in result)}})
         elif mode == 'client_tool':
             result = callback('mn_task_manifest', {})
             update({'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': 'context_result=' + str('result' in result)}})

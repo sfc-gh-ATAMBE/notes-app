@@ -24,6 +24,7 @@ const validPlan = { goal: 'Read context', steps: ['Read'], proposed_reads: ['pag
 let plan = { revision: 0, snapshot_hash: hash, state: 'empty', plan: null, fresh: false, approved: false, ready: false, approval_id: null };
 let attachments = { revision: 0, attachments: [] }, job = { state: 'idle' };
 const reason = 'Installed ACP does not provide verified confinement of agent-owned tools or mandatory per-operation approval. No task prompt will be submitted.';
+let verification = { state: 'idle' };
 let availability = { available: false, state: 'blocked_policy', reason };
 let run, events = [], holdTodo = false, releaseTodo, planConflict = false, attachmentConflict = false, failSearch = false, staleChunk = false, releaseDetail, holdDetail = false;
 let holdPlan = false, releasePlan, rejectPermission = false, failTodo = false, latePlanOutcome = null;
@@ -54,6 +55,12 @@ win.fetch = async (url, options = {}) => {
   if (url === '/api/state') return response({ upcoming: [], meetings: [], recording: false });
   if (url === '/api/calendar/insights') return response({ status: 'ready', conflicts: [], notices: [] });
   if (url === '/api/signin/status') return response(Object.fromEntries(['slack', 'calendar', 'drive', 'snowflake'].map(service => [service, { status: 'signed_in' }])));
+  if (url === '/api/task-execution/verify') {
+    if (method === 'POST') { assert.deepEqual(body, { allow_login: true }); verification = { id: 'verify-one', state: 'running' }; availability = { available: false, reason: 'Verifying' }; }
+    return response(verification, method === 'POST' ? 202 : 200);
+  }
+  if (url === '/api/task-execution/verify/verify-one/cancel') { verification = { id: 'verify-one', state: 'cancelled' }; return response(verification); }
+  if (url.endsWith('/outputs/output-one')) return { ok: true, text: async () => '<script>draft preview only</script>' };
   if (url === '/api/task-execution/availability') return response(availability);
   if (url.startsWith('/api/context-refs/search')) {
     if (failSearch) return response({ detail: 'Search offline' }, 503);
@@ -102,7 +109,7 @@ win.fetch = async (url, options = {}) => {
   }
   if (url === '/api/todos/one/plan/discard') { plan = { ...plan, revision: plan.revision + 1, state: 'empty', plan: null, ready: false }; return response(plan); }
   if (url === '/api/todos/one/runs' && method === 'POST') {
-    assert.equal(body.approval_id, 'approved-one'); assert.ok(body.request_id);
+    assert.equal(body.approval_id, 'approved-one'); assert.ok(body.request_id); assert.equal(typeof body.allow_login, 'boolean');
     run = { id: 'run-one', state: 'requested', permissions: [] }; return response(run, 202);
   }
   if (url === '/api/todos/one/runs/run-one') return response(run);
@@ -224,10 +231,22 @@ const count = url => calls.filter(call => call.url === url && call.method === 'P
   assert.match(doc.querySelector('#taskPlanState').textContent, /auth_needed.*sign-in required/);
   assert.equal(count('/api/snowflake/signin'), 0);
   job = { state: 'idle' }; savedPlan(validPlan); await click('#contextRefresh'); await click('#planApprove');
-  // Future available runtime is wired without changing production enforcement.
-  availability = { available: true }; await navigate('#/tasks'); await navigate('#/task/one');
-  assert.equal(doc.querySelector('#taskFeedback').value, 'Address missing evidence'); assert.equal(doc.querySelector('#taskExecute').disabled, false);
-  await click('#taskExecute'); assert.equal(run.state, 'requested'); assert.match(doc.querySelector('#runState').textContent, /requested/);
+  assert.equal(count('/api/task-execution/verify'), 0, 'verification never starts automatically');
+  await click('#runtimeVerify'); assert.equal(count('/api/task-execution/verify'), 1);
+  assert.equal(doc.querySelector('#taskExecute').disabled, true);
+  assert.equal(doc.querySelector('#runtimeVerifyCancel').hidden, false);
+  await click('#runtimeVerifyCancel'); await wait(1600);
+  assert.match(doc.querySelector('#runtimeVerifyState').textContent, /cancelled/);
+  // Verified runtime with interactive auth requires explicit per-run consent, never an automatic POST.
+  availability = { available: true, runtime_ready: true, auth_requirements: { run_specific_consent_required: true }, expires_at: Date.now() / 1000 + 3600 }; await navigate('#/tasks'); await navigate('#/task/one');
+  assert.equal(doc.querySelector('#taskFeedback').value, 'Address missing evidence'); assert.equal(doc.querySelector('#taskExecute').disabled, true);
+  assert.equal(doc.querySelector('#runAllowLogin').checked, false);
+  assert.match(doc.querySelector('#runAllowLogin').parentElement.textContent, /Allow browser sign-in for this run if needed/);
+  await click('#taskExecute'); assert.equal(count('/api/todos/one/runs'), 0);
+  await click('#runAllowLogin'); assert.equal(doc.querySelector('#taskExecute').disabled, false);
+  await wait(1600); assert.equal(count('/api/todos/one/runs'), 0, 'selected consent and polling never execute automatically');
+  await click('#taskExecute'); assert.equal(calls.find(call => call.url.endsWith('/runs') && call.method === 'POST').body.allow_login, true);
+  assert.equal(doc.querySelector('#runAllowLogin').checked, false, 'consent cleared after explicit initial attempt'); assert.equal(run.state, 'requested'); assert.match(doc.querySelector('#runState').textContent, /requested/);
   run.state = 'awaiting_approval'; run.permissions = [{ id: 'permission-one', operation_hash: hash, state: 'pending', deadline: Date.now() / 1000 + 30, operation: { title: '<img onerror=bad>', scope: 'pinned local read only' } }];
   events = [{ sequence: 1, kind: 'progress', payload: { content: { text: '<script>bad</script>' } } }, { sequence: 2, kind: 'permission_requested', payload: { id: 'permission-one' } }];
   await wait(1600); assert.match(doc.querySelector('#runOutput').textContent, /<script>bad/); assert.equal(doc.querySelector('#runOutput script, #runPermissions img'), null);
@@ -238,7 +257,22 @@ const count = url => calls.filter(call => call.url === url && call.method === 'P
   run.state = 'awaiting_approval'; run.permissions[0].state = 'pending'; await wait(1600);
   await click('#runPermissions button'); assert.equal(run.permissions[0].state, 'deny');
   await click('#runCancel'); assert.equal(run.state, 'cancelled'); assert.equal(items[0].done, false);
+  assert.equal(doc.querySelector('#taskExecute').disabled, true, 'cancel requires new explicit consent');
+  assert.equal(count('/api/todos/one/runs'), 1);
   assert.match(doc.querySelector('#runOutput').textContent, /no_replay/);
+  run.outputs = [{ id: 'output-one', filename: 'synthetic.md', revision: 1, bytes: 35, content_hash: hash, provenance: { plan_revision: 1 } }];
+  await navigate('#/tasks'); await navigate('#/task/one');
+  assert.equal(doc.querySelector('#runDeliverables a').getAttribute('href'), '/api/todos/one/runs/run-one/outputs/output-one');
+  assert.equal(doc.querySelector('#runDeliverables a').download, 'synthetic.md');
+  await click('#runDeliverables button'); assert.match(doc.querySelector('#draftRead').textContent, /<script>draft/);
+  assert.equal(doc.querySelector('#draftRead script'), null);
+  assert.equal(doc.querySelector('#runAllowLogin').checked, false, 'navigation/restoration never retain consent');
+  availability = { available: true, expires_at: Date.now() / 1000 + 3600 }; await wait(1600);
+  assert.equal(doc.querySelector('#taskExecute').disabled, false, 'noninteractive runtime does not require checkbox');
+  await click('#taskExecute'); assert.equal(calls.filter(call => call.url.endsWith('/runs') && call.method === 'POST').at(-1).body.allow_login, false);
+  run.state = 'cancelled'; await wait(1600);
+  availability.expires_at = Date.now() / 1000 - 1; await wait(1600);
+  assert.match(doc.querySelector('#executionReason').textContent, /expired/); assert.equal(doc.querySelector('#taskExecute').disabled, true);
   // Run restored on navigation; blocked receipts are not fake success.
   run.state = 'blocked_policy'; run.error = reason; availability = { available: false, reason };
   await navigate('#/tasks'); await navigate('#/task/one'); assert.match(doc.querySelector('#runState').textContent, /blocked_policy/);

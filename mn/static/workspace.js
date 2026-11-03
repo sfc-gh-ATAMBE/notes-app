@@ -314,6 +314,8 @@ function taskPlanDocument(state) {
     planText: state.plan ? JSON.stringify(state.plan.plan, null, 2) : '', feedback: '' };
 }
 async function taskWorkspace(id) {
+  // Async verification starts quickly; status and every task request stay bounded.
+  const api = boundedRequest;
   const epoch = ++workspaceUI.epoch; disposeEditors(); disposeTaskWorkspace();
   const ui = taskUI = { id, epoch, disposed: false, busy: false, events: [], after: 0 };
   const alive = () => taskUI === ui && !ui.disposed && epoch === workspaceUI.epoch;
@@ -359,9 +361,10 @@ async function taskWorkspace(id) {
       <div id="planConflict" hidden><p>Conflict: local draft retained. Review the latest context before retrying; stale citations must be updated explicitly.</p><button id="planReload">Reload server (discard local draft)</button><button id="planKeep">Keep draft against latest context</button></div>
     </section>
     <section aria-labelledby="runHeading"><h3 id="runHeading">Execution</h3><p id="executionReason" role="status"></p>
-      <p class="muted">App-owned runtime; separate from Desktop chat. Plan approval is not blanket tool permission. Task completion remains manual. Partial effects require review; runs are never automatically replayed.</p>
-      <div class="row"><button id="taskExecute" aria-describedby="executionReason">Execute</button><button id="runCancel" hidden>Cancel run</button></div>
-      <p id="runState" role="status"></p><div id="runPermissions"></div><pre id="runOutput" tabindex="0" aria-label="Run output and events"></pre>
+      <p class="muted">Local drafting/planning only: bounded .md, .txt, .json and .csv outputs. No shell, network actions, uploads, sends or automatic note edits. Verify may open sign-in only when you click it; readiness expires after one hour or server restart. Execute may open sign-in only when you explicitly allow it for that run. Consent covers one initial attempt, never a restart or retry. Each exact draft needs its own approval. Task completion remains manual.</p>
+      <label><input id="runAllowLogin" type="checkbox"> Allow browser sign-in for this run if needed</label>
+      <div class="row"><button id="runtimeVerify">Verify / start runtime (may open sign-in)</button><button id="runtimeVerifyCancel" hidden>Cancel verification</button><button id="taskExecute" aria-describedby="executionReason">Execute</button><button id="runCancel" hidden>Cancel run</button></div>
+      <p id="runtimeVerifyState" role="status"></p><p id="runState" role="status"></p><div id="runPermissions"></div><section aria-label="Local draft outputs"><h4>Saved outputs</h4><ul id="runDeliverables"></ul><pre id="draftRead" hidden tabindex="0" aria-label="Exact local draft content"></pre></section><pre id="runOutput" tabindex="0" aria-label="Run output and events"></pre>
     </section></section>`;
   const root = $('.task-workspace', view), field = selector => $(selector, root);
   const showError = error => { if (alive()) field('#taskError').textContent = error.message || String(error); };
@@ -409,13 +412,23 @@ async function taskWorkspace(id) {
     field('#planGenerate').textContent = ui.plan.plan ? 'Replan with feedback' : 'Plan it';
     field('#planDiscard').disabled = busy || !ui.plan.plan;
     field('#planReload').disabled = field('#planKeep').disabled = busy;
-    field('#executionReason').textContent = ui.availability.available === true ? 'Runtime available. An acknowledged, fresh approval is required.' : ui.availability.reason || 'Execution availability could not be verified; execution disabled.';
-    field('#taskExecute').disabled = busy || ui.availability.available !== true || !ui.plan.ready || session.dirty || !!session.conflict || todo.dirty || todo.saving || taskActiveRuns.has(ui.run?.state) || !!ui.attachmentConflict;
+    const expired = ui.availability.expires_at && Date.now() >= ui.availability.expires_at * 1000;
+    field('#executionReason').textContent = expired || ui.availability.expired ? 'Runtime proof expired. Explicit verification retry required.' : ui.availability.available === true ? 'Runtime ready for local drafting; fresh plan approval required. Expires ' + new Date(ui.availability.expires_at * 1000).toLocaleTimeString() : ui.availability.reason || 'Execution availability could not be verified; execution disabled.';
+    const verifying = ui.verification?.state === 'running';
+    field('#runtimeVerify').disabled = busy || verifying || taskActiveRuns.has(ui.run?.state);
+    field('#runtimeVerifyCancel').hidden = !verifying;
+    field('#runtimeVerifyCancel').disabled = busy;
+    field('#runtimeVerifyState').textContent = verifying ? 'Verifying synthetic runtime; complete any sign-in. No private task submitted.' : ui.verification ? 'Verification: ' + ui.verification.state + (ui.verification.result?.reason ? ' - ' + ui.verification.result.reason : '') : '';
+    const loginRequired = ui.availability.auth_requirements?.run_specific_consent_required === true;
+    if (!expired && ui.availability.available === true && loginRequired) field('#executionReason').textContent += ' Browser sign-in may be needed; select the run-specific consent checkbox to Execute.';
+    field('#runAllowLogin').disabled = busy || verifying || taskActiveRuns.has(ui.run?.state);
+    field('#taskExecute').disabled = busy || verifying || expired || (loginRequired && !field('#runAllowLogin').checked) || ui.availability.available !== true || !ui.plan.ready || session.dirty || !!session.conflict || todo.dirty || todo.saving || taskActiveRuns.has(ui.run?.state) || !!ui.attachmentConflict;
     field('#taskSave').disabled = ui.busy; field('#taskAttach').disabled = ui.busy || !!ui.attachmentConflict;
     field('#taskAttachments').querySelectorAll('button').forEach(button => { button.disabled = ui.busy || !!ui.attachmentConflict; });
     field('#taskSaveState').textContent = todo.failed ? 'Task save failed' : todo.saving ? 'Saving task...' : todo.dirty ? 'Unsaved task changes' : 'Task saves acknowledged';
     if (ui.run) renderRun();
   }
+  let draftReading = null;
   const draftEdit = () => {
     ui.session.edit({ planText: field('#taskPlan').value, feedback: field('#taskFeedback').value });
     // The session's explicit-save mode also covers in-flight completions.
@@ -623,11 +636,32 @@ async function taskWorkspace(id) {
     field('#runCancel').hidden = !active; field('#runCancel').disabled = ui.busy || run.state === 'cancelling';
     const output = ui.events.map(event => `${event.sequence} ${event.kind}\n${JSON.stringify(event.payload, null, 2)}`).join('\n\n') + (run.receipt ? '\nReceipt:\n' + JSON.stringify(run.receipt, null, 2) : '');
     if (field('#runOutput').textContent !== output) field('#runOutput').textContent = output;
+    const deliverables = field('#runDeliverables'); deliverables.replaceChildren();
+    if (draftReading && !(run.outputs || []).some(output => output.id === draftReading)) {
+      draftReading = null; field('#draftRead').textContent = ''; field('#draftRead').hidden = true;
+    }
+    for (const draft of run.outputs || []) {
+      const row = document.createElement('li');
+      const path = endpoint + '/runs/' + encodeURIComponent(run.id) + '/outputs/' + encodeURIComponent(draft.id);
+      const label = document.createElement('span'); label.textContent = `${draft.filename} - revision ${draft.revision}, ${draft.bytes} bytes, SHA256 ${draft.content_hash} (plan ${draft.provenance.plan_revision}) `;
+      const download = document.createElement('a'); download.href = path; download.download = draft.filename; download.textContent = 'Download';
+      const read = document.createElement('button'); read.textContent = 'Read draft';
+      read.onclick = () => action(async () => {
+        const response = await fetch(path, { credentials: 'same-origin', signal: AbortSignal.timeout(15000) });
+        if (!response.ok) throw new Error('Draft download failed or bytes changed');
+        const text = await response.text();
+        if (!alive()) return;
+        draftReading = draft.id;
+        field('#draftRead').hidden = false; field('#draftRead').textContent = text; field('#draftRead').focus();
+      });
+      row.append(label, download, ' ', read); deliverables.append(row);
+    }
+    if (!(run.outputs || []).length) deliverables.textContent = 'No saved draft receipts yet. A model response alone is not a saved deliverable.';
     const panel = field('#runPermissions'), focused = panel.contains(document.activeElement) ? document.activeElement.dataset.permissionAction : null;
     panel.replaceChildren();
     for (const permission of run.permissions || []) {
       const group = document.createElement('section'); group.setAttribute('aria-label', 'Runtime permission decision');
-      const info = document.createElement('pre'); info.textContent = `${permission.state}\n${JSON.stringify(permission.operation, null, 2)}\nDeadline: ${new Date(permission.deadline * 1000).toISOString()}`; group.append(info);
+      const info = document.createElement('pre'); info.textContent = `${permission.state}\nOperation hash: ${permission.operation_hash}\n${JSON.stringify(permission.operation, null, 2)}\nDeadline: ${new Date(permission.deadline * 1000).toISOString()}`; group.append(info);
       if (permission.state === 'pending') for (const [decision, label] of [['deny', 'Deny'], ['approve_once', 'Approve this operation once']]) {
         const button = document.createElement('button'); button.textContent = label;
         button.dataset.permissionAction = permission.id + ':' + decision;
@@ -656,14 +690,25 @@ async function taskWorkspace(id) {
     } while (page.has_more);
     renderRun(); controls();
   }
+  field('#runtimeVerify').onclick = () => action(async () => {
+    ui.verification = await api('/api/task-execution/verify', { method: 'POST', body: { allow_login: true } });
+    ui.availability = { available: false, reason: 'Verification in progress; no execution authority yet.' }; schedule();
+  });
+  field('#runtimeVerifyCancel').onclick = () => action(async () => {
+    ui.verification = await api('/api/task-execution/verify/' + encodeURIComponent(ui.verification.id) + '/cancel', { method: 'POST' }); schedule();
+  });
+  field('#runAllowLogin').onchange = controls;
   field('#taskExecute').onclick = () => action(async () => {
+    const allowLogin = field('#runAllowLogin').checked;
     await todoAwaitSaved(); if (!await ui.session.finish()) throw new Error('Plan save not acknowledged.');
     ui.availability = await api('/api/task-execution/availability');
     if (ui.availability.available !== true) throw new Error(ui.availability.reason || 'Execution unavailable');
+    if (ui.availability.auth_requirements?.run_specific_consent_required && !allowLogin) throw new Error('Explicit browser sign-in consent required for this run.');
     const reviewedApproval = ui.plan.approval_id;
     await refresh(); if (!ui.plan.ready || ui.plan.approval_id !== reviewedApproval || ui.session.dirty || ui.session.conflict || ui.attachmentConflict) throw new Error('Fresh saved approval required; review changed context or approval before execution.');
     if (!alive()) return;
-    ui.run = await api(endpoint + '/runs', { method: 'POST', body: { approval_id: ui.plan.approval_id, request_id: newId() } });
+    field('#runAllowLogin').checked = false;
+    ui.run = await api(endpoint + '/runs', { method: 'POST', body: { approval_id: ui.plan.approval_id, request_id: newId(), allow_login: allowLogin } });
     ui.events = []; ui.after = 0;
     try { localStorage.setItem(runKey, ui.run.id); } catch { showError(new Error('Run started but local recovery storage failed. Run ID: ' + ui.run.id)); }
     await pollRun(); schedule();
@@ -677,6 +722,11 @@ async function taskWorkspace(id) {
     if (!alive()) return;
     try {
       if (!ui.busy && !ui.session.saving) {
+        const [availability, verification] = await Promise.all([api('/api/task-execution/availability'), api('/api/task-execution/verify')]);
+        if (!alive()) return;
+        ui.availability = availability; ui.verification = verification;
+        // Remote source changes invalidate readiness even while the UI is idle.
+        await refresh();
         if (taskActiveJobs.has(ui.job.state)) {
           ui.job = await api(endpoint + '/plan/generation?job_id=' + encodeURIComponent(ui.job.id));
           if (!alive()) return; await refresh();

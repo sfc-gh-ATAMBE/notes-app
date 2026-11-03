@@ -143,6 +143,7 @@ def discard_task_plan(tid: str, body: PlanMutation):
 
 
 class RunStart(StrictBody):
+    allow_login: bool = Field(default=False, strict=True)
     approval_id: str = Field(min_length=1, max_length=100)
     request_id: str = Field(min_length=1, max_length=100)
 
@@ -158,10 +159,33 @@ def execution_availability():
     return task_acp.availability()
 
 
+class RuntimeVerify(StrictBody):
+    allow_login: bool = Field(default=False, strict=True)
+
+
+@router.get('/api/task-execution/verify')
+def execution_verification_status():
+    from . import task_acp
+    return task_acp.verification_status()
+
+
+@router.post('/api/task-execution/verify', status_code=202)
+def verify_execution_runtime(body: RuntimeVerify):
+    """Explicit foreground verification/login; bounded worker, no task replay."""
+    from . import task_acp
+    return task_acp.verification_start(allow_login=body.allow_login)
+
+
+@router.post('/api/task-execution/verify/{identifier}/cancel')
+def cancel_execution_verification(identifier: str):
+    from . import task_acp
+    return operation(task_acp.verification_cancel, identifier)
+
+
 @router.post('/api/todos/{tid}/runs', status_code=202)
 def start_task_run(tid: str, body: RunStart):
     from . import task_runs
-    return operation(task_runs.start, tid, body.approval_id, body.request_id)
+    return operation(task_runs.start, tid, body.approval_id, body.request_id, body.allow_login)
 
 
 @router.get('/api/todos/{tid}/runs/{run_id}')
@@ -186,6 +210,20 @@ def cancel_task_run(tid: str, run_id: str):
 def task_run_permission(tid: str, run_id: str, permission_id: str, body: PermissionDecision):
     from . import task_runs
     return operation(task_runs.decide, tid, run_id, permission_id, body.operation_hash, body.decision)
+
+
+@router.get('/api/todos/{tid}/runs/{run_id}/outputs/{output_id}')
+def task_output_download(tid: str, run_id: str, output_id: str):
+    from fastapi.responses import Response
+    from . import task_outputs
+    def read():
+        with db.connect() as con:
+            row, data = task_outputs.download(con, tid, run_id, output_id)
+        return Response(data, media_type=row['mime'], headers={
+            'Content-Disposition': 'attachment; filename="' + row['filename'] + '"',
+            'X-Content-Type-Options': 'nosniff', 'Cache-Control': 'no-store',
+            'Content-Security-Policy': "sandbox; default-src 'none'"})
+    return operation(read)
 
 
 class SlackContextRead(StrictBody):

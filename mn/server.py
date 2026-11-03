@@ -58,7 +58,8 @@ async def local_only(request: Request, call_next):
     if origin and origin not in {f"http://{host}" for host in allowed}:
         return JSONResponse({"detail": "forbidden origin"}, status_code=403)
     resp = await call_next(request)
-    resp.headers["Content-Security-Policy"] = "default-src 'self'; style-src 'self' 'unsafe-inline'"
+    if 'Content-Security-Policy' not in resp.headers:
+        resp.headers['Content-Security-Policy'] = "default-src 'self'; style-src 'self' 'unsafe-inline'"
     resp.headers["X-Content-Type-Options"] = "nosniff"
     return resp
 
