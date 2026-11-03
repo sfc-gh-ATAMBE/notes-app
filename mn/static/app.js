@@ -14,12 +14,76 @@ const fmtDate = (ts) => (ts ? new Date(ts * 1000).toLocaleString([], { weekday: 
 // Bright primary only for meetings starting within 2 h or that started under 1 h ago; later ones are muted.
 const startCls = (ts) => { const d = (ts || 0) - Date.now() / 1000; return d <= 7200 && d >= -3600 ? "primary" : "primary later"; };
 
-async function api(path, opts = {}) {
+async function request(path, opts = {}) {
   const r = await fetch(path, { headers: { "Content-Type": "application/json" }, ...opts, body: opts.body ? JSON.stringify(opts.body) : undefined });
   const data = await r.json().catch(() => ({}));
   if (!r.ok) throw Object.assign(new Error(data.detail || r.statusText), { status: r.status, data });
   return data;
 }
+
+// Bound the whole response, including JSON decoding; a timed-out POST is not cancelled server-side.
+async function boundedRequest(path, opts = {}) {
+  const controller = new AbortController();
+  let timeout;
+  try {
+    return await Promise.race([request(path, { ...opts, signal: controller.signal }), new Promise((_, reject) => {
+      timeout = setTimeout(() => { controller.abort(); reject(new Error('Request status unavailable')); }, 10000);
+    })]);
+  } finally { clearTimeout(timeout); }
+}
+
+// Independent of route/editor timers. Only verified global state changes the tab indicator.
+const recordingTab = { flight: null, revision: 0, timer: null, mutations: 0 };
+function recordingSchedule() {
+  clearTimeout(recordingTab.timer);
+  if (document.visibilityState === 'visible' && !recordingTab.mutations)
+    recordingTab.timer = setTimeout(pollRecording, 5000);
+}
+function invalidateRecording() {
+  recordingTab.revision++;
+  recordingTab.flight = null;
+  clearTimeout(recordingTab.timer);
+}
+function globalState() {
+  if (recordingTab.flight) return recordingTab.flight;
+  const revision = recordingTab.revision;
+  const flight = boundedRequest('/api/state').then(state => {
+    if (revision !== recordingTab.revision) {
+      if (document.visibilityState === 'visible') return globalState();
+      throw new Error('State request superseded');
+    }
+    const active = state?.recording;
+    if (!recordingTab.mutations && (active === null || active === false || (typeof active === 'string' && active.length))) {
+      document.title = active ? 'Recording - Meeting Notes' : 'Meeting Notes';
+      $('#appFavicon').setAttribute('href', active ? '/static/recording.svg' : '/static/notes.svg');
+      $('#recBadge').classList.toggle('hidden', !active);
+      if (view.dataset.meeting && workspaceUI.meetingTiming)
+        workspaceUI.meetingTiming.recording = active === view.dataset.meeting;
+    }
+    homePanel?.receive(state);
+    return state;
+  }).finally(() => {
+    if (recordingTab.flight === flight) { recordingTab.flight = null; recordingSchedule(); }
+  });
+  recordingTab.flight = flight;
+  return flight;
+}
+function pollRecording() {
+  if (document.visibilityState === 'visible' && !recordingTab.mutations) globalState().catch(() => {});
+}
+async function api(path, opts = {}) {
+  if (path === '/api/state') return globalState();
+  const mutation = opts.method === 'POST' && (path === '/api/meetings' || /\/meetings\/[^/]+\/(start|stop)$/.test(path));
+  if (mutation) { recordingTab.mutations++; invalidateRecording(); }
+  try { return await (mutation ? boundedRequest(path, opts) : request(path, opts)); }
+  finally {
+    if (mutation) { recordingTab.mutations--; invalidateRecording(); pollRecording(); }
+  }
+}
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible') { invalidateRecording(); pollRecording(); }
+  else { invalidateRecording(); }
+});
 
 // Rich inline text stored as a markdown subset: **bold**, *italic*, ++underline++, [text](url).
 // Escape first, then apply rules; links must be http(s) or mailto, and open in a new tab.
@@ -337,7 +401,139 @@ function todoRenderItems(focusId, focusEnd = true) {
   }
 }
 
-const startSignin = service => api(service === 'snowflake' ? '/api/snowflake/signin' : `/api/signin/${service}`, { method: 'POST' });
+const AUTH_SESSION = 'meeting-notes:snowflake-auto';
+const AUTH_SHARED = 'meeting-notes:snowflake-attempt';
+const AUTH_COOLDOWN = 120000;
+const signin = { states: {}, revision: 0, flight: null, posting: false, uncertain: false,
+  attempted: false, paused: false, message: '', timer: null, listeners: new Set() };
+function consumeAutoSignin() {
+  signin.attempted = true;
+  try { sessionStorage.setItem(AUTH_SESSION, '1'); } catch { /* In-memory guard remains. */ }
+}
+function authCurrentHome() {
+  return document.visibilityState === 'visible' && view.dataset.tab === 'home' && !location.hash.match(/^#\/(?!$)/) && !!$('#homeSignin');
+}
+function authEmit() { for (const listener of signin.listeners) if (listener() === false) signin.listeners.delete(listener); }
+function authBusy() { return signin.posting || Object.values(signin.states).some(state => state?.status === 'signing_in'); }
+function authSchedule() {
+  clearTimeout(signin.timer);
+  if (document.visibilityState === 'visible' && (authCurrentHome() || $('.snow-signin', todo.el)?.isConnected))
+    signin.timer = setTimeout(() => refreshSignin().catch(() => {}), authBusy() ? 1500 : 15000);
+}
+function refreshSignin() {
+  if (document.visibilityState !== 'visible') return Promise.resolve(false);
+  if (signin.flight) return signin.flight;
+  const revision = signin.revision;
+  const flight = boundedRequest('/api/signin/status').then(states => {
+    if (revision !== signin.revision || signin.posting) return false;
+    if (!states || !['idle', 'error', 'signing_in', 'signed_in'].includes(states.snowflake?.status))
+      throw new Error('Unknown Snowflake status');
+    signin.states = states;
+    signin.uncertain = false; signin.message = '';
+    if (states.snowflake.status !== 'idle') consumeAutoSignin();
+    authEmit();
+    return true;
+  }).catch(() => {
+    if (revision === signin.revision && !signin.posting) {
+      signin.uncertain = true; signin.message = 'Sign-in status unavailable. Check status before retrying.';
+      consumeAutoSignin(); authEmit();
+    }
+    return false;
+  }).finally(() => {
+    if (signin.flight === flight) { signin.flight = null; authSchedule(); }
+  });
+  signin.flight = flight;
+  flight.then(verified => { if (verified) autoHomeSignin(); });
+  return flight;
+}
+async function autoHomeSignin() {
+  if (!authCurrentHome() || signin.attempted || signin.paused || signin.uncertain || authBusy()
+      || signin.states.snowflake?.status !== 'idle') return;
+  // No optimistic localStorage lock: without Web Locks automatic login is explicit-only.
+  if (!navigator.locks?.request) return;
+  try {
+    if (sessionStorage.getItem(AUTH_SESSION)) { signin.attempted = true; return; }
+    await navigator.locks.request(AUTH_SHARED, { ifAvailable: true }, async lock => {
+      if (!lock || !authCurrentHome() || signin.attempted || signin.paused) return;
+      const last = Number(localStorage.getItem(AUTH_SHARED));
+      if (last && Date.now() - last < AUTH_COOLDOWN) { consumeAutoSignin(); return; }
+      await performSignin('snowflake', true);
+    });
+  } catch { consumeAutoSignin(); authEmit(); }
+}
+async function performSignin(service, automatic = false) {
+  if (signin.posting || document.visibilityState !== 'visible') return;
+  consumeAutoSignin();
+  signin.posting = true; signin.revision++; signin.flight = null;
+  clearTimeout(signin.timer); authEmit();
+  const revision = signin.revision;
+  try {
+    // Recheck under the shared lock, not the status observed before acquiring it.
+    const states = await boundedRequest('/api/signin/status');
+    if (revision !== signin.revision) return;
+    if (!states || !['idle', 'error', 'signing_in', 'signed_in'].includes(states.snowflake?.status))
+      throw new Error('Unknown status');
+    signin.states = states; signin.uncertain = false;
+    if (document.visibilityState !== 'visible') return;
+    if (Object.values(states).some(state => state?.status === 'signing_in') || states[service]?.status === 'signed_in') return;
+    if (automatic && (!authCurrentHome() || signin.paused || states.snowflake.status !== 'idle')) return;
+    if (!['idle', 'error'].includes(states[service]?.status)) throw new Error('Unknown provider status');
+    if (service === 'snowflake') {
+      try { localStorage.setItem(AUTH_SHARED, String(Date.now())); } catch { if (automatic) return; }
+      signinChannel?.postMessage({ type: 'attempt' });
+    }
+    signin.message = ''; signin.uncertain = true;
+    authEmit();
+    const result = await boundedRequest(service === 'snowflake' ? '/api/snowflake/signin' : `/api/signin/${service}`, { method: 'POST' });
+    if (revision !== signin.revision) return;
+    if (!['idle', 'error', 'signing_in', 'signed_in', 'busy'].includes(result?.status)) throw new Error('Unknown sign-in result');
+    if (result.status !== 'busy') signin.states[service] = result;
+    signin.uncertain = result.status === 'busy';
+    signin.message = result.status === 'error' ? 'Sign-in failed. Retry sign-in.' : '';
+  } catch {
+    if (revision === signin.revision) {
+      signin.uncertain = true;
+      signin.message = 'Sign-in status unavailable. The backend may still be signing in. Check status before retrying.';
+    }
+  } finally {
+    if (revision === signin.revision) {
+      signin.posting = false; authEmit(); authSchedule();
+      signinChannel?.postMessage({ type: 'status' });
+    }
+  }
+}
+async function startSignin(service) {
+  if (signin.posting || document.visibilityState !== 'visible') return;
+  if (signin.uncertain) { await refreshSignin(); return; }
+  try {
+    if (navigator.locks?.request) {
+      await navigator.locks.request(AUTH_SHARED, { ifAvailable: true }, async lock => {
+        if (lock) await performSignin(service);
+        else { consumeAutoSignin(); refreshSignin(); }
+      });
+    } else await performSignin(service);
+  } catch {
+    consumeAutoSignin(); signin.uncertain = true;
+    signin.message = 'Sign-in coordination unavailable. Check status before retrying.';
+    authEmit(); authSchedule();
+  }
+}
+let signinChannel = null;
+try {
+  if (typeof BroadcastChannel !== 'undefined') signinChannel = new BroadcastChannel('meeting-notes-signin');
+} catch { /* Storage events still reconcile tabs. */ }
+function reconcileSignin() {
+  consumeAutoSignin();
+  if (!signin.posting) { signin.revision++; signin.flight = null; }
+  if (document.visibilityState === 'visible') refreshSignin();
+}
+if (signinChannel) signinChannel.onmessage = event => { if (['attempt', 'status'].includes(event.data?.type)) reconcileSignin(); };
+window.addEventListener('storage', event => { if (event.key === AUTH_SHARED) reconcileSignin(); });
+document.addEventListener('visibilitychange', () => {
+  clearTimeout(signin.timer);
+  if (!signin.posting) { signin.revision++; signin.flight = null; }
+  if (document.visibilityState === 'visible') refreshSignin();
+});
 
 function todoSlackStatus(state) {
   const box = $('.slack-status', todo.el);
@@ -346,21 +542,18 @@ function todoSlackStatus(state) {
   if (state?.status === 'needs_signin') {
     const text = document.createElement('span'); text.textContent = 'Slack suggestions paused.';
     const button = document.createElement('button'); button.className = 'snow-signin'; button.textContent = 'Sign in to Snowflake';
-    button.onclick = async () => {
-      button.disabled = true; todo.signinBusy = true;
-      try { showSignin(await startSignin('snowflake')); }
-      catch (error) { todo.signinBusy = false; button.disabled = false; text.textContent = 'Sign-in could not start. Try again.'; }
-    };
-    const epoch = workspaceUI.epoch;
-    const showSignin = status => {
-      if (epoch !== workspaceUI.epoch || !button.isConnected || view.dataset.tab === 'home') { todo.signinBusy = false; return; }
-      if (status.status === 'signing_in') {
-        text.textContent = 'Snowflake sign-in in progress.'; button.disabled = true;
-        setTimeout(async () => { if (epoch !== workspaceUI.epoch || !button.isConnected) { todo.signinBusy = false; return; } try { showSignin(await api('/api/snowflake/session')); } catch { todo.signinBusy = false; text.textContent = 'Sign-in status unavailable.'; button.disabled = false; } }, 1500);
-      } else if (status.status === 'signed_in') { todo.signinBusy = false; text.textContent = 'Signed in. Slack suggestions resume on the next poll.'; button.hidden = true; }
-      else { todo.signinBusy = false; text.textContent = status.status === 'error' ? 'Snowflake sign-in failed. Try again.' : 'Slack suggestions paused.'; button.disabled = false; }
-    };
+    button.onclick = () => signin.uncertain ? refreshSignin() : startSignin('snowflake');
     box.append(text, button);
+    const draw = () => {
+      if (!button.isConnected) return false;
+      const status = signin.states.snowflake?.status;
+      text.textContent = signin.message || (status === 'signed_in' ? 'Snowflake signed in.' : authBusy() ? 'Snowflake sign-in in progress.' : 'Slack suggestions paused.');
+      button.hidden = status === 'signed_in' && !signin.uncertain;
+      button.disabled = authBusy();
+      button.textContent = signin.uncertain ? 'Check Snowflake status' : status === 'error' ? 'Retry Snowflake sign-in' : 'Sign in to Snowflake';
+    };
+    signin.listeners.add(draw); draw();
+    if (!authCurrentHome()) refreshSignin();
   } else if (state?.status === 'disconnected') box.textContent = 'Slack disconnected. Run mn connect slack.';
   else if (state?.status === 'error') box.textContent = 'Slack suggestions unavailable; retrying.';
 }
@@ -596,29 +789,37 @@ window.addEventListener("beforeunload", (e) => {
 });
 
 // ---------------------------------------------------------------- home
-let homeSigninTimer = null;
 function mountHomeSignin() {
   const box = $('#homeSignin'), epoch = workspaceUI.epoch;
   if (!box) return;
   const labels = { snowflake: 'Snowflake', calendar: 'Calendar', slack: 'Slack', drive: 'Drive' };
   const hints = { snowflake: 'Slack suggestions, workstream AI, and knowledge updates', calendar: 'Google Calendar', slack: 'Slack requests and context', drive: 'Google Drive context' };
-  box.innerHTML = `<button class="signin-icon" aria-label="Sign-in options" aria-expanded="false" aria-controls="signinPanel" title="Sign in for Snowflake AI, Calendar, Slack, or Drive" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="8" cy="8" r="4"/><path d="m11 11 9 9m-4-4 3-3m-6 0 3-3"/></svg></button>
+  box.innerHTML = `<div class="home-snowflake"><span class="snowflake-status muted" role="status" aria-live="polite">Checking Snowflake...</span><button class="home-snow-signin">Sign in to Snowflake</button><button class="signin-pause">Disable automatic sign-in</button></div><button class="signin-icon" aria-label="Sign-in options" aria-expanded="false" aria-controls="signinPanel" title="Sign in for Snowflake AI, Calendar, Slack, or Drive" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="8" cy="8" r="4"/><path d="m11 11 9 9m-4-4 3-3m-6 0 3-3"/></svg></button>
     <div id="signinPanel" class="menu-panel" hidden><div class="signin-services"></div><p class="muted" role="status" aria-live="polite"></p><button class="signin-dismiss">Dismiss</button></div>`;
-  const icon = $('.signin-icon', box), panel = $('#signinPanel', box), services = $('.signin-services', box), message = $('[role="status"]', box);
-  let posting = false, renderedState = '';
+  const icon = $('.signin-icon', box), panel = $('#signinPanel', box), services = $('.signin-services', box), message = $('#signinPanel [role="status"]', box);
+  let renderedState = '';
+  const snowStatus = $('.snowflake-status', box), snowButton = $('.home-snow-signin', box), pause = $('.signin-pause', box);
+  snowButton.onclick = () => signin.uncertain ? refreshSignin() : startSignin('snowflake');
+  pause.onclick = () => { signin.paused = true; consumeAutoSignin(); authEmit(); };
   const current = () => epoch === workspaceUI.epoch && box.isConnected && view.dataset.tab === 'home';
   const close = () => { panel.hidden = true; icon.setAttribute('aria-expanded', 'false'); icon.focus(); };
   icon.onclick = () => { panel.hidden = !panel.hidden; icon.setAttribute('aria-expanded', String(!panel.hidden)); if (!panel.hidden) services.querySelector('button:not(:disabled)')?.focus(); };
   $('.signin-dismiss', box).onclick = close;
   box.onkeydown = event => { if (event.key === 'Escape') { event.preventDefault(); close(); } };
   const draw = states => {
-    const busy = posting || Object.values(states).some(state => state.status === 'signing_in');
+    const busy = authBusy(), snow = states.snowflake?.status;
+    snowStatus.textContent = signin.message || (signin.uncertain ? 'Snowflake status unavailable' : snow === 'signed_in' ? 'Snowflake signed in' : snow === 'signing_in' || signin.posting ? 'Snowflake signing in...' : snow === 'error' ? 'Snowflake sign-in failed. Retry sign-in.' : snow === 'idle' ? 'Snowflake signed out' : 'Checking Snowflake...');
+    snowButton.hidden = snow === 'signed_in' && !signin.uncertain;
+    snowButton.disabled = busy;
+    snowButton.textContent = signin.uncertain ? 'Check Snowflake status' : snow === 'error' ? 'Retry Snowflake sign-in' : 'Sign in to Snowflake';
+    pause.hidden = signin.attempted || signin.paused || snow === 'signed_in' || !navigator.locks?.request;
+    pause.title = 'Prevents a future automatic attempt; does not cancel backend sign-in';
     const needed = Object.keys(labels).filter(service => states[service]?.status !== 'signed_in');
     icon.hidden = !needed.length;
     icon.classList.toggle('signing-in', busy);
     icon.setAttribute('aria-label', busy ? 'Sign-in in progress; view status' : 'Sign-in options');
     if (!needed.length) { panel.hidden = true; icon.setAttribute('aria-expanded', 'false'); }
-    const signature = JSON.stringify([busy, needed.map(service => [service, states[service]?.status])]);
+    const signature = JSON.stringify([busy, signin.uncertain, needed.map(service => [service, states[service]?.status])]);
     if (signature === renderedState) return;
     renderedState = signature;
     services.replaceChildren();
@@ -627,37 +828,16 @@ function mountHomeSignin() {
       const button = document.createElement('button');
       button.textContent = `${labels[service]}${state === 'signing_in' ? ' - signing in...' : state === 'error' ? ' - retry sign-in' : ' - sign in'}`;
       button.title = hints[service]; button.disabled = busy;
-      button.onclick = async () => {
-        if (posting || !current()) return;
-        posting = true; draw(states); message.textContent = `${labels[service]} sign-in in progress.`;
-        try {
-          const result = await startSignin(service);
-          if (!current()) return;
-          states[service] = result;
-          message.textContent = result.status === 'error' ? `${labels[service]} sign-in failed. Try again.` : result.status === 'busy' ? 'Another service is signing in. Try again when it finishes.' : result.status === 'signed_in' ? `${labels[service]} signed in.` : `${labels[service]} sign-in in progress.`;
-        } catch { if (current()) message.textContent = 'Sign-in could not start. Try again.'; }
-        finally { posting = false; if (current()) { draw(states); schedule(1500); } }
-      };
+      if (signin.uncertain) button.textContent = `${labels[service]} - check status`;
+      button.onclick = () => { if (current()) signin.uncertain ? refreshSignin() : startSignin(service); };
       services.append(button);
     }
   };
-  const schedule = delay => { clearTimeout(homeSigninTimer); homeSigninTimer = setTimeout(refresh, delay); };
-  const refresh = async () => {
-    if (!current()) return;
-    if (posting) { schedule(1500); return; }
-    try {
-      const states = await api('/api/signin/status');
-      if (!current()) return;
-      draw(states);
-      const busy = Object.values(states).some(state => state.status === 'signing_in');
-      message.textContent = busy ? 'Sign-in in progress.' : Object.values(states).some(state => state.status === 'error') ? 'Sign-in failed. Retry the service above.' : '';
-      schedule(busy ? 1500 : 15000);
-    } catch {
-      if (!current()) return;
-      icon.hidden = false; message.textContent = 'Sign-in status unavailable. Retrying.'; schedule(15000);
-    }
+  const listener = () => {
+    if (!current()) return false;
+    draw(signin.states); message.textContent = signin.message;
   };
-  refresh();
+  signin.listeners.add(listener); listener(); refreshSignin();
 }
 
 function calendarInsightsHtml(data) {
@@ -673,29 +853,77 @@ function calendarInsightsHtml(data) {
   </section>`;
 }
 
+// Home refreshes only calendar panels, never the mounted task/auth shell.
+let homePanel = null;
 // Tabs: home = TODO + Upcoming; todos = full TODO list (with Completed) + meeting notes; upcoming = calendar.
 async function home(tab = "home") {
   const epoch = workspaceUI.epoch;
   workspaceUI.scope = null; workspaceUI.key = null; workspaceUI.archive = false;
-  if (todo.loaded) todoRenderKeepFocus();
-  if (!workspaceUI.streams.length) await loadStreams();
-  if (epoch !== workspaceUI.epoch) return;
   document.querySelectorAll("#tabs a").forEach((a) => a.classList.toggle("active", a.dataset.tab === tab));
   const wantTodo = tab !== "upcoming", full = tab === "tasks";
-  if (view.dataset.tab !== tab || !view.querySelector("#homeRest") || (wantTodo && !view.contains(todo.el))) {
+  const mounting = view.dataset.tab !== tab || !view.querySelector("#homeRest") || (wantTodo && !view.contains(todo.el));
+  if (mounting) {
     view.dataset.tab = tab;
     view.classList.toggle('task-page', full);
     view.innerHTML = (tab === 'home' ? '<div class="row home-heading"><h2>Home</h2><div id="homeSignin"></div></div>' : '') + '<div class="home-grid"><div id="homeTasks"></div><aside id="homeRest"></aside></div><div id="calendarInsights"></div>';
     if (tab === 'home') mountHomeSignin();
     if (wantTodo) $('#homeTasks').append(todo.el);
+    $('#homeRest').innerHTML = `<div id="homeConnection" class="muted" role="status">Loading calendar...</div><button id="homeRetry">Retry calendar</button><div id="homeUpcoming"></div><div id="homeRecording"></div><div class="card row adhoc-card" ${full ? 'hidden' : ''}><input id="adhoc" class="text" placeholder="Meeting title (optional — generated from the discussion if blank)"><button id="adhocBtn" class="primary">Record now</button></div>`;
+    $('#adhocBtn').onclick = async () => {
+      const title = $('#adhoc').value;
+      try {
+        const { id } = await api('/api/meetings', { method: 'POST', body: { title } });
+        if (id && epoch === workspaceUI.epoch && view.dataset.tab === tab) location.hash = `#/m/${id}`;
+      } catch (error) { alertErr(error); }
+    };
   }
-  if (todo.full !== full) { todo.full = full; if (todo.loaded) todoRenderKeepFocus(); }
-  if (todo.loaded) { todoRenderItems(); todoRenderSuggested(); }
+  if (todo.full !== full || mounting) {
+    todo.full = full;
+    if (todo.loaded) { todoRenderKeepFocus(); todoRenderSuggested(); }
+  }
   if (wantTodo) todoLoad().catch(() => {});
-  const [s, insights] = await Promise.all([api("/api/state"), api("/api/calendar/insights").catch(() => null)]);
-  if (epoch !== workspaceUI.epoch || view.dataset.tab !== tab || !$("#calendarInsights")) return;
-  $("#calendarInsights").innerHTML = full ? '' : `<details class="compact-insights"><summary>Calendar insights</summary>${calendarInsightsHtml(insights)}</details>`;
-  $("#recBadge").classList.toggle("hidden", !s.recording);
+  if (!workspaceUI.streams.length) loadStreams().catch(() => {});
+  if (homePanel?.epoch === epoch && homePanel.tab === tab) return homePanel.refresh();
+  const current = () => homePanel === panel && epoch === workspaceUI.epoch && view.dataset.tab === tab;
+  const panel = {
+    epoch, tab, flight: null, delay: 15000,
+    receive(state) {
+      if (!current()) return;
+      renderHomeState(state, full);
+      panel.delay = state.meetings.some(meeting => meeting.status === 'processing') ? 4000 : 15000;
+      $('#homeConnection').textContent = '';
+      $('#homeRetry').hidden = true;
+    },
+    refresh() {
+      if (!current()) return;
+      if (panel.flight) return panel.flight;
+      clearTimeout(timer);
+      $('#homeRetry').disabled = true;
+      panel.flight = Promise.all([
+        api('/api/state').then(state => panel.receive(state)).catch(() => {
+          if (!current()) return;
+          $('#homeConnection').textContent = 'Calendar connection unavailable. Tasks and sign-in remain available. Retry or wait for refresh.';
+          $('#homeRetry').hidden = false;
+        }),
+        boundedRequest('/api/calendar/insights').catch(() => null).then(insights => {
+          if (!current()) return;
+          $("#calendarInsights").innerHTML = full ? '' : `<details class="compact-insights"><summary>Calendar insights</summary>${calendarInsightsHtml(insights)}</details>`;
+        }),
+      ]).finally(() => {
+        panel.flight = null;
+        if (!current()) return;
+        $('#homeRetry').disabled = false;
+        timer = setTimeout(() => panel.refresh(), panel.delay);
+      });
+      return panel.flight;
+    },
+  };
+  homePanel = panel;
+  $('#homeRetry').onclick = () => panel.refresh();
+  return panel.refresh();
+}
+
+function renderHomeState(s, full) {
   const up = s.upcoming.map((e) => {
     const cls = startCls(e.start_ts);
     return `
@@ -707,27 +935,11 @@ async function home(tab = "home") {
       </div>
     </div>`;
   }).join("");
-  const past = s.meetings.map((m) => `
-    <a href="#/m/${esc(m.id)}"><div class="card row">
-      <div><div>${esc(m.title)}</div><div class="muted">${esc(fmtDate(m.rec_started_at || m.start_ts))}${m.transcript_source ? " · " + esc(m.transcript_source) + " transcript" : ""}</div></div>
-      <span class="pill ${esc(m.status)}">${m.status === "processing" ? `processing ${progressPct(m.progress)}%` : esc(m.status)}</span>
-    </div></a>`).join("");
   const upHtml = `<h2>Upcoming</h2>
     ${s.calendar_error ? `<div class="card muted">${esc(s.calendar_error)}</div>` : up || `<div class="muted">No upcoming meetings.</div>`}`;
-  const pastHtml = `<h2>Meetings &amp; notes</h2>
-    <div class="list">${past || `<div class="muted">No meetings yet.</div>`}</div>`;
-  $("#homeRest").innerHTML = `
-    ${full ? '' : upHtml}
-    ${s.recording ? `<div class="card row"><span class="rec">● Recording in progress</span><a href="#/m/${esc(s.recording)}">Open notes →</a></div>` : ""}
-    <div class="card row adhoc-card" ${full ? 'hidden' : ''}>
-      <input id="adhoc" class="text" placeholder="Meeting title (optional — generated from the discussion if blank)">
-      <button id="adhocBtn" class="primary">${s.recording ? "Stop current &amp; record new" : "Record now"}</button>
-    </div>
-    `;
-  $("#adhocBtn").onclick = async () => {
-    const { id } = await api("/api/meetings", { method: "POST", body: { title: $("#adhoc").value } }).catch(alertErr);
-    if (id) location.hash = `#/m/${id}`;
-  };
+  $("#homeUpcoming").innerHTML = full ? '' : upHtml;
+  $("#homeRecording").innerHTML = s.recording ? `<div class="card row"><span class="rec">● Recording in progress</span><a href="#/m/${esc(s.recording)}">Open notes →</a></div>` : '';
+  $("#adhocBtn").textContent = s.recording ? 'Stop current & record new' : 'Record now';
   view.querySelectorAll("button[data-ev]").forEach((b) => (b.onclick = async () => {
     const e = JSON.parse(b.dataset.ev);
     b.disabled = true;
@@ -739,7 +951,6 @@ async function home(tab = "home") {
     } catch (err) { alertErr(err); }
     finally { b.disabled = false; }
   }));
-  timer = setTimeout(() => home(tab), s.meetings.some((m) => m.status === "processing") ? 4000 : 15000);
 }
 
 async function todoArchive() {
@@ -865,7 +1076,6 @@ async function meeting(mid) {
   const persistentNote = view.dataset.meeting === mid ? $('#note') : null;
   const transcriptOpen = view.dataset.meeting === mid ? $('#transcript')?.open : d.recording;
   view.dataset.meeting = mid;
-  $("#recBadge").classList.toggle("hidden", !d.recording);
   const names = [...d.my_names].sort((a, b) => b.length - a.length);
   const sources = Object.keys(d.summaries);
   const preferred = sources.includes(m.transcript_source) ? m.transcript_source : sources[0];
@@ -990,15 +1200,17 @@ async function meeting(mid) {
     const tick = setInterval(async () => {
       if (!document.body.contains(clock)) return clearInterval(tick);
       clock.textContent = "● " + fmtTs(Date.now() / 1000 - m.rec_started_at);
-      if (!syncing && Math.floor(Date.now() / 1000) % 5 === 0) {
+      if (!syncing && document.visibilityState === 'visible' && Math.floor(Date.now() / 1000) % 5 === 0) {
         syncing = true;
         try {
           const r = (await api("/api/state")).recorder;
+          if (!document.body.contains(clock) || document.visibilityState !== 'visible') return;
           if (r.meeting_id === mid) silentAt = Date.now() / 1000 - (r.silent_s || 0);
-          else { clearInterval(tick); return meeting(mid); }  // stopped or switched: show the new state
+          else if (!MNEditor.pending() && !typing()) { clearInterval(tick); return meeting(mid); }
         } catch (e) { /* keep the last known value */ }
         syncing = false;
       }
+      if (!document.body.contains(clock)) return clearInterval(tick);
       const silent = Date.now() / 1000 - silentAt;
       $("#silence").textContent = silent >= 60 ? `no speech for ${Math.floor(silent / 60)} min` : "";
     }, 1000);
@@ -1030,8 +1242,9 @@ async function search(q) {
 $("#searchForm").onsubmit = (e) => { e.preventDefault(); const q = $("#q").value.trim(); if (q) location.hash = `#/search/${encodeURIComponent(q)}`; };
 
 function route() {
+  homePanel = null;
   clearTimeout(timer);
-  clearTimeout(homeSigninTimer);
+  clearTimeout(signin.timer);
   todo.signinBusy = false;
   if (liveES) { liveES.close(); liveES = null; }
   disposeTaskWorkspace();
@@ -1080,8 +1293,8 @@ function route() {
   else if (h === '#/graph') knowledgeGraph().catch(alertErr);
   else if (h === '#/tasks') home('tasks').catch(alertErr);
   else if (h === "#/todos") workspaceHome().catch(alertErr);
-  else if (h === "#/upcoming") home("upcoming").catch((e) => (view.textContent = e.message));
-  else home().catch((e) => (view.textContent = e.message));
+  else if (h === "#/upcoming") home("upcoming").catch(alertErr);
+  else home().catch(alertErr);
 }
 let renderedHash = location.hash;
 let navigationEpoch = 0;
@@ -1094,6 +1307,7 @@ window.addEventListener("hashchange", async () => {
   disposeEditors(); delete view.dataset.meeting; workspaceUI.epoch++; route();
 });
 route();
+pollRecording();
 
 // Refresh calendar labels after midnight and snoozed TODOs when they expire.
 let todoDay = localDateString();

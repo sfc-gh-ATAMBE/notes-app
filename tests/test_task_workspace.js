@@ -28,7 +28,7 @@ let availability = { available: false, state: 'blocked_policy', reason };
 let run, events = [], holdTodo = false, releaseTodo, planConflict = false, attachmentConflict = false, failSearch = false, staleChunk = false, releaseDetail, holdDetail = false;
 let holdPlan = false, releasePlan, rejectPermission = false, failTodo = false, latePlanOutcome = null;
 let channel;
-win.BroadcastChannel = class { constructor() { channel = this; } postMessage() {} close() {} };
+win.BroadcastChannel = class { constructor(name) { if (name === 'meeting-notes') channel = this; } postMessage() {} close() {} };
 const calls = [], writes = [];
 const clone = value => structuredClone(value);
 const response = (value, status = 200) => ({ ok: status < 400, status, statusText: 'Conflict', json: async () => clone(value) });

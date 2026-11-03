@@ -136,7 +136,11 @@ form.graph-suggestion > h3, form.graph-suggestion > p, form.graph-suggestion > l
 /* Single-document timing and compact Home/meeting layout. */
 .home-heading { margin-bottom:12px; }
 .home-heading h2 { margin:0; }
-#homeSignin { position:relative; }
+#homeSignin { position:relative; display:flex; align-items:center; gap:var(--space-2); flex-wrap:wrap; min-width:0; }
+#homeSignin .home-snowflake { display:flex; align-items:center; gap:var(--space-2); flex-wrap:wrap; min-width:0; padding:var(--space-2) var(--space-3); background:var(--surface); border:1px solid var(--line); border-radius:var(--radius-md); }
+#homeSignin .home-snowflake button { font-size:13px; }
+#homeSignin .snowflake-status { overflow-wrap:anywhere; }
+#homeSignin .signin-pause { color:var(--muted); }
 .signin-icon { display:flex; align-items:center; justify-content:center; width:32px; height:32px; padding:6px; }
 .signin-icon svg { width:20px; height:20px; fill:none; stroke:currentColor; stroke-width:1.8; stroke-linecap:round; }
 .signin-icon.signing-in svg { animation:signin-pulse 1s ease-in-out infinite alternate; }

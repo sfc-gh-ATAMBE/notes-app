@@ -110,7 +110,7 @@ let items = [{ id: 'open-task', title: 'Open', body: 'Detail', workstream_id: 'c
   { id: 'done-new', title: 'New done', body: '', workstream_id: 'child', done: true, done_at: 200 },
   { id: 'outside-task', title: 'Outside', body: '', workstream_id: 'other', done: true, done_at: 300 }];
 let overviewRequests = [];
-let version = 0, writes = [], meetingCreates = [], authPosts = 0, authState = 'signing_in';
+let version = 0, writes = [], meetingCreates = [], authPosts = 0, authState = 'idle';
 const pages = [{ id: 'deliverable', title: 'Child deliverable', workstream_id: 'child', workstream_name: 'Child', body: body('Output'), pinned: true, deliverable: true, revision: 0, pin_order: 0, updated_at: 1700000000 },
   { id: 'pinned', title: '<img onerror=bad> Pinned', workstream_id: 'atlas', workstream_name: 'Atlas', body: body('Pinned text'), pinned: true, revision: 0, pin_order: 0 }];
 const note = { id: 1, meeting_id: 'meeting-one', offset_s: 12, body: body('Timestamp original'), workstream_id: 'other', effective_workstream_id: 'other', revision: 0 };
@@ -155,7 +155,7 @@ win.fetch = async (url, options = {}) => {
       Object.assign(note, sent, { revision: note.revision + 1 });
     }
     value = note;
-  } else if (url === '/api/snowflake/signin') { assert.equal(options.method, 'POST'); authPosts++; value = { status: authState }; }
+  } else if (url === '/api/snowflake/signin') { assert.equal(options.method, 'POST'); authPosts++; authState = 'signing_in'; value = { status: authState }; }
   else if (url === '/api/signin/status') value = { snowflake: { status: authState }, calendar: { status: 'signed_in' }, slack: { status: 'signed_in' }, drive: { status: 'signed_in' } };
   else if (url === '/api/snowflake/session') value = { status: authState };
   else if (url === '/api/state') value = { upcoming: [{ uid: 'offline-calendar', title: 'Customer meeting '.repeat(60), location: 'Office_location_'.repeat(50), start_ts: fixedNow / 1000 + 3600, end_ts: fixedNow / 1000 + 7200, join_url: 'https://example.invalid/meeting' }], meetings: [], recording: false };
@@ -242,7 +242,7 @@ const input = (element, value, type = 'input') => { element.value = value; eleme
   assert.match(doc.querySelector('.slack-status').textContent, /in progress/);
   assert.equal(doc.querySelector('.snow-signin').disabled, true);
   authState = 'signed_in'; await new Promise(resolve => win.setTimeout(resolve, 1550)); await flush();
-  assert.match(doc.querySelector('.slack-status').textContent, /Signed in/);
+  assert.match(doc.querySelector('.slack-status').textContent, /signed in/i);
   todoConflict = true;
   input(doc.querySelector('.todo-item .tt'), 'Changed open'); doc.querySelector('.todo-save').click(); await flush();
   await new Promise(resolve => win.setTimeout(resolve, 15)); await flush();
