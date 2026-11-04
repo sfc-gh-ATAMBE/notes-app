@@ -323,6 +323,107 @@ def resolve_context_ref(ref: str):
     return operation(resolve)
 
 
+class LocalCreate(StrictBody):
+    id: str | None = Field(default=None, pattern=r'^[A-Za-z0-9_-]{1,200}$')
+    fields: dict[str, Any]
+
+
+class LocalEdit(StrictBody):
+    base_revision: int = Field(ge=0, strict=True)
+    fields: dict[str, Any]
+
+
+_LOCAL_KINDS = {'resources': 'resource', 'clients': 'client', 'concepts': 'concept', 'edges': 'edge'}
+
+
+def local_kind(collection):
+    if collection not in _LOCAL_KINDS:
+        raise ValueError('Invalid local collection')
+    return _LOCAL_KINDS[collection]
+
+
+@router.get('/api/local-graph/{collection}')
+def local_records(collection: str, after: str = '', limit: int = 50, include_archived: bool = False):
+    from . import resources
+    def read(con):
+        return resources.list_records(con, local_kind(collection), after, limit, include_archived)
+    return context_read(read)
+
+
+@router.get('/api/local-graph/{collection}/{key}')
+def local_record(collection: str, key: str):
+    from . import resources
+    def read(con):
+        return resources.read(con, local_kind(collection), key)
+    return context_read(read)
+
+
+@router.post('/api/local-graph/{collection}')
+def create_local_record(collection: str, body: LocalCreate):
+    from . import resources
+    def create():
+        return resources.mutate(resources.create, local_kind(collection), body.fields, body.id)
+    return operation(create)
+
+
+@router.put('/api/local-graph/{collection}/{key}')
+def edit_local_record(collection: str, key: str, body: LocalEdit):
+    from . import resources
+    def edit():
+        return resources.mutate(resources.update, local_kind(collection), key, body.base_revision, body.fields)
+    return operation(edit)
+
+
+class ResourceAccess(StrictBody):
+    action: str = Field(pattern=r'^(status|reveal|copy|access)$')
+    authorized: bool = Field(strict=True)
+
+
+@router.post('/api/local-graph/resources/{key}/access')
+def resource_access(key: str, body: ResourceAccess):
+    """Foreground only; no secret inputs, GET, model context or logging."""
+    from . import resource_secrets
+    try:
+        result = resource_secrets.access(key, body.action, authorized=body.authorized)
+        return JSONResponse(result, headers={'Cache-Control': 'no-store', 'Pragma': 'no-cache'})
+    except workspace.Conflict:
+        return JSONResponse({'detail': 'Credential revision changed'}, status_code=409,
+                            headers={'Cache-Control': 'no-store'})
+    except KeyError:
+        return JSONResponse({'detail': 'Resource or private credential not found'}, status_code=404,
+                            headers={'Cache-Control': 'no-store'})
+    except (ValueError, TypeError):
+        return JSONResponse({'detail': 'Private access unavailable; register credentials locally and build the native helper'},
+                            status_code=422, headers={'Cache-Control': 'no-store'})
+
+
+class GraphRetry(StrictBody):
+    entity_id: str = Field(min_length=1, max_length=200, pattern=r'^(meeting|page|todo):[A-Za-z0-9_-]+$')
+    epoch: int = Field(ge=0, strict=True)
+    fingerprint: str = Field(max_length=64, pattern=r'^(?:[0-9a-f]{64})?$')
+
+
+@router.get('/api/knowledge/status')
+def knowledge_status(after: str = '', limit: int = 100):
+    from . import knowledge
+    if len(after) > 200 or not 1 <= limit <= 100:
+        raise HTTPException(422, 'Invalid pagination')
+    return knowledge.status(after=after, limit=limit)
+
+
+@router.get('/api/knowledge/health')
+def knowledge_health():
+    from . import knowledge
+    status = knowledge.status(limit=1)
+    return {key: value for key, value in status.items() if key not in ('jobs', 'scan_cursor', 'next_cursor')}
+
+
+@router.post('/api/knowledge/retry')
+def knowledge_retry(body: GraphRetry):
+    from . import knowledge
+    return operation(knowledge.retry, body.entity_id, body.epoch, body.fingerprint)
+
+
 @router.get('/api/knowledge')
 def knowledge_graph():
     from . import knowledge

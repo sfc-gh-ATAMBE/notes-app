@@ -1,5 +1,5 @@
 // Local graph only. Evidence text uses textContent; SVG uses built-in DOM APIs.
-const knowledgeUI = { data: null, epoch: 0 };
+const knowledgeUI = { data: null, epoch: 0, page: 0, timer: null };
 function graphElement(tag, text = '', className = '') {
   const element = document.createElement(tag); element.textContent = text;
   if (className) element.className = className;
@@ -7,14 +7,14 @@ function graphElement(tag, text = '', className = '') {
 }
 function graphLink(url, label) {
   const link = graphElement('a', label);
-  if (/^#\/(?:m|p)\/[A-Za-z0-9_-]+(?:\?block=[A-Za-z0-9-]+)?$|^#\/tasks$/.test(url || '')) link.href = url;
+  if (/^#\/(?:m|p|w|task|resource|client|concept|person)\/[A-Za-z0-9_-]+(?:\?(?:block=[A-Za-z0-9-]+|component=(?:summary|transcript)&source=(?:local|zoom|zoom_native|live)))?$|^#\/(?:tasks|graph)$/.test(url || '') || /^#\/ref\/[A-Za-z0-9_:-]+$/.test(url || '')) link.href = url;
   else {
     try { const parsed = new URL(url); if (['https:', 'http:'].includes(parsed.protocol) && !parsed.username && !parsed.password) { link.href = parsed.href; link.rel = 'noreferrer noopener'; link.target = '_blank'; } } catch { /* no unsafe link */ }
   }
   return link;
 }
 async function knowledgeGraph() {
-  disposeEditors(); workspaceUI.scope = null;
+  clearTimeout(knowledgeUI.timer); disposeEditors(); workspaceUI.scope = null;
   const epoch = ++knowledgeUI.epoch;
   const data = await api('/api/knowledge');
   if (epoch !== knowledgeUI.epoch || location.hash !== '#/graph') return;
@@ -22,12 +22,15 @@ async function knowledgeGraph() {
   document.querySelectorAll('#tabs a').forEach(anchor => anchor.classList.toggle('active', anchor.dataset.tab === 'graph'));
   view.innerHTML = `<section class="card knowledge"><div class="row"><h2>Knowledge Graph</h2><button id="graphRefresh">Refresh</button></div>
     <p class="muted">Evidence-backed people and responsibilities. Invitations and attendance do not imply ownership. Approval changes graph claims only, never task ownership.</p>
-    <p id="graphHealth" class="muted" role="status"></p>
+    <div class="actions"><button id="addResource">Add resource</button><button id="addClient">Add client</button><button id="addConcept">Add concept</button><button id="linkNodes">Link nodes</button><button id="graphSignin">Sign in to Snowflake</button></div>
+    <p id="graphHealth" class="muted" role="status"></p><details><summary>Analysis queue</summary><div id="graphQueue"></div></details>
+    <div id="graphForm"></div>
+    <div class="graph-filters"><label>Node type <select id="graphType"><option value="">All types</option></select></label><label>Relationship <select id="graphRelation"><option value="">All relationships</option></select></label><label>Provenance <select id="graphProvenance"><option value="">All provenance</option></select></label><label><input id="graphArchived" type="checkbox"> Include archived nodes</label></div>
     <div class="graph-filters"><label>Search <input id="graphSearch" type="search" placeholder="Person, action or evidence"></label>
     <label>Person <select id="graphPerson"><option value="">All people</option></select></label>
     <label>Workstream <select id="graphStream"><option value="">All workstreams</option></select></label>
     <label>Review <select id="graphDecision"><option value="">All claims</option><option value="pending">Needs review</option><option value="accepted">Accepted</option><option value="rejected">Dismissed</option></select></label></div>
-    <div id="graphVisual" class="graph-visual"></div><p id="graphCount" class="muted"></p>
+    <div id="graphVisual" class="graph-visual"></div><p id="graphCount" class="muted"></p><div id="graphNodes"></div><div id="graphEdges"></div>
     <div class="graph-table-wrap"><table class="graph-table"><thead><tr><th>Person</th><th>Responsibility</th><th>Workstream</th><th>Evidence</th><th>Review</th></tr></thead><tbody id="graphClaims"></tbody></table></div>
     <h2>Category suggestions</h2><div id="graphAssignments"></div>
     <details><summary>People and identity evidence</summary><div id="graphPeople"></div></details>
@@ -44,7 +47,19 @@ async function knowledgeGraph() {
   for (const stream of data.workstreams) { const option = graphElement('option', stream.name); option.value = stream.id; streamSelect.append(option); }
   for (const id of ['graphSearch', 'graphPerson', 'graphStream', 'graphDecision']) document.getElementById(id).oninput = renderKnowledge;
   document.getElementById('graphRefresh').onclick = () => knowledgeGraph().catch(alertErr);
+  for (const [id, values] of [['graphType', [...new Set((data.nodes || []).map(node => node.kind))]], ['graphRelation', [...new Set((data.edges || []).map(edge => edge.relation))]], ['graphProvenance', [...new Set((data.edges || []).map(edge => edge.provenance))]]]) {
+    const select = document.getElementById(id);
+    for (const value of values.sort()) { const option = graphElement('option', graphWords(value)); option.value = value; select.append(option); }
+  }
+  for (const id of ['graphType', 'graphRelation', 'graphProvenance', 'graphArchived']) document.getElementById(id).onchange = () => { knowledgeUI.page = 0; renderKnowledge(); };
+  document.getElementById('addResource').onclick = () => graphRecordForm('resource');
+  document.getElementById('addClient').onclick = () => graphRecordForm('client');
+  document.getElementById('addConcept').onclick = () => graphRecordForm('concept');
+  document.getElementById('linkNodes').onclick = () => graphEdgeForm();
+  document.getElementById('graphSignin').onclick = () => startSignin('snowflake');
+  for (const id of ['graphSearch', 'graphPerson', 'graphStream', 'graphDecision']) document.getElementById(id).oninput = () => { knowledgeUI.page = 0; renderKnowledge(); };
   renderKnowledge();
+  if (data.nodes) pollGraphHealth(epoch);
 }
 function renderKnowledge() {
   const data = knowledgeUI.data; if (!data || !document.getElementById('graphClaims')) return;
@@ -65,7 +80,7 @@ function renderKnowledge() {
     row.append(evidence, controls); body.append(row);
   }
   document.getElementById('graphCount').textContent = `${claims.length} claims shown; graph displays up to 24 relationships. Dashed edges need review. No claims are hidden from the searchable table.`;
-  drawKnowledge(claims.filter(claim => claim.decision !== 'rejected').slice(0, 24), data);
+  if (data.nodes) renderTypedGraph(data); else drawKnowledge(claims.filter(claim => claim.decision !== 'rejected').slice(0, 24), data);
   const assignments = document.getElementById('graphAssignments'); assignments.replaceChildren();
   for (const item of data.assignments.filter(item => (!streamId || item.workstream_id === streamId) && `${item.entity_id} ${item.quote} ${streamName(item.workstream_id)}`.toLowerCase().includes(query))) {
     const card = graphElement('article', '', 'graph-suggestion');
@@ -147,4 +162,305 @@ function drawKnowledge(claims, data) {
     node(690, y, data.workstreams.find(stream => stream.id === claim.workstream_id)?.name || 'Unassigned');
   }
   box.append(svg);
+}
+
+const graphWords = value => String(value || '').replaceAll('_', ' ');
+const graphCollections = { resource: 'resources', client: 'clients', concept: 'concepts', edge: 'edges' };
+function graphButton(label, action) {
+  const button = graphElement('button', label); button.type = 'button'; button.onclick = action; return button;
+}
+function graphNodeUrl(node) {
+  if (['resource', 'client', 'concept', 'person'].includes(node.kind)) return '#/' + node.kind + '/' + node.ref.split(':')[1];
+  if (node.kind === 'todo') return '#/task/' + node.ref.split(':')[1];
+  return node.navigation_url || '#/graph';
+}
+function graphNodeLink(node) { return graphLink(graphNodeUrl(node), node.title + ' (' + graphWords(node.kind) + ')'); }
+function graphPaged(box, items, render, size = 40) {
+  box.replaceChildren(); let page = 0;
+  const content = graphElement('div'), controls = graphElement('div', '', 'actions'), status = graphElement('span', '', 'muted');
+  const draw = () => {
+    content.replaceChildren(); for (const item of items.slice(page * size, (page + 1) * size)) content.append(render(item));
+    status.textContent = items.length ? `${page * size + 1}-${Math.min(items.length, (page + 1) * size)} of ${items.length}` : 'No matches';
+    previous.disabled = page === 0; next.disabled = (page + 1) * size >= items.length;
+  };
+  const previous = graphButton('Previous', () => { page--; draw(); }), next = graphButton('Next', () => { page++; draw(); });
+  controls.append(previous, status, next); box.append(content, controls); draw();
+}
+function renderTypedGraph(data) {
+  const query = document.getElementById('graphSearch').value.toLowerCase(), type = document.getElementById('graphType').value;
+  const relation = document.getElementById('graphRelation').value, provenance = document.getElementById('graphProvenance').value;
+  const archived = document.getElementById('graphArchived').checked, person = document.getElementById('graphPerson').value, stream = document.getElementById('graphStream').value;
+  const decision = document.getElementById('graphDecision').value;
+  const all = new Map(data.nodes.map(node => [node.ref, node]));
+  const title = ref => all.get(ref)?.title || 'Unavailable reference';
+  let edges = data.edges.filter(edge => !edge.archived && (!relation || edge.relation === relation) && (!provenance || edge.provenance === provenance)
+    && (!decision || edge.decision === decision) && (!person || [edge.source_ref, edge.target_ref].includes('person:' + person))
+    && (!stream || [edge.source_ref, edge.target_ref].includes('workstream:' + stream))
+    && (archived || !all.get(edge.source_ref)?.archived && !all.get(edge.target_ref)?.archived)
+    && (!type || all.get(edge.source_ref)?.kind === type || all.get(edge.target_ref)?.kind === type)
+    && `${title(edge.source_ref)} ${title(edge.target_ref)} ${edge.relation} ${edge.provenance} ${edge.description || ''} ${edge.evidence_locator || ''}`.toLowerCase().includes(query));
+  const connected = new Set(edges.flatMap(edge => [edge.source_ref, edge.target_ref]));
+  const nodes = [...all.values()].filter(node => (archived || !node.archived) && (!type || node.kind === type)
+    && ((!relation && !provenance && !person && !stream && !decision) || connected.has(node.ref))
+    && (`${node.title} ${node.kind} ${node.metadata?.description || ''}`.toLowerCase().includes(query) || connected.has(node.ref) && !!query));
+  const nodeBox = document.getElementById('graphNodes'), edgeBox = document.getElementById('graphEdges');
+  graphPaged(nodeBox, nodes, node => { const row = graphElement('article', '', 'workspace-entry'); row.append(graphNodeLink(node), graphElement('small', `${node.availability}${node.archived ? ' / archived' : ''} / ${node.provenance || 'existing local authority'}`, 'muted')); row.append(graphButton('Details', () => graphNodeDetail(node.ref))); return row; });
+  graphPaged(edgeBox, edges, edge => graphEdgeRow(edge, all));
+  document.getElementById('graphCount').textContent = `${nodes.length} nodes / ${edges.length} relationships match. SVG shows at most 24 relationships; both paginated lists cover every match. Manual assertions are not independently verified.`;
+  drawTypedGraph(edges.slice(0, 24), all, nodes);
+}
+function graphEdgeRow(edge, nodes, formHost) {
+  const row = graphElement('article', '', 'workspace-entry');
+  const source = nodes.get(edge.source_ref), target = nodes.get(edge.target_ref);
+  row.append(source ? graphNodeLink(source) : graphElement('span', 'Unavailable source'), graphElement('strong', graphWords(edge.relation)), target ? graphNodeLink(target) : graphElement('span', 'Unavailable target'));
+  row.append(graphElement('small', `${graphWords(edge.provenance)}${edge.decision ? ' / ' + edge.decision : ''}${edge.outdated ? ' / outdated' : ''}${edge.attribution ? ' / ' + edge.attribution : ''}`, 'muted'));
+  if (edge.description || edge.evidence_locator) row.append(graphElement('p', [edge.description, edge.evidence_locator].filter(Boolean).join(' / ')));
+  if (edge.evidence_ref) row.append(graphLink('#/ref/' + edge.evidence_ref, 'Open evidence'));
+  if (edge.provenance === 'manual') row.append(graphButton('Edit link', () => graphEdgeForm({}, edge, formHost)));
+  return row;
+}
+function drawTypedGraph(edges, nodes, matches) {
+  const box = document.getElementById('graphVisual'); box.replaceChildren(); box.classList.add('typed-graph-viewport');
+  const ns = 'http://www.w3.org/2000/svg', svg = document.createElementNS(ns, 'svg');
+  svg.setAttribute('viewBox', `0 0 1000 ${Math.max(160, edges.length ? edges.length * 84 + 30 : Math.min(matches.length, 24) * 45 + 60)}`); svg.setAttribute('role', 'img'); svg.setAttribute('aria-label', 'Typed local nodes with directed, labeled relationships and provenance');
+  const element = (tag, attrs, text) => { const item = document.createElementNS(ns, tag); for (const [key, value] of Object.entries(attrs)) item.setAttribute(key, value); if (text) item.textContent = text; return item; };
+  svg.setAttribute('class', 'typed-graph');
+  const defs = element('defs', {}), marker = element('marker', { id: 'graphArrow', viewBox: '0 0 10 10', refX: 9, refY: 5, markerWidth: 6, markerHeight: 6, orient: 'auto-start-reverse' });
+  marker.append(element('path', { d: 'M 0 0 L 10 5 L 0 10 z' })); defs.append(marker); svg.append(defs);
+  const node = (ref, x, y) => {
+    const item = nodes.get(ref), link = element('a', { href: item ? graphNodeUrl(item) : '#/graph' });
+    link.append(element('circle', { cx: x, cy: y, r: 6 }));
+    const label = item ? `${graphWords(item.kind)}: ${item.title}` : 'Unavailable reference';
+    link.append(element('text', { x: x + 12, y: y - 12 }, label.length > 42 ? label.slice(0, 39) + '...' : label), element('title', {}, label)); svg.append(link);
+  };
+  edges.forEach((edge, index) => {
+    const y = 45 + index * 84, line = element('line', { x1: 35, x2: 570, y1: y, y2: y, 'marker-end': 'url(#graphArrow)' });
+    if (edge.provenance === 'inference' || edge.outdated) line.setAttribute('stroke-dasharray', '4 4');
+    line.append(element('title', {}, [edge.relation, edge.provenance, edge.description, edge.evidence_locator].filter(Boolean).join(' / '))); svg.append(line);
+    svg.append(element('text', { x: 160, y: y + 20 }, `${graphWords(edge.relation)} / ${graphWords(edge.provenance)}`));
+    node(edge.source_ref, 35, y); node(edge.target_ref, 585, y);
+  });
+  if (!edges.length) matches.slice(0, 24).forEach((item, index) => node(item.ref, 35, 40 + index * 45));
+  if (!matches.length && !edges.length) box.append(graphElement('p', 'No matching local nodes or relationships.', 'muted')); else box.append(svg);
+}
+function graphField(form, label, value = '', options = {}) {
+  const wrap = graphElement('label', label), field = graphElement(options.multiline ? 'textarea' : 'input');
+  field.value = value; field.name = options.name || label.toLowerCase().replaceAll(' ', '_');
+  field.setAttribute('aria-label', label); field.maxLength = options.max || 4000;
+  if (!options.multiline) field.type = options.type || 'text'; field.required = !!options.required;
+  wrap.append(field); form.append(wrap); return field;
+}
+function graphSelect(form, label, choices, value) {
+  const wrap = graphElement('label', label), select = graphElement('select'); select.setAttribute('aria-label', label); select.required = true;
+  for (const [key, text] of choices) { const option = graphElement('option', text); option.value = key; select.append(option); }
+  if (value) select.value = value; wrap.append(select); form.append(wrap); return select;
+}
+function graphFormHost(host) {
+  host ||= document.getElementById('graphForm') || document.getElementById('resourceForm') || document.getElementById('graphDetailForm');
+  host.replaceChildren(); const form = graphElement('form', '', 'graph-suggestion graph-form'); host.append(form); return form;
+}
+function graphFormError(status, error) {
+  status.textContent = error.status === 409 ? 'Conflict: another edit changed this record. Your form is retained. Reload the record before trying again; nothing was overwritten.'
+    : error.status === 404 ? 'This record is no longer available. Your form is retained.' : 'Could not save. Check the fields and try again. Your form is retained.';
+}
+async function graphRefreshAfter(host) {
+  if (location.hash === '#/graph') await knowledgeGraph();
+  else if (/^#\/w\//.test(location.hash)) await workspaceHome(workspaceUI.key);
+  else if (host?.dataset.ref) await graphNodeDetail(host.dataset.ref, view);
+  else route();
+}
+function graphRecordForm(kind, record = null, preset = {}, host) {
+  const form = graphFormHost(host); form.append(graphElement('h3', `${record ? 'Edit' : 'Add'} ${kind}`));
+  form.append(graphElement('p', 'Saved locally without fetching. Manual metadata is not verified external content.', 'muted'));
+  const title = graphField(form, 'Title', record?.title || '', { required: true, max: 500 });
+  let resourceKind, url, locatorUrl, locatorLabel;
+  if (kind === 'resource') {
+    resourceKind = graphSelect(form, 'Kind', ['document', 'spreadsheet', 'presentation', 'web', 'repository', 'demo', 'recording'].map(value => [value, graphWords(value)]), record?.kind);
+    url = graphField(form, 'URL (no passwords or access tokens)', record?.url || '', { type: 'url', required: true });
+    if (record) {
+      locatorUrl = graphField(form, 'Add section / tab / slide URL (optional)', '', { type: 'url' });
+      locatorLabel = graphField(form, 'New locator label (optional)', '', { max: 500 });
+    }
+  }
+  const description = graphField(form, 'Description', record?.description || '', { multiline: true });
+  const attribution = graphField(form, 'Manual provenance / supplied by', record?.attribution || 'User supplied', { required: true });
+  const status = graphElement('p', '', 'muted'); status.setAttribute('role', 'status');
+  const save = graphElement('button', 'Save without fetching'); save.type = 'submit';
+  form.append(status, save, graphButton('Cancel', () => form.parentElement.replaceChildren()));
+  if (record) form.append(graphButton('Reload record (discard form)', async () => {
+    if (!confirm('Discard this form and load the latest record?')) return;
+    try { const latest = await api(`/api/local-graph/${graphCollections[kind]}/${encodeURIComponent(record.id)}`); graphRecordForm(kind, latest, preset, form.parentElement); }
+    catch (error) { graphFormError(status, error); }
+  }));
+  if (record) form.append(graphButton(record.archived ? 'Restore' : 'Archive', async () => {
+    save.disabled = true;
+    try { await api(`/api/local-graph/${graphCollections[kind]}/${encodeURIComponent(record.id)}`, { method: 'PUT', body: { base_revision: record.revision, fields: { archived: !record.archived } } }); await graphRefreshAfter(host); }
+    catch (error) { graphFormError(status, error); } finally { save.disabled = false; }
+  }));
+  form.onsubmit = async event => {
+    event.preventDefault(); if (save.disabled || !form.reportValidity()) return; save.disabled = true;
+    const fields = { title: title.value, description: description.value, attribution: attribution.value };
+    if (kind === 'resource') {
+      Object.assign(fields, { kind: resourceKind.value, url: url.value });
+      if (locatorUrl?.value.trim()) fields.locators = [...record.locators, { url: url.value, label: '' }, { url: locatorUrl.value.trim(), label: locatorLabel.value }];
+    }
+    try {
+      const result = await api(`/api/local-graph/${graphCollections[kind]}${record ? '/' + encodeURIComponent(record.id) : ''}`, { method: record ? 'PUT' : 'POST', body: record ? { base_revision: record.revision, fields } : { fields } });
+      if (!record && result.created === false) {
+        status.textContent = 'Already registered. Existing metadata was preserved. Open the existing record to edit or add a locator.';
+        form.append(graphLink('#/' + kind + '/' + result.record.id, 'Open existing record')); return;
+      }
+      if (!record && preset.target_ref) {
+        status.textContent = 'Resource saved. Confirm the relationship below.';
+        const data = await api('/api/knowledge'); knowledgeUI.data = data;
+        graphEdgeForm({ source_ref: kind + ':' + result.record.id, target_ref: preset.target_ref, relation: 'supports' }, null, form.parentElement); return;
+      }
+      await graphRefreshAfter(host);
+    } catch (error) { graphFormError(status, error); } finally { save.disabled = false; }
+  };
+  title.focus(); return form;
+}
+function graphEdgeForm(preset = {}, record = null, host) {
+  const form = graphFormHost(host); form.append(graphElement('h3', record ? 'Edit manual link' : 'Link local nodes'));
+  const nodes = (knowledgeUI.data?.nodes || []).filter(node => !node.archived && node.availability !== 'missing' && node.ref.split(':').length === 2 && !['summary', 'transcript', 'slack', 'note'].includes(node.kind));
+  const choices = [['', 'Choose a node'], ...nodes.sort((left, right) => left.title.localeCompare(right.title)).map(node => [node.ref, `${node.title} (${graphWords(node.kind)})`])];
+  const pick = (label, value) => {
+    const search = graphField(form, 'Search ' + label.toLowerCase(), '', { type: 'search', max: 200 });
+    const select = graphSelect(form, label, choices, value);
+    search.oninput = () => { for (const option of select.options) option.hidden = !!option.value && !option.selected && !option.textContent.toLowerCase().includes(search.value.toLowerCase()); };
+    select.disabled = !!record; return select;
+  };
+  const source = pick('Source node', record?.source_ref || preset.source_ref), target = pick('Target node', record?.target_ref || preset.target_ref);
+  const relation = graphSelect(form, 'Relationship', ['supports', 'about', 'explains', 'discusses', 'demo_of', 'learned_in', 'related_to', 'client_of'].map(value => [value, graphWords(value)]), record?.relation || preset.relation);
+  relation.disabled = !!record;
+  const description = graphField(form, 'Description / evidence', record?.description || '', { multiline: true });
+  const locator = graphField(form, 'Evidence locator (optional)', record?.evidence_locator || '');
+  const attribution = graphField(form, 'Manual provenance / supplied by', record?.attribution || 'User supplied', { required: true });
+  const status = graphElement('p', '', 'muted'); status.setAttribute('role', 'status'); const save = graphElement('button', 'Save manual link'); save.type = 'submit';
+  form.append(graphElement('p', 'Manual assertion, not verified ownership. Responsibility changes use claim review.'), status, save, graphButton('Cancel', () => form.parentElement.replaceChildren()));
+  if (record) form.append(graphButton('Reload link (discard form)', async () => {
+    if (!confirm('Discard this form and load the latest link?')) return;
+    try { const latest = await api('/api/local-graph/edges/' + encodeURIComponent(record.id)); graphEdgeForm({}, latest, form.parentElement); }
+    catch (error) { graphFormError(status, error); }
+  }));
+  if (record) form.append(graphButton('Archive link', async () => { try { await api('/api/local-graph/edges/' + encodeURIComponent(record.id), { method: 'PUT', body: { base_revision: record.revision, fields: { archived: true } } }); await graphRefreshAfter(host); } catch (error) { graphFormError(status, error); } }));
+  form.onsubmit = async event => {
+    event.preventDefault(); if (save.disabled || !form.reportValidity()) return; save.disabled = true;
+    const fields = { description: description.value, evidence_locator: locator.value, attribution: attribution.value };
+    if (!record) Object.assign(fields, { source_ref: source.value, target_ref: target.value, relation: relation.value });
+    try {
+      const result = await api('/api/local-graph/edges' + (record ? '/' + encodeURIComponent(record.id) : ''), { method: record ? 'PUT' : 'POST', body: record ? { base_revision: record.revision, fields } : { fields } });
+      if (!record && !result.created) { status.textContent = 'This relationship already exists; no duplicate or overwrite was created.'; return; }
+      await graphRefreshAfter(host);
+    } catch (error) { graphFormError(status, error); } finally { save.disabled = false; }
+  };
+  source.focus(); return form;
+}
+async function graphNodeDetail(ref, host) {
+  const hash = location.hash, epoch = ++knowledgeUI.epoch;
+  const data = await api('/api/knowledge'); if (location.hash !== hash || epoch !== knowledgeUI.epoch) return;
+  knowledgeUI.data = data; const node = data.nodes.find(item => item.ref === ref);
+  host ||= document.getElementById('graphForm') || view;
+  host.replaceChildren(); host.dataset.ref = ref;
+  if (!node || node.availability === 'missing') { host.append(graphElement('p', 'This reference is unavailable. Historical links are retained.')); return; }
+  const card = graphElement('section', '', 'card'); host.append(card);
+  card.append(graphLink('#/graph', 'Knowledge Graph'), graphButton('Back to graph', () => { if (location.hash === '#/graph') knowledgeGraph().catch(alertErr); else location.hash = '#/graph'; }), graphElement('h2', node.title), graphElement('p', `${graphWords(node.kind)} / ${node.availability}${node.archived ? ' / archived' : ''}`, 'muted'));
+  const record = node.metadata;
+  card.append(graphElement('p', record?.description || node.coverage || 'Current local authority.'));
+  if (record) card.append(graphElement('p', 'Manual provenance: ' + record.attribution));
+  if (node.navigation_url && !['resource', 'client', 'concept', 'person'].includes(node.kind)) card.append(graphLink(graphNodeUrl(node), 'Open original local content'));
+  if (node.kind === 'resource') {
+    card.append(graphElement('p', 'Metadata only. Opening a link is explicit; no external content or metadata has been fetched.', 'muted'));
+    card.append(graphElement('p', record.url, 'muted'));
+    if (!record.private_access_required) card.append(graphLink(record.url, 'Open external resource'));
+    for (const locator of record.locators || []) if (!record.private_access_required) card.append(graphLink(locator.url, locator.label || 'Open saved locator'));
+    if (record.unresolved_names?.length) card.append(graphElement('p', 'User-supplied unresolved names: ' + record.unresolved_names.join(', ')));
+    if (!node.archived) graphCredentialControls(card, record);
+  }
+  const formHost = graphElement('div'); formHost.id = 'graphDetailForm'; formHost.dataset.ref = ref;
+  if (record) card.append(graphButton('Edit ' + node.kind, () => graphRecordForm(node.kind, record, {}, formHost)));
+  if (!node.archived) card.append(graphButton('Link this node', () => graphEdgeForm({ source_ref: ref }, null, formHost)));
+  if (node.kind === 'person') card.append(graphButton('Correct identity in graph', () => { location.hash = '#/graph'; }));
+  card.append(formHost);
+  const nodes = new Map(data.nodes.map(item => [item.ref, item]));
+  for (const [heading, field] of [['Outgoing relationships', 'source_ref'], ['Incoming relationships', 'target_ref']]) {
+    card.append(graphElement('h3', heading)); const list = graphElement('div'); card.append(list);
+    graphPaged(list, data.edges.filter(edge => !edge.archived && edge[field] === ref), edge => graphEdgeRow(edge, nodes, formHost));
+  }
+}
+function graphCredentialControls(card, record) {
+  const box = graphElement('section', '', 'graph-suggestion'), status = graphElement('p', 'Credentials stay in local Keychain. No automatic reads. Register or update them with the owner-only local import helper.', 'muted');
+  status.setAttribute('role', 'status'); box.append(graphElement('h3', 'Private access'), status); card.append(box);
+  let sequence = 0;
+  const clear = () => { sequence++; box.querySelectorAll('[data-private]').forEach(item => { item.textContent = ''; item.remove(); }); };
+  const requestAccess = action => (typeof boundedRequest === 'function' ? boundedRequest : api)(`/api/local-graph/resources/${encodeURIComponent(record.id)}/access`, { method: 'POST', cache: 'no-store', body: { action, authorized: true } });
+  const act = async action => {
+    clear(); const current = sequence; box.querySelectorAll('button').forEach(button => { button.disabled = true; });
+    try {
+      const result = await requestAccess(action);
+      if (!box.isConnected || current !== sequence || document.visibilityState === 'hidden') return;
+      if (action === 'status') status.textContent = result.registered ? 'A private credential is registered locally.' : 'No credential registered. Use the local import helper; no secret was read.';
+      else if (action === 'reveal') { const output = graphElement('output', result.password); output.dataset.private = 'true'; box.append(output); status.textContent = 'Password revealed for 30 seconds. Hide it when finished.'; setTimeout(clear, 30000); }
+      else if (action === 'copy') { await navigator.clipboard.writeText(result.password); status.textContent = 'Password copied by your explicit request.'; }
+      else {
+        const parsed = new URL(result.access_url);
+        if (!['https:', 'http:'].includes(parsed.protocol) || parsed.username || parsed.password) throw new Error('Unsafe private URL');
+        const link = graphLink(parsed.href, 'Open private access URL'); link.dataset.private = 'true'; box.append(link);
+        status.textContent = 'Private link ready. Click to open it; no password was sent automatically.'; setTimeout(clear, 30000);
+      }
+    } catch { status.textContent = 'Private access unavailable. A credential may be missing, the native helper may not be installed, or Keychain may be locked. Register locally and retry.'; }
+    finally { box.querySelectorAll('button').forEach(button => { button.disabled = false; }); }
+  };
+  for (const [label, action] of [['Check registration', 'status'], ['Reveal password', 'reveal'], ['Copy password', 'copy'], ['Prepare private access link', 'access']]) box.append(graphButton(label, () => act(action)));
+  box.append(graphButton('Hide private access', clear));
+  const hide = () => { clear(); if (!box.isConnected) { document.removeEventListener('visibilitychange', hide); window.removeEventListener('hashchange', hide); } };
+  document.addEventListener('visibilitychange', hide); window.addEventListener('hashchange', hide);
+}
+async function pollGraphHealth(epoch) {
+  if (epoch !== knowledgeUI.epoch || location.hash !== '#/graph') return;
+  try {
+    const result = await (typeof boundedRequest === 'function' ? boundedRequest : api)('/api/knowledge/status?limit=100');
+    if (epoch !== knowledgeUI.epoch || location.hash !== '#/graph') return;
+    const health = document.getElementById('graphHealth');
+    const stamp = value => value ? new Date(value * 1000).toLocaleString() : 'none';
+    health.textContent = `${result.signed_in ? 'Snowflake signed in' : 'Waiting for existing Snowflake sign-in; no background login'}. Due ${result.due}, blocked ${result.blocked}, retrying ${result.retrying}, running ${result.running}, completed ${result.completed}. Worker ${result.worker?.state || 'unknown'}; heartbeat ${stamp(result.worker?.heartbeat_at)}. Oldest overdue ${result.oldest_overdue_seconds ?? 0}s.`;
+    document.getElementById('graphSignin').hidden = result.signed_in;
+    const box = document.getElementById('graphQueue'); box.replaceChildren();
+    const drawJob = job => {
+      const row = graphElement('article', '', 'workspace-entry');
+      row.append(graphElement('strong', knowledgeUI.data.nodes.find(node => node.ref === job.entity_id)?.title || 'Unavailable source'), graphElement('p', `${job.state} / ${job.stage || 'unknown'} / ${job.failure_category || 'no error'} / attempts ${job.attempts}. Retry ${stamp(job.next_retry_at)}. Started ${stamp(job.last_started_at)}; finished ${stamp(job.last_finished_at)}.`));
+      if (['error', 'failed', 'waiting_signin', 'skipped'].includes(job.state)) row.append(graphButton('Retry analysis', async event => {
+        const button = event.currentTarget; button.disabled = true;
+        try { await api('/api/knowledge/retry', { method: 'POST', body: { entity_id: job.entity_id, epoch: job.epoch, fingerprint: job.fingerprint } }); await pollGraphHealth(epoch); }
+        catch (error) { row.append(graphElement('p', error.status === 409 ? 'Queue changed; refresh before retrying.' : 'Retry unavailable. Source may be missing.')); }
+        finally { if (button.isConnected) button.disabled = false; }
+      })); return row;
+    };
+    for (const job of result.jobs) box.append(drawJob(job));
+    if (result.next_cursor) box.append(graphButton('Load more queue entries', async function loadMore() {
+      const button = this; button.disabled = true;
+      try { const more = await api('/api/knowledge/status?limit=100&after=' + encodeURIComponent(result.next_cursor)); if (!box.isConnected) return; button.remove(); for (const job of more.jobs) box.append(drawJob(job)); if (more.next_cursor) { result.next_cursor = more.next_cursor; box.append(graphButton('Load more queue entries', loadMore)); } }
+      catch { button.textContent = 'Queue unavailable - retry'; button.disabled = false; }
+    }));
+  } catch { if (epoch === knowledgeUI.epoch && document.getElementById('graphHealth')) document.getElementById('graphHealth').textContent = 'Analysis status unavailable. Local metadata remains usable; refresh to retry.'; }
+  clearTimeout(knowledgeUI.timer);
+  if (epoch === knowledgeUI.epoch && location.hash === '#/graph') knowledgeUI.timer = setTimeout(() => { if (document.visibilityState !== 'hidden' && !document.querySelector('#graphForm form') && !document.querySelector('#graphQueue').parentElement.open) pollGraphHealth(epoch); else pollGraphHealthLater(epoch); }, 5000);
+}
+function pollGraphHealthLater(epoch) {
+  if (epoch !== knowledgeUI.epoch || location.hash !== '#/graph') return;
+  knowledgeUI.timer = setTimeout(() => {
+    if (document.visibilityState === 'hidden' || document.querySelector('#graphForm form') || document.querySelector('#graphQueue')?.parentElement.open) pollGraphHealthLater(epoch);
+    else pollGraphHealth(epoch);
+  }, 15000);
+}
+async function workstreamResources(key, host, epoch) {
+  const data = await api('/api/knowledge'); if (!host.isConnected || epoch !== workspaceUI.epoch) return;
+  const nodes = new Map(data.nodes.map(node => [node.ref, node])), ref = 'workstream:' + key;
+  const rows = data.edges.filter(edge => !edge.archived && [edge.source_ref, edge.target_ref].includes(ref) && (nodes.get(edge.source_ref)?.kind === 'resource' || nodes.get(edge.target_ref)?.kind === 'resource') && !nodes.get(edge.source_ref)?.archived && !nodes.get(edge.target_ref)?.archived);
+  host.replaceChildren(); const formHost = graphElement('div');
+  host.append(graphButton('Add resource', () => { knowledgeUI.data = data; graphRecordForm('resource', null, { target_ref: ref }, formHost); }), graphButton('Link existing resource', () => { knowledgeUI.data = data; graphEdgeForm({ target_ref: ref, relation: 'supports' }, null, formHost); }));
+  host.append(formHost); const list = graphElement('div'); host.append(list); graphPaged(list, rows, edge => graphEdgeRow(edge, nodes, formHost));
+  const stream = data.workstreams.find(item => item.id === key);
+  if (stream?.parent_id) host.append(graphLink('#/w/' + stream.parent_id, 'Open parent workstream resources (not duplicated here)'));
+  for (const child of data.workstreams.filter(item => item.parent_id === key)) host.append(graphLink('#/w/' + child.id, 'Child resources: ' + child.name));
 }

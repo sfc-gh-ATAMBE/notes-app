@@ -24,7 +24,7 @@ STATIC = Path(__file__).parent / "static"
 
 @asynccontextmanager
 async def lifespan(app):
-    from . import task_plans, task_runs
+    from . import knowledge, task_plans, task_runs
     # The CLI initializes schema before serving. Recovery never replays work.
     task_plans.recover()
     task_runs.recover()
@@ -33,10 +33,12 @@ async def lifespan(app):
     worker.start()
     execution_worker = threading.Thread(target=task_runs.watch, args=(stop,), daemon=True)
     execution_worker.start()
+    knowledge.start_worker()
     try:
         yield
     finally:
         stop.set()
+        await asyncio.to_thread(knowledge.stop_worker)
         await asyncio.to_thread(task_plans.recover)
         await asyncio.to_thread(task_runs.recover)
         await asyncio.to_thread(worker.join, 2)
@@ -45,6 +47,18 @@ async def lifespan(app):
 
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
 app.include_router(workspace_api.router)
+
+
+from fastapi.exceptions import RequestValidationError
+from fastapi.exception_handlers import request_validation_exception_handler
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_error(request, exc):
+    if request.url.path.startswith('/api/local-graph/'):
+        # Validation input/error contexts can echo mistakenly supplied secrets.
+        return JSONResponse({'detail': 'Invalid local graph request'}, status_code=422)
+    return await request_validation_exception_handler(request, exc)
 
 
 @app.middleware("http")
@@ -58,6 +72,9 @@ async def local_only(request: Request, call_next):
     if origin and origin not in {f"http://{host}" for host in allowed}:
         return JSONResponse({"detail": "forbidden origin"}, status_code=403)
     resp = await call_next(request)
+    if request.url.path.startswith('/api/local-graph/resources/') and request.url.path.endswith('/access'):
+        resp.headers['Cache-Control'] = 'no-store'
+        resp.headers['Pragma'] = 'no-cache'
     if 'Content-Security-Policy' not in resp.headers:
         resp.headers['Content-Security-Policy'] = "default-src 'self'; style-src 'self' 'unsafe-inline'"
     resp.headers["X-Content-Type-Options"] = "nosniff"

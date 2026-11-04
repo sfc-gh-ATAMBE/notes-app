@@ -115,11 +115,11 @@ MIGRATIONS = [
 
 
 @contextmanager
-def connect():
-    con = sqlite3.connect(DB_PATH, timeout=30)
+def connect(*, timeout=30):
+    con = sqlite3.connect(DB_PATH, timeout=timeout)
     con.row_factory = sqlite3.Row
-    con.execute("pragma journal_mode=wal")
     try:
+        con.execute("pragma journal_mode=wal")
         yield con
         con.commit()
     finally:
@@ -134,6 +134,20 @@ def init():
         with sqlite3.connect(DB_PATH) as source:
             old_database = source.execute("select 1 from sqlite_master where name='meetings'").fetchone()
             graph_database = source.execute("select 1 from sqlite_master where name='knowledge_jobs'").fetchone()
+            resource_database = source.execute("select 1 from sqlite_master where name='local_resources'").fetchone()
+            resource_backup = DB_PATH.with_name('meetings.pre-resources-v1.db')
+            if old_database and not resource_database and not resource_backup.exists():
+                temporary_resource = resource_backup.with_suffix('.tmp')
+                # Create owner-only before copying any confidential source data.
+                import os
+                descriptor = os.open(temporary_resource, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+                os.close(descriptor)
+                try:
+                    with sqlite3.connect(temporary_resource) as target:
+                        source.backup(target)
+                    temporary_resource.replace(resource_backup)
+                finally:
+                    temporary_resource.unlink(missing_ok=True)
             if old_database and not graph_database and not backup_path.exists():
                 temporary = backup_path.with_suffix('.tmp')
                 with sqlite3.connect(temporary) as target:
@@ -174,6 +188,8 @@ def init():
         overview.backfill(con)
         from . import knowledge
         knowledge.migrate(con)
+        from . import resources
+        resources.migrate(con)
         knowledge.initialize_local(con)
     DB_PATH.chmod(0o600)
 

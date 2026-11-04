@@ -25773,7 +25773,7 @@ ${line}
   var empty2 = () => ({ type: "doc", content: [{ type: "paragraph" }] });
   function internalRef(value) {
     const id2 = "[A-Za-z0-9_-]{1,200}", block = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
-    const pattern = new RegExp(`^#/ref/((?:page|meeting|todo):${id2}|document:${id2}(?::${block})?|summary:${id2}:(?:local|zoom|zoom_native)|transcript:${id2}:(?:local|zoom|live)|note:${id2}:[1-9][0-9]{0,18}|slack:[CDG][A-Z0-9]+:[0-9]{1,20}\\.[0-9]{1,10})$`);
+    const pattern = new RegExp(`^#/ref/((?:page|meeting|todo|resource|client|concept|person|workstream):${id2}|document:${id2}(?::${block})?|summary:${id2}:(?:local|zoom|zoom_native)|transcript:${id2}:(?:local|zoom|live)|note:${id2}:[1-9][0-9]{0,18}|slack:[CDG][A-Z0-9]+:[0-9]{1,20}\\.[0-9]{1,10})$`);
     return typeof value === "string" && !/[\s\u0000-\u001f\u007f]/.test(value) ? pattern.exec(value)?.[1] || null : null;
   }
   function safeUrl(value) {

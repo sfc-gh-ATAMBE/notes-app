@@ -12,6 +12,13 @@ const flush = async () => { for (let count = 0; count < 30; count++) await Promi
 (async () => {
   for (const href of ['#/ref/page:one', '#/ref/meeting:one', '#/ref/document:one:12345678-1234-1234-1234-123456789012', '#/ref/note:one:1', '#/ref/slack:C123:123.456', '#/ref/transcript:one:live']) assert.equal(api.safeUrl(href), true, href);
   for (const href of ['#/p/one', '/relative', '//evil.com', '#/ref/page:one?x=1', '#/ref/page:one%2F', '#/ref/page:one\n', '#/ref/slack:C123:123x456', '#/ref/transcript:one:zoom_native', 'mn:page:one']) assert.equal(api.safeUrl(href), false, href);
+  for (const kind of ['resource', 'client', 'concept', 'person', 'workstream']) {
+    const ref = `#/ref/${kind}:canonical`;
+    assert.equal(api.internalRef(ref), `${kind}:canonical`);
+    assert.equal(api.safeUrl(ref), true);
+    assert.equal(api.fromMarkdown(api.toMarkdown(body(ref))).content[0].content[0].marks[0].attrs.href, ref);
+    assert.equal(api.render(body(ref)).querySelector('a').hasAttribute('target'), false);
+  }
   assert.equal(api.internalRef('#/ref/page:one\n'), null);
   const href = '#/ref/page:one';
   const roundTrip = api.fromMarkdown(api.toMarkdown(body(href)));
@@ -47,6 +54,18 @@ const flush = async () => { for (let count = 0; count < 30; count++) await Promi
   assert.equal(host.querySelector('[aria-label="Internal link picker"]'), null);
   assert.equal(window.document.activeElement, open);
   await controller.session.save(); controller.destroy();
+  for (const kind of ['resource', 'client', 'concept', 'person', 'workstream']) {
+    const target = '#/ref/' + kind + ':canonical';
+    const pickerHost = window.document.createElement('section'); window.document.body.append(pickerHost);
+    const pickerController = api.mount(pickerHost, { key: 'page:picker-' + kind, document: { revision: 0, body: body(href) },
+      save: async (sent, revision) => ({ ...sent, revision: revision + 1 }),
+      searchRefs: async () => [{ href: target, title: 'Named ' + kind, kind, availability: 'metadata_only' }] });
+    pickerController.editor.commands.setTextSelection({ from: 1, to: 7 });
+    pickerHost.querySelector('[aria-label="Insert internal link"]').click(); await flush();
+    [...pickerHost.querySelectorAll('[aria-label="Internal link picker"] button')].find(button => button.textContent.includes('Named ' + kind)).click();
+    assert.ok(JSON.stringify(pickerController.editor.getJSON()).includes(target));
+    await pickerController.session.save(); pickerController.destroy(); pickerHost.remove();
+  }
   window.eval(fs.readFileSync(path.join(__dirname, '../mn/static/workspace.js'), 'utf8'));
   window.api = async () => ({ links: [{ target: { title: '<script>Missing</script>', href: '#/ref/page:gone', availability: 'missing' } }],
     backlinks: [{ source: { title: 'Renamed source', href: '#/ref/page:source', availability: 'available', archived: true } }] });
@@ -62,6 +81,14 @@ const flush = async () => { for (let count = 0; count < 30; count++) await Promi
   window.location.hash = '#/ref/page:gone'; window.view = window.document.createElement('main');
   window.api = async () => ({ resource: { title: 'Missing page', availability: 'missing', navigation_url: null } });
   await window.openContextRef('page:gone'); assert.match(window.view.textContent, /Unavailable reference/);
+  let routes = 0; window.route = () => { routes++; };
+  for (const kind of ['resource', 'client', 'concept', 'person', 'workstream', 'todo']) {
+    window.location.hash = '#/ref/' + kind + ':canonical';
+    window.api = async () => ({ resource: { title: 'Named target', kind, ref: kind + ':canonical', availability: 'metadata_only' } });
+    await window.openContextRef(kind + ':canonical');
+    assert.equal(window.location.hash, '#/' + ({ workstream: 'w', todo: 'task' }[kind] || kind) + '/canonical');
+  }
+  assert.equal(routes, 6);
   console.log('PASS internal URI parity, Markdown/render/editor navigation, picker selection, escaping, errors, retry, Escape, backlink panels and missing references');
   window.close();
 })().catch(error => { console.error(error); window.close(); process.exitCode = 1; });

@@ -85,8 +85,10 @@ async function workspaceHome(key = null, archive = false) {
     <div id="overviewSave" class="compact-save"></div><div class="row"><span id="overviewState" class="muted" role="status"></span><button id="updateStatus">Refresh status</button><button id="updateOverview">Refresh summary</button></div><div id="overviewSources" class="muted"></div></section>
     <section class="card" id="deliverablesCard" hidden><h2>Deliverables</h2><div id="workspaceDeliverables"></div></section>
     <div id="workspaceTodos"></div>
+    <section class="card"><h2>Linked resources</h2><div id="linkedResources" role="region" aria-label="Linked resources"></div></section>
     <section class="card"><div class="row"><h2>Notes</h2><div class="actions"><button id="newPage">+ Note</button><button id="newMeeting">+ Meeting</button></div></div><div id="workspaceNotes"></div></section>
     </section></div>`;
+  workstreamResources(key, $('#linkedResources'), epoch).catch(() => { if ($('#linkedResources')) $('#linkedResources').textContent = 'Resources unavailable. Reload to retry.'; });
   const statusBox = $('#overviewSave');
   statusBox.innerHTML = '<span class="muted" role="status"></span> <button>Save overview</button> <button class="reload" hidden>Reload server</button> <button class="keep" hidden>Keep draft and retry</button>';
   const overview = new MNEditor.DraftSession({ key: `workstream:${key}`, document: combinedOverview(stream),
@@ -269,6 +271,11 @@ async function openContextRef(ref) {
   const data = await api('/api/context-refs/resolve?ref=' + encodeURIComponent(ref));
   if (location.hash !== destination) return;
   const resource = data.resource;
+  if (['resource', 'client', 'concept', 'person', 'workstream'].includes(resource.kind) && resource.availability !== 'missing') {
+    const kind = resource.kind === 'workstream' ? 'w' : resource.kind;
+    history.replaceState(null, '', '#/' + kind + '/' + encodeURIComponent(resource.ref.split(':')[1]));
+    renderedHash = location.hash; route(); return;
+  }
   if (resource.kind === 'todo' && resource.availability !== 'missing') {
     history.replaceState(null, '', '#/task/' + encodeURIComponent(resource.ref.split(':')[1]));
     renderedHash = location.hash; route(); return;
@@ -276,7 +283,7 @@ async function openContextRef(ref) {
   if (!resource.navigation_url || resource.availability === 'missing') {
     view.textContent = `Unavailable reference: ${resource.title}. The historical reference is retained.`; return;
   }
-  if (/^#\/(?:m|p)\//.test(resource.navigation_url) || resource.navigation_url === '#/tasks') {
+  if (/^#\/(?:m|p|w)\//.test(resource.navigation_url) || resource.navigation_url === '#/tasks') {
     history.replaceState(null, '', resource.navigation_url); renderedHash = location.hash; route();
   } else {
     view.replaceChildren();

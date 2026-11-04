@@ -18,6 +18,7 @@ _lock = threading.Lock()
 _connect_lock = threading.Lock()
 _signin_lock = threading.Lock()
 _signin_status = 'idle'
+_query_lock = threading.Lock()
 _conns = {}
 
 
@@ -48,6 +49,10 @@ def _query(role, sql, params=()):
         return cur.fetchall()
     finally:
         cur.close()
+
+
+class QueryBusy(TimeoutError):
+    """The bounded existing-session query slot is occupied."""
 
 
 class SessionRequired(RuntimeError):
@@ -131,15 +136,23 @@ def complete(prompt: str, model: str | None = None, max_tokens: int = 8192,
 
 def _query_existing(conn, sql, params, *, timeout=None):
     # Never reconnect here: even an expired session must fail without opening an SSO browser.
-    cur = conn.cursor()
+    wait = min(timeout, 5) if timeout is not None else 5
+    if not _query_lock.acquire(timeout=wait):
+        raise QueryBusy('Existing-session query slot is busy')
+    cur = None
     try:
+        cur = conn.cursor()
         if timeout is None:
             cur.execute(sql, params)
         else:
             cur.execute(sql, params, timeout=timeout)
         return cur.fetchall()
     finally:
-        cur.close()
+        try:
+            if cur is not None:
+                cur.close()
+        finally:
+            _query_lock.release()
 
 
 # ---------------------------------------------------------------- Zoom transcripts

@@ -159,7 +159,8 @@ const storage = () => { const data = new Map(); return { getItem: key => data.ge
   let page = { id: 'page-one', title: 'Page', workstream_id: 'atlas', body: body('Hello'), pinned: false, deliverable: false, updated_at: 1700000000, pin_order: 0, revision: 0 };
   client.fetch = async (url, options = {}) => {
     let value;
-    if (url === '/api/workstreams') value = streams;
+    if (url === '/api/knowledge') value = { nodes: [], edges: [], workstreams: streams };
+    else if (url === '/api/workstreams') value = streams;
     else if (url === '/api/note-pages/page-one/finish') { pageFinishes++; value = { queued: true }; }
     else if (url === '/api/workstreams/atlas') value = { workstream: streams[0], descendant_ids: ['atlas'], pages: [{ ...page, workstream_name: 'Atlas' }], meetings: [], notes: [] };
     else if (url === '/api/todos') {
@@ -171,7 +172,7 @@ const storage = () => { const data = new Map(); return { getItem: key => data.ge
     } else throw new Error('Unexpected endpoint ' + url);
     return { ok: true, json: async () => structuredClone(value) };
   };
-  client.eval(['editor.js', 'workspace.js', 'app.js'].map(file => fs.readFileSync(path.join(root, 'mn/static', file), 'utf8')).join('\n'));
+  client.eval(['editor.js', 'workspace.js', 'knowledge.js', 'app.js'].map(file => fs.readFileSync(path.join(root, 'mn/static', file), 'utf8')).join('\n'));
   const flush = async () => { for (let i = 0; i < 30; i++) await Promise.resolve(); };
   await flush();
   assert.ok(client.document.querySelector('.workstream-tree'));

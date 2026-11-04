@@ -14,7 +14,7 @@ export const toMarkdown = body => markdown.serialize(body);
 export const empty = () => ({ type: 'doc', content: [{ type: 'paragraph' }] });
 export function internalRef(value) {
   const id = '[A-Za-z0-9_-]{1,200}', block = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}';
-  const pattern = new RegExp(`^#/ref/((?:page|meeting|todo):${id}|document:${id}(?::${block})?|summary:${id}:(?:local|zoom|zoom_native)|transcript:${id}:(?:local|zoom|live)|note:${id}:[1-9][0-9]{0,18}|slack:[CDG][A-Z0-9]+:[0-9]{1,20}\\.[0-9]{1,10})$`);
+  const pattern = new RegExp(`^#/ref/((?:page|meeting|todo|resource|client|concept|person|workstream):${id}|document:${id}(?::${block})?|summary:${id}:(?:local|zoom|zoom_native)|transcript:${id}:(?:local|zoom|live)|note:${id}:[1-9][0-9]{0,18}|slack:[CDG][A-Z0-9]+:[0-9]{1,20}\\.[0-9]{1,10})$`);
   return typeof value === 'string' && !/[\s\u0000-\u001f\u007f]/.test(value) ? pattern.exec(value)?.[1] || null : null;
 }
 export function safeUrl(value) {

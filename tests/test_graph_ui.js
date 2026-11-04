@@ -1,0 +1,112 @@
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const { JSDOM } = require('jsdom');
+const dom = new JSDOM('<nav id="tabs"><a data-tab="graph"></a></nav><main id="view"></main>', { url: 'http://127.0.0.1:8765/#/graph', runScripts: 'outside-only', pretendToBeVisual: true });
+const window = dom.window, doc = window.document, requests = [];
+const nodes = Array.from({ length: 85 }, (_, index) => ({ ref: 'resource:r' + index, kind: 'resource', title: 'Resource ' + String(index).padStart(2, '0'), availability: 'metadata_only', metadata: { id: 'r' + index, title: 'Resource ' + index, kind: 'web', url: 'https://example.com/' + index, locators: [], description: '<script>not code</script>', attribution: 'User supplied', revision: 0 } }));
+for (const kind of ['client', 'concept', 'person', 'workstream', 'meeting', 'document', 'page', 'todo']) nodes.push({ ref: kind + ':one', title: 'Named ' + kind, kind, availability: 'available', navigation_url: ({ meeting: '#/m/one', document: '#/m/one', page: '#/p/one', workstream: '#/w/one' })[kind] });
+nodes.push({ ref: 'resource:archived', kind: 'resource', title: 'Archived reference', archived: true, availability: 'metadata_only' });
+const edges = Array.from({ length: 85 }, (_, index) => ({ id: 'e' + index, source_ref: 'resource:r' + index, target_ref: 'workstream:one', relation: 'supports', provenance: 'manual', description: '<img src=x>', attribution: 'PM', revision: 0 }));
+edges.push({ id: 'inferred', source_ref: 'person:one', target_ref: 'workstream:one', relation: 'responsible', provenance: 'inference', decision: 'pending', evidence_ref: 'page:one' });
+const data = { nodes, edges, people: [], workstreams: [{ id: 'one', name: 'Named workstream' }], jobs: [], participants: [], claims: [], assignments: [], signed_in: false };
+let conflict = false, missingSecret = false;
+window.api = async (url, options) => {
+  requests.push({ url, ...options });
+  if (url.includes('/access')) {
+    if (missingSecret) throw Object.assign(new Error('not found'), { status: 404 });
+    if (options.body.action === 'status') return { registered: true, revision: 1 };
+    if (options.body.action === 'access') return { access_url: 'https://example.com/private?password=SYNTHETIC' };
+    return { password: 'SYNTHETIC' };
+  }
+  if (url.includes('/knowledge/status')) return { signed_in: false, worker: { state: 'running', heartbeat_at: 100 }, due: 2, blocked: 1, retrying: 1, running: 0, completed: 4, jobs: [{ entity_id: 'page:one', epoch: 2, fingerprint: 'a'.repeat(64), state: 'error', failure_category: 'model_error', stage: 'query', attempts: 1, next_retry_at: 200 }], next_cursor: null };
+  if (options?.method === 'PUT' && conflict) throw Object.assign(new Error('conflict'), { status: 409 });
+  if (options?.method === 'POST' && url.includes('/local-graph/')) {
+    if (url === '/api/local-graph/resources') {
+      const record = { ...options.body.fields, id: 'new', revision: 0, locators: [], unresolved_names: [] };
+      const node = { ref: 'resource:new', kind: 'resource', title: record.title, availability: 'metadata_only', metadata: record };
+      const existing = nodes.findIndex(item => item.ref === node.ref);
+      if (existing === -1) nodes.push(node); else nodes[existing] = node;
+    }
+    return { created: true, record: { id: 'new' } };
+  }
+  return data;
+};
+window.disposeEditors = () => {}; window.workspaceUI = { epoch: 1, key: 'one' }; window.view = doc.getElementById('view'); window.alertErr = error => { throw error; }; window.confirm = () => true; window.route = () => {}; window.startSignin = () => requests.push({ url: 'explicit-signin' });
+let copied = ''; Object.defineProperty(window.navigator, 'clipboard', { value: { writeText: async value => { copied = value; } } });
+window.eval(fs.readFileSync(path.join(__dirname, '../mn/static/knowledge.js'), 'utf8'));
+const tick = () => new Promise(resolve => setTimeout(resolve, 0));
+const button = (box, text) => [...box.querySelectorAll('button')].find(item => item.textContent === text);
+const submit = async form => { form.dispatchEvent(new window.Event('submit', { cancelable: true })); await tick(); };
+(async () => {
+  await window.knowledgeGraph(); await tick();
+  assert.match(doc.getElementById('graphCount').textContent, /93 nodes \/ 86 relationships/);
+  assert.equal(doc.querySelectorAll('#graphVisual line').length, 24);
+  assert.match(doc.querySelector('#graphVisual').textContent, /supports \/ manual/);
+  assert.equal(doc.querySelectorAll('#graphNodes article').length, 40);
+  button(doc.getElementById('graphNodes'), 'Next').click(); button(doc.getElementById('graphNodes'), 'Next').click();
+  assert.equal(doc.querySelectorAll('#graphNodes article').length, 13);
+  assert.match(doc.getElementById('graphNodes').textContent, /Named todo/);
+  doc.getElementById('graphSearch').value = 'Resource 84'; doc.getElementById('graphSearch').dispatchEvent(new window.Event('input'));
+  assert.match(doc.getElementById('graphCount').textContent, /2 nodes \/ 1 relationships/);
+  assert.match(doc.getElementById('graphNodes').textContent, /Resource 84/);
+  doc.getElementById('graphSearch').value = ''; doc.getElementById('graphSearch').dispatchEvent(new window.Event('input'));
+  doc.getElementById('graphProvenance').value = 'inference'; doc.getElementById('graphProvenance').dispatchEvent(new window.Event('change'));
+  assert.match(doc.getElementById('graphCount').textContent, /2 nodes \/ 1 relationships/);
+  assert.equal(doc.querySelector('#graphVisual line').getAttribute('stroke-dasharray'), '4 4');
+  doc.getElementById('graphProvenance').value = ''; doc.getElementById('graphProvenance').dispatchEvent(new window.Event('change'));
+  assert.match(doc.getElementById('graphHealth').textContent, /Due 2.*heartbeat/);
+  button(doc.getElementById('graphQueue'), 'Retry analysis').click(); await tick();
+  const retry = requests.find(item => item.url === '/api/knowledge/retry'); assert.equal(retry.body.epoch, 2);
+  assert.ok(!requests.some(item => item.url === 'explicit-signin'));
+  doc.getElementById('graphSignin').click(); assert.ok(requests.some(item => item.url === 'explicit-signin'));
+  doc.getElementById('addResource').click(); let form = doc.querySelector('#graphForm form');
+  assert.equal(form.querySelectorAll('input[type="password"]').length, 0);
+  form.querySelector('[aria-label="Title"]').value = 'New doc'; form.querySelector('[aria-label^="URL"]').value = 'https://example.com/new';
+  await submit(form); const created = requests.find(item => item.url === '/api/local-graph/resources' && item.method === 'POST');
+  assert.equal(created.body.fields.title, 'New doc'); assert.equal(created.body.fields.attribution, 'User supplied');
+  assert.ok(!requests.some(item => item.url.startsWith('https:')));
+  window.graphRecordForm('resource', nodes[0].metadata); form = doc.querySelector('#graphForm form'); conflict = true;
+  form.querySelector('[aria-label="Title"]').value = 'Retained draft'; await submit(form);
+  assert.match(form.textContent, /Conflict/); assert.equal(form.querySelector('[aria-label="Title"]').value, 'Retained draft'); conflict = false;
+  window.graphEdgeForm({ source_ref: 'resource:r0', target_ref: 'workstream:one', relation: 'supports' }); form = doc.querySelector('#graphForm form');
+  assert.match(form.querySelector('[aria-label="Source node"]').selectedOptions[0].textContent, /Resource 00/);
+  await submit(form); const linked = requests.findLast(item => item.url === '/api/local-graph/edges' && item.method === 'POST'); assert.equal(linked.body.fields.target_ref, 'workstream:one');
+  window.graphEdgeForm({}, edges[0]); form = doc.querySelector('#graphForm form'); conflict = true;
+  form.querySelector('[aria-label="Description / evidence"]').value = 'Link draft'; await submit(form);
+  assert.match(form.textContent, /Conflict/); assert.equal(form.querySelector('[aria-label="Description / evidence"]').value, 'Link draft'); conflict = false;
+  window.graphRecordForm('resource', nodes[0].metadata); form = doc.querySelector('#graphForm form');
+  button(form, 'Archive').click(); await tick();
+  assert.equal(requests.findLast(item => item.method === 'PUT').body.fields.archived, true);
+  for (const kind of ['client', 'concept']) {
+    window.graphRecordForm(kind); form = doc.querySelector('#graphForm form'); form.querySelector('[aria-label="Title"]').value = 'Named ' + kind; await submit(form);
+    assert.equal(requests.findLast(item => item.method === 'POST').url, '/api/local-graph/' + kind + 's');
+  }
+  await window.graphNodeDetail('resource:r0');
+  assert.match(doc.getElementById('graphForm').textContent, /Outgoing relationships/);
+  assert.equal(requests.filter(item => item.url.includes('/access')).length, 0);
+  button(doc.getElementById('graphForm'), 'Reveal password').click(); await tick();
+  assert.equal(doc.querySelector('output').textContent, 'SYNTHETIC'); assert.equal(copied, '');
+  button(doc.getElementById('graphForm'), 'Hide private access').click(); assert.equal(doc.querySelector('output'), null);
+  button(doc.getElementById('graphForm'), 'Copy password').click(); await tick(); assert.equal(copied, 'SYNTHETIC');
+  button(doc.getElementById('graphForm'), 'Prepare private access link').click(); await tick();
+  assert.equal(doc.querySelector('[data-private]').target, '_blank'); assert.match(doc.querySelector('[data-private]').rel, /noreferrer/);
+  doc.dispatchEvent(new window.Event('visibilitychange')); assert.equal(doc.querySelector('[data-private]'), null);
+  missingSecret = true; button(doc.getElementById('graphForm'), 'Reveal password').click(); await tick();
+  assert.match(doc.getElementById('graphForm').textContent, /Private access unavailable/); assert.equal(doc.querySelector('output'), null);
+  assert.ok(requests.filter(item => item.url.includes('/access')).every(item => item.method === 'POST' && item.cache === 'no-store' && item.body.authorized === true));
+  assert.equal(doc.querySelectorAll('script,img,a[href^="javascript:"]').length, 0);
+  const host = doc.createElement('section'); doc.body.append(host); await window.workstreamResources('one', host, 1);
+  assert.match(host.textContent, /Add resource.*Link existing resource/);
+  button(host, 'Add resource').click(); form = host.querySelector('form'); form.querySelector('[aria-label="Title"]').value = 'Workstream doc'; form.querySelector('[aria-label^="URL"]').value = 'https://example.com/ws';
+  await submit(form); assert.equal(host.querySelector('[aria-label="Target node"]').value, 'workstream:one');
+  assert.equal(host.querySelector('[aria-label="Source node"]').value, 'resource:new');
+  await submit(host.querySelector('form'));
+  const workstreamLink = requests.findLast(item => item.url === '/api/local-graph/edges' && item.method === 'POST');
+  assert.equal(workstreamLink.body.fields.source_ref, 'resource:new');
+  assert.equal(workstreamLink.body.fields.target_ref, 'workstream:one');
+  assert.equal(workstreamLink.body.fields.relation, 'supports');
+  assert.equal(window.graphNodeUrl(nodes.find(item => item.ref === 'resource:new')), '#/resource/new');
+  console.log('PASS typed graph exhaustive pagination/search, relation/provenance filters, forms/conflicts, explicit queue sign-in/retry, detail, safe links, private controls and workstream presets');
+  window.close();
+})().catch(error => { console.error(error); window.close(); process.exitCode = 1; });

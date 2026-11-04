@@ -96,7 +96,19 @@ def resource(con, ref):
     text = ''
     forward = []
     if metadata['availability'] != 'missing':
-        if kind == 'page':
+        if kind in ('resource', 'client', 'concept'):
+            content = metadata['metadata']
+            text = content['title'] + '\n\n' + content['description']
+            if kind == 'resource':
+                text += '\n\nExternal content not retrieved; user-supplied metadata only.\n' + content['url']
+        elif kind in ('person', 'workstream'):
+            table = 'people' if kind == 'person' else 'workstreams'
+            row = dict(con.execute(f'select * from {table} where id=?', (key,)).fetchone())
+            # Lightweight entity metadata; no automatic workstream content crawl.
+            fields = ('id', 'name', 'aliases', 'provenance', 'manual', 'revision') if kind == 'person' else ('id', 'name', 'parent_id', 'archived', 'status', 'revision')
+            content = {field: row[field] for field in fields}
+            text = json.dumps(content, ensure_ascii=False, indent=2)
+        elif kind == 'page':
             row = dict(con.execute('select * from note_pages where id=?', (key,)).fetchone())
             body = json.loads(row.pop('body_json'))
             content = {**row, 'body': body}
@@ -149,15 +161,25 @@ def resource(con, ref):
             for row in content:
                 row['evidence'] = json.loads(row.pop('evidence_json')) if row.get('evidence_json') else None
             text = json.dumps(content, ensure_ascii=False, indent=2)
-    metadata['coverage'] = 'retained evidence only; not a complete Slack thread' if kind == 'slack' else 'complete current local resource' if content is not None else 'unavailable'
+    from . import local_graph
+    graph_edges, graph_truncated = local_graph.forward(con, ref, MAX_RESOURCES)
+    forward += [edge['target_ref'] for edge in graph_edges]
+    metadata['coverage'] = ('unavailable' if metadata['availability'] == 'missing'
+                            else 'user-supplied metadata only; external content not retrieved' if kind == 'resource'
+                            else 'current local entity metadata' if kind in ('person', 'workstream', 'client', 'concept')
+                            else 'retained evidence only; not a complete Slack thread' if kind == 'slack'
+                            else 'complete current local resource' if content is not None else 'unavailable')
     metadata['source_links'] = [metadata['href']] + ([metadata['navigation_url']] if metadata.get('navigation_url') else [])
     # Bind all serialized metadata too: archive/revision changes between chunk
     # reads must not allow a mixed snapshot even when the body is unchanged.
     metadata.pop('content_hash', None)
-    metadata['content_hash'] = refs.fingerprint({'content': content, 'resource': metadata})
+    metadata['content_hash'] = refs.fingerprint({'content': content, 'resource': metadata,
+                                                'outgoing_edges': graph_edges, 'forward_truncated': graph_truncated})
     forward = list(dict.fromkeys(forward))
-    serialized = json.dumps({'resource': metadata, 'content': content, 'text': text}, ensure_ascii=False, sort_keys=True)
-    return {'resource': metadata, 'content': content, 'text': text, 'serialized': serialized, 'forward_refs': forward}
+    serialized = json.dumps({'resource': metadata, 'content': content, 'text': text,
+                             'outgoing_edges': graph_edges, 'forward_truncated': graph_truncated}, ensure_ascii=False, sort_keys=True)
+    return {'resource': metadata, 'content': content, 'text': text, 'serialized': serialized,
+            'forward_refs': forward, 'forward_edges': graph_edges, 'forward_truncated': graph_truncated}
 
 
 def manifest(con, tid, depth=2, max_resources=50):
@@ -182,11 +204,16 @@ def manifest(con, tid, depth=2, max_resources=50):
         resources.append({**value['resource'], 'depth': level, 'characters': len(serialized),
                           'chunk_size': CHUNK_SIZE, 'chunks': max(1, (len(serialized) + CHUNK_SIZE - 1) // CHUNK_SIZE),
                           'serialization_hash': refs.fingerprint(serialized)})
+        if value['forward_truncated']:
+            omissions.append({'ref': ref, 'reason': 'forward_edge_limit'})
+        typed = {}
+        for edge in value['forward_edges']:
+            typed.setdefault(edge['target_ref'], []).append(edge)
         for target in value['forward_refs']:
             if len(edges) >= MAX_RESOURCES * MAX_RESOURCES:
                 omissions.append({'ref': ref, 'reason': 'edge_limit'})
                 break
-            edges.append({'source_ref': ref, 'target_ref': target})
+            edges.extend(typed.get(target, [{'source_ref': ref, 'target_ref': target, 'relation': 'references', 'provenance': 'local_content'}]))
             if target in scheduled:
                 continue
             scheduled.add(target)

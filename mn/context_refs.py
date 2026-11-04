@@ -10,7 +10,7 @@ import re
 _ID = r'[A-Za-z0-9_-]{1,200}'
 _BLOCK = r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
 _PATTERN = re.compile(
-    rf'(?:page|meeting|todo):{_ID}|document:{_ID}(?::{_BLOCK})?'
+    rf'(?:page|meeting|todo|resource|client|concept|person|workstream):{_ID}|document:{_ID}(?::{_BLOCK})?'
     rf'|(?:summary):{_ID}:(?:local|zoom|zoom_native)|transcript:{_ID}:(?:local|zoom|live)'
     rf'|note:{_ID}:[1-9][0-9]{{0,18}}|slack:[CDG][A-Z0-9]+:[0-9]{{1,20}}\.[0-9]{{1,10}}')
 PREFIX = '#/ref/'
@@ -50,7 +50,30 @@ def resolve(con, ref):
               'revision': None, 'content_hash': None, 'archived': False}
     row = None
     payload = None
-    if kind == 'page':
+    if kind in ('resource', 'client', 'concept'):
+        from . import resources
+        try:
+            payload = resources.read(con, kind, key)
+        except KeyError:
+            return result
+        result.update(title=payload['title'], availability='metadata_only',
+                      revision=payload['revision'], archived=payload['archived'],
+                      content_hash=fingerprint(payload), metadata=payload,
+                      provenance='manual', independently_verified=False,
+                      coverage=payload.get('coverage', 'user-supplied entity metadata'),
+                      navigation_url=payload.get('url'))
+        return result
+    elif kind in ('person', 'workstream'):
+        table = 'people' if kind == 'person' else 'workstreams'
+        row = con.execute(f'select * from {table} where id=?', (key,)).fetchone()
+        if row:
+            values = dict(row)
+            result.update(title=values['name'], availability='metadata_only',
+                          revision=values['revision'], archived=bool(values.get('archived', False)),
+                          content_hash=fingerprint(values), coverage='current local entity metadata',
+                          navigation_url='#/w/' + key if kind == 'workstream' else None)
+        return result
+    elif kind == 'page':
         row = con.execute('select p.*,w.archived from note_pages p left join workstreams w on w.id=p.workstream_id where p.id=?', (key,)).fetchone()
         if row:
             payload = json.loads(row['body_json'])
@@ -225,12 +248,23 @@ def graph(con, ref):
     query = 'select * from context_links where ' + ' or '.join(clauses) + ' order by source_ref,source_block,target_ref'
     for edge in con.execute(query, values):
         resolved = resolve(con, edge['target_ref'])
-        item = {**dict(edge), 'target': resolved}
+        item = {**dict(edge), 'target': resolved, 'provenance': 'authored',
+                'relation': 'references', 'independently_verified': False}
         if edge['source_ref'] == source or edge['source_ref'] + ':' + edge['source_block'] in source_refs:
             outgoing.append(item)
         if any(matches(value) for value in resolved.get('canonical_refs', [resolved['ref']])):
             source_identity = edge['source_ref'] + (':' + edge['source_block'] if edge['source_ref'].startswith('document:') and edge['source_block'] else '')
             incoming.append({**item, 'source': resolve(con, source_identity)})
+    from . import local_graph
+    for edge in local_graph.local_edges(con):
+        # Authored rich-document edges above retain their block/alias semantics.
+        if edge['provenance'] not in ('manual', 'task', 'hierarchy') and not edge['source_ref'].startswith(('todo:', 'summary:')):
+            continue
+        if edge['source_ref'] in identities:
+            outgoing.append({**edge, 'target': resolve(con, edge['target_ref'])})
+        if edge['target_ref'] in identities:
+            incoming.append({**edge, 'source': resolve(con, edge['source_ref']),
+                             'target': resolve(con, edge['target_ref'])})
     return {'resource': target, 'links': outgoing, 'backlinks': incoming}
 
 
@@ -241,6 +275,12 @@ def search(con, query='', limit=20):
     pattern = '%' + query.replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_') + '%'
     rows = con.execute("""select ref from (
         select 'page:' || id ref,title,updated_at stamp from note_pages union all
-        select 'meeting:' || id,title,created_at from meetings)
+        select 'meeting:' || id,title,created_at from meetings union all
+        select 'todo:' || id,title,updated_at from todos union all
+        select 'resource:' || id,title,updated_at from local_resources union all
+        select 'client:' || id,title,updated_at from local_clients union all
+        select 'concept:' || id,title,updated_at from local_concepts union all
+        select 'person:' || id,name,0 from people union all
+        select 'workstream:' || id,name,updated_at from workstreams)
         where title like ? escape '\\' order by stamp desc,ref limit ?""", (pattern, limit)).fetchall()
     return [resolve(con, row['ref']) for row in rows]

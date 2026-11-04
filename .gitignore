@@ -6,6 +6,7 @@ node_modules/
 
 # Built binaries (rebuild with bin/build-app)
 bin/mn-capture
+bin/resource-secrets-helper
 
 # macOS
 .DS_Store

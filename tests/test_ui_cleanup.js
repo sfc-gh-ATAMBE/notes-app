@@ -122,6 +122,7 @@ win.fetch = async (url, options = {}) => {
   let value;
   if (url.endsWith('/finish')) value = { queued: true };
   else if (url.endsWith('/overview')) { overviewRequests.push(sent); value = { queued: true }; }
+  else if (url === '/api/knowledge') value = { nodes: [], edges: [], workstreams: streams };
   else if (url === '/api/workstreams') value = streams;
   else if (url.startsWith('/api/workstreams/')) {
     const stream = streams.find(stream => stream.id === url.split('/').pop());
@@ -163,7 +164,7 @@ win.fetch = async (url, options = {}) => {
   else throw new Error('Unexpected endpoint ' + url);
   return { ok: true, json: async () => structuredClone(value) };
 };
-win.eval(['editor.js', 'workspace.js', 'app.js'].map(file => fs.readFileSync(path.join(root, 'mn/static', file), 'utf8')).join('\n'));
+win.eval(['editor.js', 'workspace.js', 'knowledge.js', 'app.js'].map(file => fs.readFileSync(path.join(root, 'mn/static', file), 'utf8')).join('\n'));
 const flush = async () => { for (let count = 0; count < 50; count++) await Promise.resolve(); };
 const navigate = async hash => { win.location.hash = hash; await new Promise(resolve => win.setTimeout(resolve, 15)); await flush(); };
 const input = (element, value, type = 'input') => { element.value = value; element.dispatchEvent(new win.Event(type, { bubbles: true })); };

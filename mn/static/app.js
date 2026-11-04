@@ -1290,6 +1290,7 @@ function route() {
     }).catch(alertErr);
   }
   else if ((m = h.match(/^#\/task\/([A-Za-z0-9_-]+)$/))) taskWorkspace(m[1]).catch(alertErr);
+  else if ((m = h.match(/^#\/(resource|client|concept|person)\/([A-Za-z0-9_-]+)$/))) { disposeEditors(); graphNodeDetail(m[1] + ':' + m[2], view).catch(alertErr); }
   else if (h === '#/graph') knowledgeGraph().catch(alertErr);
   else if (h === '#/tasks') home('tasks').catch(alertErr);
   else if (h === "#/todos") workspaceHome().catch(alertErr);

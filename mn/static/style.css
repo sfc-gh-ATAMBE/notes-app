@@ -330,6 +330,22 @@ button.linkish:not(:disabled) { background:none; color:var(--accent); }
 .todo details.completed { margin-top: 10px; }
 .todo .done-when { font-size:12px; white-space:normal; }
 
+.graph-form { display:grid; gap:10px; min-width:0; }
+.graph-form label { display:grid; gap:4px; min-width:0; }
+.graph-form input, .graph-form textarea, .graph-form select { width:100%; max-width:100%; box-sizing:border-box; }
+.graph-form textarea { min-height:80px; }
+#graphNodes, #graphEdges { margin:16px 0; min-width:0; }
+#graphNodes > div:first-child { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,240px),1fr)); gap:12px; }
+#graphEdges > div:first-child { max-height:480px; overflow:auto; }
+#graphQueue { max-height:400px; overflow:auto; }
+.graph-visual svg.typed-graph { max-height:none; }
+.graph-visual.typed-graph-viewport { max-height:600px; }
+.graph-form input[type="checkbox"], .graph-filters input[type="checkbox"] { width:auto; }
+#graphVisual svg path { fill:var(--muted); }
+.graph-suggestion output { display:block; white-space:pre-wrap; overflow-wrap:anywhere; padding:10px; background:var(--surface-muted); }
+.graph-suggestion a { overflow-wrap:anywhere; }
+#linkedResources .actions { flex-wrap:wrap; }
+
 /* Drag to reorder */
 .todo-item .drag { cursor: grab; color: var(--muted); font-size: 12px; letter-spacing: -2px; user-select: none; opacity: 0; }
 .todo-item:hover .drag { opacity: .8; }
