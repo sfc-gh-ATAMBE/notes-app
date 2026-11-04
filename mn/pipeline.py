@@ -313,7 +313,7 @@ def _transcript(mid, m, cfg, stage):
     batch_sessions = set(sessions) - set(live_sessions) | {d}  # d: v1 recordings in the meeting folder
     segs = []
     if live_sessions:
-        segs += [{"start": s["start_s"], "end": s["end_s"], "speaker": s["speaker"], "text": s["text"]}
+        segs += [{**s, "start": s["start_s"], "end": s["end_s"]}
                  for s in db.get_segments(mid, "live")]
         for i, s in enumerate(live_sessions, 1):
             stage(f"Finishing live transcript {i}/{len(live_sessions)}")
@@ -339,24 +339,60 @@ def recover():
 
 
 def try_zoom(mid):
-    """If Snowhouse has the Zoom transcript for this meeting, adopt it (named speakers)."""
+    """Retain a platform transcript only after exact-occurrence evidence selection."""
     cfg = config.load()
     m = db.get_meeting(mid)
+    from . import speakers, postmeeting
+    if not m or m['status'] != 'done' or recorder.active == mid:
+        return False
     start = m["rec_started_at"] or m["start_ts"]
     end = m["rec_stopped_at"] or m["end_ts"]
     db.update_meeting(mid, zoom_checked_at=time.time())
-    found = snow.find_zoom_transcript(start, end, m["title"], cfg["my_names"])
+    try:
+        found = snow.find_zoom_transcript(start, end, m["title"], cfg["my_names"],
+            meeting_id=speakers.zoom_id(m.get('location')) or (m.get('zoom_meeting_id') if m.get('zoom_recording_start') else None),
+            recording_start=m.get('zoom_recording_start'))
+    except (postmeeting.ImportUnavailable, snow.SessionRequired) as exc:
+        db.update_meeting(mid, transcript_import_status=str(exc))
+        return False
+    except Exception:
+        db.update_meeting(mid, transcript_import_status='provider_read_failed_access_or_schema_unverified')
+        raise
     if not found:
+        db.update_meeting(mid, transcript_import_status='no_exact_occurrence_transcript')
         return False
     zid, segs = found
-    db.replace_segments(mid, "zoom", transcribe.mark_mentions(segs, cfg["my_names"]))
-    db.update_meeting(mid, zoom_meeting_id=zid, transcript_source="zoom")
-    summarize.summarize(mid, "zoom", cfg)
-    native = snow.find_zoom_summary(zid, start)
-    if native:
-        native_overview, details, next_steps, content = native
-        md = "\n\n".join(str(x) for x in (native_overview, content or details, next_steps) if x)
-        db.save_summary(mid, "zoom_native", md, "zoom")
+    # Recording state can change while a bounded provider read is in flight.
+    current = db.get_meeting(mid)
+    if current['status'] != 'done' or recorder.active == mid or any(current.get(key) != m.get(key)
+            for key in ('rec_started_at', 'rec_stopped_at', 'start_ts', 'end_ts', 'location', 'zoom_meeting_id', 'zoom_recording_start')):
+        db.update_meeting(mid, transcript_import_status='meeting_changed_during_read')
+        return False
+    anchor = str(segs[0]['speaker_evidence']['recording_start'])
+    existing = db.get_segments(mid, 'zoom')
+    unchanged = len(existing) == len(segs) and all(
+        (old['start_s'], old['end_s'], old['speaker'], old['text'], old['speaker_evidence']) ==
+        (new['start'], new['end'], new['speaker'], new['text'], json.dumps(new['speaker_evidence'], sort_keys=True))
+        for old, new in zip(existing, segs))
+    if unchanged and current.get('transcript_import_status') in ('imported_display_names_unverified', 'already_imported_occurrence'):
+        db.update_meeting(mid, transcript_import_status='already_imported_occurrence')
+        return False
+    with recorder.lock:
+        if recorder.active == mid:
+            return False
+        expected = {key: m.get(key) for key in ('status', 'rec_started_at', 'rec_stopped_at', 'start_ts',
+                    'end_ts', 'location', 'zoom_meeting_id', 'zoom_recording_start')}
+        db.replace_segments(mid, "zoom", transcribe.mark_mentions(segs, cfg["my_names"]),
+            expected_meeting=expected, meeting_fields={'zoom_meeting_id': zid, 'zoom_recording_start': anchor,
+                'transcript_source': 'zoom', 'transcript_import_status': 'imported_candidate_pending'})
+    try:
+        summarize.summarize(mid, "zoom", cfg, automatic=False)
+    except Exception:
+        db.update_meeting(mid, transcript_import_status='imported_candidate_failed_retry_available')
+        raise
+    db.update_meeting(mid, transcript_import_status='imported_display_names_unverified')
+    # Native summary's former +/-30 minute match is not exact occurrence evidence.
+    # Do not attach it until an authorized schema supplies an exact occurrence key.
     db.reindex(mid)
     summarize.export_markdown(mid, cfg)
     overview.meeting_finished(mid)
@@ -386,6 +422,11 @@ def worker():
                 process(mid)
             elif kind == "zoom":
                 try_zoom(mid)
+            elif kind == 'document':
+                summarize.summarize(mid)
+                db.reindex(mid)
+                summarize.export_markdown(mid)
+                overview.meeting_finished(mid)
         except queue.Empty:
             pass
         except Exception:

@@ -280,6 +280,12 @@ async function openContextRef(ref) {
     history.replaceState(null, '', '#/task/' + encodeURIComponent(resource.ref.split(':')[1]));
     renderedHash = location.hash; route(); return;
   }
+  if (resource.historical && resource.historical_body) {
+    view.replaceChildren();
+    const label = document.createElement('p'); label.textContent = 'Immutable historical block - revision ' + resource.historical_revision;
+    view.append(label, MNEditor.render(resource.historical_body));
+    const link = document.createElement('a'); link.href = '#/m/' + encodeURIComponent(resource.ref.split(':')[1]); link.textContent = 'Open current document and history'; view.append(link); return;
+  }
   if (!resource.navigation_url || resource.availability === 'missing') {
     view.textContent = `Unavailable reference: ${resource.title}. The historical reference is retained.`; return;
   }
@@ -344,12 +350,14 @@ async function taskWorkspace(id) {
   }
   view.innerHTML = `<section class="card task-workspace" aria-label="Task workspace">
     <div class="row"><a href="#/tasks">Back to TODOs</a><h2 tabindex="-1" id="taskHeading"></h2></div>
+    <nav class="task-stages" aria-label="Task workflow"><a href="#contextHeading" data-stage="contextHeading">1 Prepare</a><a href="#planHeading" data-stage="planHeading">2 Review</a><a href="#runHeading" data-stage="runHeading">3 Run</a><a href="#resultsHeading" data-stage="resultsHeading">4 Results</a></nav>
+    <div class="task-next"><p id="taskNextState" role="status"></p><button id="taskNext" class="primary">Next action</button></div>
     <p id="taskError" role="alert"></p>
     <label>Title<input id="taskTitle" class="text" maxlength="500"></label>
     <label>Description<textarea id="taskDescription" rows="3"></textarea></label>
     <div class="row"><button id="taskSave">Save task</button><span id="taskSaveState" role="status"></span></div>
     <details id="taskEvidence"><summary>Retained evidence (server-owned)</summary><pre></pre></details>
-    <section aria-labelledby="contextHeading"><h3 id="contextHeading">Context</h3>
+    <section aria-labelledby="contextHeading"><h3 id="contextHeading" tabindex="-1">Prepare</h3>
       <h4>Origins (immutable)</h4><ul id="taskOrigins"></ul>
       <h4>Attached context</h4><ul id="taskAttachments"></ul><button id="taskAttach">Attach local context</button>
       <div id="taskPicker" hidden role="group" aria-label="Context link picker"><label>Search notes and meetings<input type="search" maxlength="200"></label><button id="pickerClose">Close picker</button><p role="status"></p><div class="picker-results"></div></div>
@@ -357,21 +365,33 @@ async function taskWorkspace(id) {
       <h4>Backlinks (navigation only)</h4><ul id="taskBacklinks"></ul>
       <details><summary>Full readable context and resource links</summary><button id="taskReadable">Read task context manifest</button><ul id="taskResources"></ul><p id="taskCoverage"></p></details>
       <div id="taskResource" hidden><h4>Readable resource</h4><p role="status"></p><pre tabindex="0"></pre><button id="resourceClose">Close readable resource</button></div>
+      <p id="contextPreparationStatus" role="status">Checking preparation coverage...</p>
+      <details id="contextScope"><summary>Source scope and preparation coverage</summary>
+        <p class="muted">Select attached sources for authenticated reads before planning. Discovery does not grant neighbor bodies. New sources during execution require refresh and reapproval.</p>
+        <label><input type="checkbox" id="contextDrive"> Read selected Google Drive sources</label>
+        <label><input type="checkbox" id="contextSlack"> Read selected linked Slack threads</label>
+        <div id="contextSources"></div><div class="row"><button id="scopeSave">Save source scope</button>
+        <button id="contextPrepare">Prepare / pin context</button><button id="contextResume">Resume bounded retrieval</button></div>
+        <ul id="contextPreparationCoverage"></ul>
+      </details>
       <button id="contextRefresh">Refresh context and plan status</button>
     </section>
-    <section aria-labelledby="planHeading"><h3 id="planHeading">Plan</h3><p id="taskPlanState" role="status"></p>
+    <section aria-labelledby="planHeading"><h3 id="planHeading" tabindex="-1">Review</h3><p id="taskPlanState" role="status"></p>
+      <div id="taskPlanReview" aria-label="Readable plan"></div>
+      <details id="planAdvanced"><summary>Advanced: edit exact plan JSON</summary>
       <p class="muted">Structured JSON: goal, steps, proposed_reads, proposed_changes, outputs, dependencies, questions, citations, outward_actions. Citations require current resource hashes. Generation uses bounded excerpts, not complete source coverage.</p>
-      <label>Editable plan JSON<textarea id="taskPlan" rows="12" spellcheck="false" aria-describedby="taskPlanSaveState"></textarea></label>
+      <label>Editable plan JSON<textarea id="taskPlan" rows="12" spellcheck="false" aria-describedby="taskPlanSaveState"></textarea></label></details>
       <label>Feedback for replanning<textarea id="taskFeedback" rows="2" maxlength="4000"></textarea></label>
       <p id="taskPlanSaveState" role="status"></p>
       <div class="row task-controls"><button id="planGenerate">Plan it</button><button id="planSave">Save plan</button><button id="planApprove">Approve saved plan</button><button id="planDiscard">Discard plan</button></div>
       <div id="planConflict" hidden><p>Conflict: local draft retained. Review the latest context before retrying; stale citations must be updated explicitly.</p><button id="planReload">Reload server (discard local draft)</button><button id="planKeep">Keep draft against latest context</button></div>
     </section>
-    <section aria-labelledby="runHeading"><h3 id="runHeading">Execution</h3><p id="executionReason" role="status"></p>
+    <section aria-labelledby="runHeading"><h3 id="runHeading" tabindex="-1">Run</h3><p id="executionReason" role="status"></p>
       <p class="muted">Local drafting/planning only: bounded .md, .txt, .json and .csv outputs. No shell, network actions, uploads, sends or automatic note edits. Verify may open sign-in only when you click it; readiness expires after one hour or server restart. Execute may open sign-in only when you explicitly allow it for that run. Consent covers one initial attempt, never a restart or retry. Each exact draft needs its own approval. Task completion remains manual.</p>
       <label><input id="runAllowLogin" type="checkbox"> Allow browser sign-in for this run if needed</label>
       <div class="row"><button id="runtimeVerify">Verify / start runtime (may open sign-in)</button><button id="runtimeVerifyCancel" hidden>Cancel verification</button><button id="taskExecute" aria-describedby="executionReason">Execute</button><button id="runCancel" hidden>Cancel run</button></div>
-      <p id="runtimeVerifyState" role="status"></p><p id="runState" role="status"></p><div id="runPermissions"></div><section aria-label="Local draft outputs"><h4>Saved outputs</h4><ul id="runDeliverables"></ul><pre id="draftRead" hidden tabindex="0" aria-label="Exact local draft content"></pre></section><pre id="runOutput" tabindex="0" aria-label="Run output and events"></pre>
+      <p id="runtimeVerifyState" role="status"></p><p id="runState" role="status"></p><div id="runPermissions"></div>
+    </section><section aria-labelledby="resultsHeading"><h3 id="resultsHeading" tabindex="-1">Results</h3><p id="resultSummary">No run yet. Outputs require saved receipts; completion stays manual.</p><section aria-label="Local draft outputs"><h4>Saved outputs</h4><ul id="runDeliverables"></ul><pre id="draftRead" hidden tabindex="0" aria-label="Exact local draft content"></pre></section><details id="runDiagnostics"><summary>Advanced: events and exact receipts</summary><pre id="runOutput" tabindex="0" aria-label="Run output and events"></pre></details>
     </section></section>`;
   const root = $('.task-workspace', view), field = selector => $(selector, root);
   const showError = error => { if (alive()) field('#taskError').textContent = error.message || String(error); };
@@ -430,11 +450,74 @@ async function taskWorkspace(id) {
     if (!expired && ui.availability.available === true && loginRequired) field('#executionReason').textContent += ' Browser sign-in may be needed; select the run-specific consent checkbox to Execute.';
     field('#runAllowLogin').disabled = busy || verifying || taskActiveRuns.has(ui.run?.state);
     field('#taskExecute').disabled = busy || verifying || expired || (loginRequired && !field('#runAllowLogin').checked) || ui.availability.available !== true || !ui.plan.ready || session.dirty || !!session.conflict || todo.dirty || todo.saving || taskActiveRuns.has(ui.run?.state) || !!ui.attachmentConflict;
+    for (const selector of ['#scopeSave', '#contextPrepare', '#contextResume']) {
+      field(selector).disabled = busy || taskActiveRuns.has(ui.run?.state) || taskActiveJobs.has(ui.job.state)
+        || (selector === '#contextResume' && (!ui.preparation?.package || !ui.preparation?.fresh));
+    }
+    field('#contextScope').querySelectorAll('input').forEach(input => { input.disabled = busy || taskActiveRuns.has(ui.run?.state); });
     field('#taskSave').disabled = ui.busy; field('#taskAttach').disabled = ui.busy || !!ui.attachmentConflict;
     field('#taskAttachments').querySelectorAll('button').forEach(button => { button.disabled = ui.busy || !!ui.attachmentConflict; });
     field('#taskSaveState').textContent = todo.failed ? 'Task save failed' : todo.saving ? 'Saving task...' : todo.dirty ? 'Unsaved task changes' : 'Task saves acknowledged';
     if (ui.run) renderRun();
+    renderPlanReview(); nextAction();
   }
+  function renderPlanReview() {
+    const panel = field('#taskPlanReview');
+    const signature = ui.session.document.planText;
+    if (panel.dataset.planText === signature) return;
+    panel.dataset.planText = signature; panel.replaceChildren();
+    let plan;
+    try { plan = signature ? JSON.parse(signature) : null; } catch {
+      panel.textContent = 'Plan JSON is invalid. Open Advanced to repair the retained draft before review.'; return;
+    }
+    if (!plan || typeof plan !== 'object') { panel.textContent = 'Prepare context, then generate a plan to review.'; return; }
+    const goal = document.createElement('p'); goal.textContent = typeof plan.goal === 'string' ? plan.goal : 'No goal'; panel.append(goal);
+    for (const [key, label] of [['steps', 'Steps'], ['proposed_reads', 'Sources to read'], ['proposed_changes', 'Proposed changes'], ['outputs', 'Expected outputs'], ['dependencies', 'Dependencies'], ['questions', 'Open questions'], ['outward_actions', 'Outward actions'], ['citations', 'Source citations']]) {
+      const group = document.createElement('section'), heading = document.createElement('h4'); heading.textContent = label; group.append(heading);
+      const entries = Array.isArray(plan[key]) ? plan[key] : [];
+      const list = document.createElement(key === 'steps' ? 'ol' : 'ul');
+      for (const entry of entries) {
+        const row = document.createElement('li');
+        row.textContent = typeof entry === 'string' ? entry : key === 'citations' && entry?.ref ? entry.ref : JSON.stringify(entry);
+        if (key === 'citations' && entry && typeof entry === 'object') {
+          const detail = document.createElement('details'), summary = document.createElement('summary'), text = document.createElement('pre');
+          summary.textContent = 'Exact citation'; text.textContent = JSON.stringify(entry, null, 2); detail.append(summary, text); row.append(detail);
+        }
+        list.append(row);
+      }
+      if (!entries.length) { const row = document.createElement('li'); row.textContent = 'None'; list.append(row); }
+      group.append(list); panel.append(group);
+    }
+  }
+  function nextAction() {
+    let target, text;
+    if (ui.session.conflict || ui.attachmentConflict) { target = ui.session.conflict ? '#planKeep' : '#attachmentKeep'; text = 'Resolve the retained conflict before continuing.'; }
+    else if (taskActiveRuns.has(ui.run?.state)) { target = ui.run.state === 'awaiting_approval' ? '#runPermissions button' : '#runCancel'; text = ui.run.state === 'awaiting_approval' ? 'Review the exact pending operation below.' : 'Run in progress. You can cancel; completion remains manual.'; }
+    else if (taskActiveJobs.has(ui.job.state)) { text = 'Preparing plan. Wait for the saved result.'; }
+    else if (ui.run?.receipt && !ui.session.dirty && ui.plan.ready) { target = '#resultsHeading'; text = 'Review saved outputs and exact receipts. Mark the task complete manually in TODOs.'; }
+    else if (ui.preparation?.scope.source_refs.length && !ui.preparation.fresh) { target = '#contextPrepare'; text = 'Prepare the selected source versions before planning.'; }
+    else if (ui.session.dirty) { target = '#planSave'; text = 'Save your retained plan edits before approval.'; }
+    else if (!ui.plan.plan) { target = '#planGenerate'; text = 'Choose source scope if needed, prepare context, then generate a plan.'; }
+    else if (!ui.plan.fresh) { target = '#contextRefresh'; text = 'Plan context changed. Refresh and review before reapproval.'; }
+    else if (!ui.plan.ready) { target = '#planApprove'; text = 'Review the saved plan and approve this exact revision.'; }
+    else if (ui.availability.available !== true || (ui.availability.expires_at && ui.availability.expires_at * 1000 <= Date.now())) { target = '#runtimeVerify'; text = 'Verify runtime explicitly before running. This may open sign-in.'; }
+    else if (ui.availability.auth_requirements?.run_specific_consent_required && !field('#runAllowLogin').checked) { target = '#runAllowLogin'; text = 'Choose browser sign-in consent for this run if you want to continue.'; }
+    else { target = '#taskExecute'; text = 'Run the approved plan. Every exact operation retains its own approval.'; }
+    const button = field('#taskNext'), original = target ? field(target) : null;
+    field('#taskNextState').textContent = text;
+    button.hidden = !original; button.disabled = !original || original.disabled;
+    button.textContent = target === '#runAllowLogin' ? 'Review run consent' : target === '#resultsHeading' ? 'Review results' : original?.textContent || 'Next action';
+    button.onclick = () => {
+      if (!original || original.disabled) return;
+      const disclosure = original.closest('details'); if (disclosure) disclosure.open = true;
+      original.scrollIntoView?.({ block: 'center' }); original.focus({ preventScroll: true });
+      if (!['#runAllowLogin', '#runPermissions button', '#planKeep', '#attachmentKeep', '#resultsHeading'].includes(target)) original.click();
+    };
+    for (const link of root.querySelectorAll('[data-stage]')) link.setAttribute('aria-current', link.dataset.stage === (taskActiveRuns.has(ui.run?.state) ? 'runHeading' : !ui.plan.plan ? 'contextHeading' : !ui.plan.ready ? 'planHeading' : ui.run?.receipt ? 'resultsHeading' : 'runHeading') ? 'step' : 'false');
+  }
+  for (const link of root.querySelectorAll('[data-stage]')) link.onclick = event => {
+    event.preventDefault(); const heading = field('#' + link.dataset.stage); heading.scrollIntoView?.({ block: 'start' }); heading.focus({ preventScroll: true });
+  };
   let draftReading = null;
   const draftEdit = () => {
     ui.session.edit({ planText: field('#taskPlan').value, feedback: field('#taskFeedback').value });
@@ -596,7 +679,45 @@ async function taskWorkspace(id) {
     try { const result = await api(endpoint + '/context/readable'); if (alive() && sequence === readSequence) { readText.textContent = result.markdown; readStatus.textContent = 'Manifest only; use full resource reads for complete text.'; } }
     catch (error) { if (alive() && sequence === readSequence) readStatus.textContent = error.message; }
   };
-  field('#contextRefresh').onclick = () => action(refresh);
+  async function preparationStatus() {
+    const state = await api(endpoint + '/context/preparation');
+    if (!alive()) return;
+    ui.preparation = state;
+    field('#contextDrive').checked = state.scope.providers.includes('drive');
+    field('#contextSlack').checked = state.scope.providers.includes('slack');
+    const sources = field('#contextSources'); sources.replaceChildren();
+    for (const resource of ui.manifest.resources.filter(item => ['resource', 'slack'].includes(item.kind))) {
+      const label = document.createElement('label'), input = document.createElement('input');
+      input.type = 'checkbox'; input.value = resource.requested_ref; input.checked = state.scope.source_refs.includes(input.value);
+      label.append(input, document.createTextNode(' ' + resource.title)); sources.append(label);
+    }
+    field('#contextPreparationStatus').textContent = state.package ? `Pinned version ${state.package.revision}: ${state.fresh ? 'fresh' : 'stale; refresh before approval'}. Graph enumeration ${state.package.graph_enumeration_complete ? 'exhausted' : 'bounded; remaining edges recorded'}.` : 'No pinned package. Preparation is explicit; no sign-in is opened.';
+    const coverage = field('#contextPreparationCoverage'); coverage.replaceChildren();
+    for (const item of state.package?.coverage || []) {
+      const row = document.createElement('li'); row.textContent = `${item.ref}: ${item.status}${item.reason ? ' - ' + item.reason : ''}${item.remaining_cursor ? ' (remaining pages)' : ''}`; coverage.append(row);
+    }
+    field('#contextResume').disabled = !state.package || !state.fresh;
+  }
+  field('#scopeSave').onclick = () => action(async () => {
+    await todoAwaitSaved();
+    if (!ui.preparation) await preparationStatus();
+    const providers = [field('#contextDrive').checked && 'drive', field('#contextSlack').checked && 'slack'].filter(Boolean);
+    const source_refs = [...field('#contextSources').querySelectorAll('input:checked')].map(input => input.value);
+    await api(endpoint + '/context/scope', { method: 'PUT', body: { base_revision: ui.preparation.scope.revision, providers, source_refs } });
+    await refresh(); await preparationStatus();
+  });
+  const prepare = resume => action(async () => {
+    await todoAwaitSaved(); if (!ui.preparation) await preparationStatus();
+    field('#contextPreparationStatus').textContent = 'Gathering bounded source pages; no interactive sign-in. Versions pinned before planning.';
+    await api(endpoint + '/context/prepare', { method: 'POST', body: {
+      expected_manifest_hash: ui.manifest.manifest_hash, scope_revision: ui.preparation.scope.revision,
+      resume_revision: resume ? ui.preparation.package.revision : null, pages: 8, seconds: 15 } });
+    await refresh(); await preparationStatus();
+  });
+  field('#contextPrepare').onclick = () => prepare(false);
+  field('#contextResume').onclick = () => prepare(true);
+  await preparationStatus(); if (!alive()) return;
+  field('#contextRefresh').onclick = () => action(async () => { await refresh(); await preparationStatus(); });
   field('#planSave').onclick = () => action(async () => { if (!await ui.session.finish()) throw new Error(ui.session.error || 'Resolve the plan draft conflict before saving.'); });
   field('#planReload').onclick = () => action(async () => {
     if (!confirm('Discard local plan draft and feedback?')) return;
@@ -641,6 +762,7 @@ async function taskWorkspace(id) {
     const run = ui.run, active = taskActiveRuns.has(run.state);
     field('#runState').textContent = `Run: ${run.state}${run.error ? ' - ' + run.error : ''}${run.receipt ? ' - task completion remains manual' : ''}`;
     field('#runCancel').hidden = !active; field('#runCancel').disabled = ui.busy || run.state === 'cancelling';
+    field('#resultSummary').textContent = `${(run.outputs || []).length} saved output receipt(s). Run ${run.state}. Task completion remains manual.`;
     const output = ui.events.map(event => `${event.sequence} ${event.kind}\n${JSON.stringify(event.payload, null, 2)}`).join('\n\n') + (run.receipt ? '\nReceipt:\n' + JSON.stringify(run.receipt, null, 2) : '');
     if (field('#runOutput').textContent !== output) field('#runOutput').textContent = output;
     const deliverables = field('#runDeliverables'); deliverables.replaceChildren();
@@ -650,7 +772,9 @@ async function taskWorkspace(id) {
     for (const draft of run.outputs || []) {
       const row = document.createElement('li');
       const path = endpoint + '/runs/' + encodeURIComponent(run.id) + '/outputs/' + encodeURIComponent(draft.id);
-      const label = document.createElement('span'); label.textContent = `${draft.filename} - revision ${draft.revision}, ${draft.bytes} bytes, SHA256 ${draft.content_hash} (plan ${draft.provenance.plan_revision}) `;
+      const label = document.createElement('span'); label.textContent = `${draft.filename} - revision ${draft.revision}, ${draft.bytes} bytes (plan ${draft.provenance.plan_revision}) `;
+      const receipt = document.createElement('details'), summary = document.createElement('summary'), proof = document.createElement('pre');
+      summary.textContent = 'Exact output receipt'; proof.textContent = JSON.stringify(draft, null, 2); receipt.append(summary, proof);
       const download = document.createElement('a'); download.href = path; download.download = draft.filename; download.textContent = 'Download';
       const read = document.createElement('button'); read.textContent = 'Read draft';
       read.onclick = () => action(async () => {
@@ -661,7 +785,7 @@ async function taskWorkspace(id) {
         draftReading = draft.id;
         field('#draftRead').hidden = false; field('#draftRead').textContent = text; field('#draftRead').focus();
       });
-      row.append(label, download, ' ', read); deliverables.append(row);
+      row.append(label, download, ' ', read, receipt); deliverables.append(row);
     }
     if (!(run.outputs || []).length) deliverables.textContent = 'No saved draft receipts yet. A model response alone is not a saved deliverable.';
     const panel = field('#runPermissions'), focused = panel.contains(document.activeElement) ? document.activeElement.dataset.permissionAction : null;
@@ -763,8 +887,112 @@ function meetingAssignment(mid, data) {
     catch (error) { select.value = data.meeting.workstream_id; alertErr(error); }
   };
 }
+function meetingDocumentControls(mid) {
+  const endpoint = `/api/meetings/${encodeURIComponent(mid)}/document`;
+  const panel = $('#documentReview'), epoch = workspaceUI.epoch;
+  let sequence = 0;
+  const alive = request => request === sequence && epoch === workspaceUI.epoch && panel.isConnected;
+  const review = async (mode, before = null) => {
+    const request = ++sequence;
+    panel.hidden = false; panel.textContent = 'Loading immutable versions...';
+    try {
+      const result = await api(endpoint + (mode === 'history' ? '/history' + (before == null ? '' : '?before=' + before) : '/candidates' + (before == null ? '' : '?after=' + before)));
+      if (!alive(request)) return;
+      panel.replaceChildren();
+      const close = document.createElement('button'); close.textContent = 'Close review';
+      close.onclick = () => { sequence++; panel.hidden = true; }; panel.append(close);
+      const entries = mode === 'history' ? result.revisions : result;
+      if (!entries.length) panel.append('No versions available.');
+      for (const item of entries) {
+        const group = document.createElement('details'), label = document.createElement('summary');
+        label.textContent = mode === 'history' ? `Revision ${item.revision} - ${item.kind}` : `Generated candidate ${item.generation} - ${item.coverage.authored_total ?? '?'} authored blocks`;
+        const content = document.createElement('div'), action = document.createElement('button');
+        action.textContent = mode === 'history' ? 'Restore as new revision' : 'Apply reviewed version';
+        group.append(label, content, action); panel.append(group);
+        let reviewed = null;
+        group.ontoggle = async () => {
+          if (!group.open || reviewed) return;
+          try {
+            reviewed = mode === 'history' ? await api(endpoint + '/history/' + item.revision) : item;
+            if (!alive(request)) return;
+            content.replaceChildren(MNEditor.render(reviewed.body));
+            if (reviewed.coverage) { const proof = document.createElement('pre'); proof.textContent = JSON.stringify(reviewed.coverage, null, 2); content.append(proof); }
+          } catch (error) { content.textContent = error.message; }
+        };
+        action.onclick = async () => {
+          const controller = workspaceUI.meetingDocument, session = controller?.session;
+          if (!reviewed || !session || session.dirty || session.saving || session.conflict) {
+            alert('Open the version to review it, then save or resolve your editor draft first.'); return;
+          }
+          if (!confirm('Replace the current document with this reviewed version? Current text remains in immutable history.')) return;
+          const generation = session.generation, revision = session.remote.revision;
+          action.disabled = true;
+          try {
+            const current = await api(endpoint);
+            if (!alive(request) || session.generation !== generation || session.dirty || current.revision !== revision) throw new Error('Editor changed. Review again before applying.');
+            const result = await api(endpoint + (mode === 'history' ? '/restore' : '/candidates/' + item.id + '/apply'), {
+              method: 'POST', body: { base_revision: revision, editor_epoch: current.editor_epoch,
+                ...(mode === 'history' ? { revision: item.revision } : {}) } });
+            if (!alive(request) || session.generation !== generation || session.dirty) {
+              // In-flight edits are retained, never overwritten by the response.
+              session.conflict = result; session.retain(); session.changed(); return;
+            }
+            session.remote = result; session.document = structuredClone(result);
+            controller.editor.commands.setContent(result.body, { emitUpdate: false }); session.changed();
+            announce({ type: 'document', mid }); panel.hidden = true;
+          } catch (error) { alertErr(error); }
+          finally { action.disabled = false; }
+        };
+      }
+      if (mode === 'candidates' && entries.length === 20) {
+        const more = document.createElement('button'); more.textContent = 'More generated candidates';
+        more.onclick = () => review('candidates', entries.at(-1).generation); panel.append(more);
+      }
+      if (result.next_before != null) {
+        const more = document.createElement('button'); more.textContent = 'Older revisions';
+        more.onclick = () => review('history', result.next_before); panel.append(more);
+      }
+    } catch (error) { if (alive(request)) panel.textContent = error.message; }
+  };
+  $('#documentOriginals').onclick = async () => {
+    const request = ++sequence; panel.hidden = false; panel.replaceChildren();
+    let after = '';
+    const load = async () => {
+      const result = await api(endpoint + '/originals?after=' + encodeURIComponent(after));
+      if (!alive(request)) return;
+      for (const item of result.sources) {
+        const group = document.createElement('details'), heading = document.createElement('summary'), content = document.createElement('pre');
+        heading.textContent = item.kind + ' - ' + item.id; group.append(heading, content); panel.append(group);
+        group.ontoggle = async () => {
+          if (!group.open || content.textContent) return;
+          const value = await api(endpoint + '/originals/' + encodeURIComponent(item.id)).catch(() => null);
+          if (alive(request)) content.textContent = value ? JSON.stringify(value.payload, null, 2) : 'Original unavailable';
+        };
+      }
+      after = result.next_after;
+      more.hidden = !after;
+    };
+    const more = document.createElement('button'); more.textContent = 'More original resources';
+    more.onclick = () => load().catch(alertErr); panel.append(more);
+    await load().catch(alertErr);
+  };
+  $('#documentHistory').onclick = () => review('history');
+  $('#documentCandidates').onclick = () => review('candidates');
+  const regenerate = $('#documentRegenerate');
+  if (regenerate) regenerate.onclick = async () => {
+    const session = workspaceUI.meetingDocument?.session;
+    if (!session || !await session.finish()) return;
+    try { await api(endpoint + '/regenerate', { method: 'POST', body: { base_revision: session.remote.revision } });
+      panel.hidden = false; panel.textContent = 'Generation queued. Review generated version when ready; the editor will not be replaced.';
+    } catch (error) { alertErr(error); }
+  };
+}
+
+
 async function meetingEditors(mid, data) {
+  const epoch = workspaceUI.epoch;
   await loadStreams();
+  if (epoch !== workspaceUI.epoch || view.dataset.meeting !== mid) return;
   meetingAssignment(mid, data);
   const endpoint = `/api/meetings/${encodeURIComponent(mid)}/document`;
   const saved = data.document || await api(endpoint);
@@ -776,6 +1004,13 @@ async function meetingEditors(mid, data) {
       const result = await api(endpoint, { method: 'PUT', body: { base_revision: revision, body: value.body } });
       if (recoveryPending) { recovered.acknowledge(); recoveryPending = false; }
       announce({ type: 'document', mid }); return result;
+    },
+    changed: session => {
+      if (session.dirty && !session.activityFlight && (!session.activityAt || Date.now() - session.activityAt > 20000)) {
+        session.activityAt = Date.now();
+        session.activityFlight = api(endpoint + '/activity', { method: 'POST', body: { base_revision: session.remote.revision } })
+          .catch(() => {}).finally(() => { session.activityFlight = null; });
+      }
     },
     onFinish: value => api(endpoint + '/finish', { method: 'POST', body: { base_revision: value.revision } }),
   });

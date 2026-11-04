@@ -150,10 +150,15 @@ def init():
                     temporary_resource.unlink(missing_ok=True)
             if old_database and not graph_database and not backup_path.exists():
                 temporary = backup_path.with_suffix('.tmp')
-                with sqlite3.connect(temporary) as target:
-                    source.backup(target)
-                temporary.chmod(0o600)
-                temporary.replace(backup_path)
+                import os
+                descriptor = os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+                os.close(descriptor)
+                try:
+                    with sqlite3.connect(temporary) as target:
+                        source.backup(target)
+                    temporary.replace(backup_path)
+                finally:
+                    temporary.unlink(missing_ok=True)
     with connect() as con:
         con.executescript(SCHEMA)
         cols = {r["name"] for r in con.execute("pragma table_info(meetings)")}
@@ -162,6 +167,16 @@ def init():
             have = tcols if " todos " in sql else cols
             if sql.split("add column ")[1].split()[0] not in have:
                 con.execute(sql)
+    with connect() as con:
+        segment_columns = {row['name'] for row in con.execute('pragma table_info(segments)')}
+        for name, kind in [('audio_channel', 'text'), ('speaker_id', 'text'), ('speaker_provenance', 'text'),
+                           ('speaker_confidence', 'real'), ('speaker_evidence', 'text')]:
+            if name not in segment_columns:
+                con.execute(f'alter table segments add column {name} {kind}')
+        meeting_columns = {row['name'] for row in con.execute('pragma table_info(meetings)')}
+        for name in ('zoom_recording_start', 'transcript_import_status'):
+            if name not in meeting_columns:
+                con.execute(f'alter table meetings add column {name} text')
     from . import workspace
     with connect() as con:
         workspace.migrate(con)
@@ -185,6 +200,10 @@ def init():
         task_plans.migrate(con)
         from . import task_runs
         task_runs.migrate(con)
+        from . import task_gather
+        task_gather.migrate(con)
+        from . import upcoming
+        upcoming.migrate(con)
         overview.backfill(con)
         from . import knowledge
         knowledge.migrate(con)
@@ -268,25 +287,42 @@ def get_legacy_notes(mid):
         return [dict(row) for row in con.execute('select * from notes where meeting_id=? order by offset_s,id', (mid,))]
 
 
-def replace_segments(mid, source, segs):
+def replace_segments(mid, source, segs, *, expected_meeting=None, meeting_fields=None):
+    from . import speakers, meeting_document
+    values = [(mid, source, i, s["start"], s["end"], s["speaker"], s["text"],
+               int(s.get("mentions_me", False)), *speakers.storage(s, source)) for i, s in enumerate(segs)]
     with connect() as con:
+        con.execute('begin immediate')
+        if expected_meeting is not None:
+            current = con.execute('select * from meetings where id=?', (mid,)).fetchone()
+            if not current or any(current[key] != value for key, value in expected_meeting.items()):
+                from .workspace import Conflict
+                raise Conflict('Meeting changed during transcript read')
+        previous = [dict(row) for row in con.execute('select * from segments where meeting_id=? and source=? order by idx', (mid, source))]
+        if previous:
+            meeting_document.retain_source(con, mid, 'transcript', {'source': source, 'segments': previous})
         con.execute("delete from segments where meeting_id=? and source=?", (mid, source))
         con.executemany(
-            "insert into segments(meeting_id,source,idx,start_s,end_s,speaker,text,mentions_me) values(?,?,?,?,?,?,?,?)",
-            [(mid, source, i, s["start"], s["end"], s["speaker"], s["text"], int(s.get("mentions_me", False)))
-             for i, s in enumerate(segs)],
+            "insert into segments(meeting_id,source,idx,start_s,end_s,speaker,text,mentions_me,"
+            "audio_channel,speaker_id,speaker_provenance,speaker_confidence,speaker_evidence) values(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            values,
         )
+        if meeting_fields:
+            assignments = ', '.join(f'{key}=?' for key in meeting_fields)
+            con.execute(f'update meetings set {assignments} where id=?', (*meeting_fields.values(), mid))
 
 
 def append_segments(mid, source, segs):
     """Add segments after the existing ones (live transcription commits)."""
+    from . import speakers
     with connect() as con:
         n = con.execute("select coalesce(max(idx)+1, 0) from segments where meeting_id=? and source=?",
                         (mid, source)).fetchone()[0]
         con.executemany(
-            "insert into segments(meeting_id,source,idx,start_s,end_s,speaker,text,mentions_me) values(?,?,?,?,?,?,?,?)",
-            [(mid, source, n + i, s["start"], s["end"], s["speaker"], s["text"], int(s.get("mentions_me", False)))
-             for i, s in enumerate(segs)],
+            "insert into segments(meeting_id,source,idx,start_s,end_s,speaker,text,mentions_me,"
+            "audio_channel,speaker_id,speaker_provenance,speaker_confidence,speaker_evidence) values(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            [(mid, source, n + i, s["start"], s["end"], s["speaker"], s["text"], int(s.get("mentions_me", False)),
+              *speakers.storage(s, source)) for i, s in enumerate(segs)],
         )
 
 
@@ -299,13 +335,23 @@ def get_segments(mid, source=None):
             "select * from segments where meeting_id=? and source=? order by idx", (mid, source))]
 
 
-def save_summary(mid, source, markdown, model):
+def save_summary(mid, source, markdown, model, *, expected_revision='unchecked'):
     from .summary_clean import clean_summary
     with connect() as con:
+        con.execute('begin immediate')
+        from . import meeting_document
+        previous = con.execute('select * from summaries where meeting_id=? and source=?', (mid, source)).fetchone()
+        if previous:
+            meeting_document.retain_source(con, mid, 'summary', dict(previous))
+        meeting_document.retain_source(con, mid, 'summary', {'source': source, 'markdown': clean_summary(markdown), 'model': model})
+        if expected_revision != 'unchecked' and (previous['revision'] if previous else None) != expected_revision:
+            # Retain the model proposal above, but never replace a late human edit.
+            return False
         con.execute("insert into summaries(meeting_id,source,markdown,model,created_at) values(?,?,?,?,?) "
                     "on conflict(meeting_id,source) do update set markdown=excluded.markdown,model=excluded.model,"
                     "created_at=excluded.created_at,revision=summaries.revision+1",
                     (mid, source, clean_summary(markdown), model, time.time()))
+        return True
 
 
 def get_summaries(mid):
@@ -327,9 +373,8 @@ def reindex(mid):
             con.execute("insert into search_fts(meeting_id,kind,ref,speaker,text) values(?,?,?,?,?)",
                         (mid, 'document', node.get('attrs', {}).get('blockId', ''), 'note',
                          richdoc.to_markdown({'type': 'doc', 'content': [node]}, plain=True)))
-        for s in con.execute("select * from summaries where meeting_id=?", (mid,)):
-            con.execute("insert into search_fts(meeting_id,kind,ref,speaker,text) values(?,?,?,?,?)",
-                        (mid, "summary:" + s["source"], "", "", s["markdown"]))
+        # Original generated resources remain retrievable by reference; search
+        # presents the editable canonical document rather than duplicate summaries.
 
 
 def search(query, limit=20):

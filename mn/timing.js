@@ -7,6 +7,7 @@ const entries = doc => { const result = []; doc.descendants((node, position) => 
 const key = new PluginKey('meetingTiming');
 export function timingLabel(timing) {
   if (!timing) return '';
+  if (timing.kind === 'generated') return 'Generated synthesis; original sources retained';
   if (timing.kind === 'authored') return `Authored ${new Date(timing.authoredAt * 1000).toLocaleString()}`;
   const seconds = Math.floor(timing.offset || 0);
   const label = `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
@@ -37,7 +38,10 @@ export const TimestampExtension = Extension.create({
         for (const { node, position } of current) {
           let attrs = { ...node.attrs };
           const copiedIdentity = !!attrs.blockId && seen.has(attrs.blockId);
-          if (!attrs.blockId || copiedIdentity) attrs = { ...attrs, blockId: id(), timing: null, provenance: null };
+          if (!attrs.blockId || copiedIdentity) {
+            const generatedOrigin = attrs.timing?.kind === 'generated' ? attrs.timing : null;
+            attrs = { ...attrs, blockId: id(), timing: generatedOrigin, provenance: null };
+          }
           seen.add(attrs.blockId);
           // A join retains left identity and every removed block's timing evidence.
           const before = previous.find(entry => entry.node.attrs.blockId === attrs.blockId);
@@ -48,6 +52,8 @@ export const TimestampExtension = Extension.create({
               return mapped >= position && mapped <= position + node.nodeSize;
             }) : [];
           if (joined.length) {
+            const generated = [before.node, ...joined.map(entry => entry.node)].find(value => value.attrs.timing?.kind === 'generated');
+            if (generated) attrs.timing = generated.attrs.timing;
             const provenance = [...(attrs.provenance || []), ...joined.flatMap(entry => [entry.node.attrs.timing, ...(entry.node.attrs.provenance || [])])].filter(Boolean);
             attrs.provenance = [...new Map(provenance.map(value => [JSON.stringify(value), value])).values()].slice(0, 100);
           }

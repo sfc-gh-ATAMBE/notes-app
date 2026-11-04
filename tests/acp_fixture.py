@@ -80,6 +80,17 @@ for line in sys.stdin:
         elif mode == 'client_tool':
             result = callback('mn_task_manifest', {})
             update({'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': 'context_result=' + str('result' in result)}})
+        elif mode == 'gather_tools':
+            manifest = callback('mn_task_manifest', {})['result']
+            source = next(item for item in manifest['resources'] if item['requested_ref'].startswith('page:'))
+            for name, args in [('mn_knowledge_search', {'query': 'Synthetic'}),
+                               ('mn_relationships', {'focus': source['requested_ref'], 'limit': 1}),
+                               ('mn_source_read', {'ref': source['requested_ref'], 'expected_hash': source['content_hash']}),
+                               ('mn_context_compile', {})]:
+                result = callback(name, args)
+                update({'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': name + ':ok=' + str('result' in result)}})
+            denied = callback('mn_source_read', {'ref': 'page:neighbor', 'expected_hash': '0' * 64})
+            update({'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': 'neighbor_denied=' + str('error' in denied)}})
         elif mode == 'failed_tool':
             update({'sessionUpdate': 'tool_call', 'toolCallId': 'failed', 'title': 'Synthetic read', 'kind': 'read'})
             update({'sessionUpdate': 'tool_call_update', 'toolCallId': 'failed', 'status': 'failed'})

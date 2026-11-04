@@ -14,14 +14,170 @@ export const toMarkdown = body => markdown.serialize(body);
 export const empty = () => ({ type: 'doc', content: [{ type: 'paragraph' }] });
 export function internalRef(value) {
   const id = '[A-Za-z0-9_-]{1,200}', block = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}';
-  const pattern = new RegExp(`^#/ref/((?:page|meeting|todo|resource|client|concept|person|workstream):${id}|document:${id}(?::${block})?|summary:${id}:(?:local|zoom|zoom_native)|transcript:${id}:(?:local|zoom|live)|note:${id}:[1-9][0-9]{0,18}|slack:[CDG][A-Z0-9]+:[0-9]{1,20}\\.[0-9]{1,10})$`);
+  const pattern = new RegExp(`^#/ref/((?:page|meeting|todo|resource|client|concept|person|workstream):${id}|document:${id}(?::${block}(?::r[0-9]{1,10})?)?|summary:${id}:(?:local|zoom|zoom_native)|transcript:${id}:(?:local|zoom|live)|note:${id}:[1-9][0-9]{0,18}|slack:[CDG][A-Z0-9]+:[0-9]{1,20}\\.[0-9]{1,10})$`);
   return typeof value === 'string' && !/[\s\u0000-\u001f\u007f]/.test(value) ? pattern.exec(value)?.[1] || null : null;
 }
 export function safeUrl(value) {
   if (typeof value !== 'string' || value.length > 4096 || /[\s\u0000-\u001f\u007f]/.test(value)) return false;
   if (internalRef(value)) return true;
   try { const url = new URL(value); return ['http:', 'https:'].includes(url.protocol) && !!url.hostname && !url.username && !url.password
-    || url.protocol === 'mailto:' && !!url.pathname; } catch { return false; }
+    || url.protocol === 'mailto:' && !!url.pathname && !url.host; } catch { return false; }
+}
+
+const listTypes = new Set(['1', 'a', 'A', 'i', 'I']);
+const listStart = value => Number.isInteger(value) && value >= 1 && value <= 100000 ? value : 1;
+
+// A detached template keeps scripts and resource elements inert during parsing.
+// Its DOM is only traversed to build JSON; clipboard elements are never mounted.
+// Only structural attributes below are read; copied identity/evidence is not trusted.
+export function clipboardHTML(html) {
+  if (!html || html.length > 200000) return null;
+  const template = document.createElement('template');
+  template.innerHTML = html;
+  const root = template.content;
+  let visited = 0;
+  const budget = depth => { if (++visited > 10000 || depth > 28) throw new Error('Clipboard too complex'); };
+  const markTags = Object.assign(Object.create(null), { b: 'bold', strong: 'bold', i: 'italic', em: 'italic', u: 'underline', code: 'code' });
+  const wrappers = new Set(['div', 'span', 'section', 'article', 'main', 'label']);
+  const blockTags = new Set(['p', 'h1', 'h2', 'h3', 'ul', 'ol', 'blockquote', 'pre']);
+  const inline = (nodes, marks = [], depth = 0) => {
+    const output = [];
+    for (const child of nodes) {
+      budget(depth);
+      if (child.nodeType === 3) {
+        const text = child.textContent.replace(/[\t\r\n ]+/g, ' ');
+        if (text) output.push({ type: 'text', text, ...(marks.length ? { marks } : {}) });
+        continue;
+      }
+      if (child.nodeType !== 1) continue;
+      const tag = child.localName;
+      if (tag === 'br') { output.push({ type: 'hardBreak' }); continue; }
+      let mark = markTags[tag] ? { type: markTags[tag] } : null;
+      if (tag === 'a' && safeUrl(child.getAttribute('href'))) mark = { type: 'link', attrs: { href: child.getAttribute('href') } };
+      if (mark || tag === 'a' || wrappers.has(tag)) {
+        const next = mark ? [...marks.filter(value => value.type !== mark.type), mark] : marks;
+        output.push(...inline(child.childNodes, next, depth + 1));
+      }
+    }
+    return output;
+  };
+  const paragraph = content => ({ type: 'paragraph', ...(content.length ? { content } : {}) });
+  const blocks = (nodes, depth = 0, inItem = false) => {
+    const output = []; let pending = [];
+    const flush = () => {
+      if (pending.length) {
+        const content = inline(pending, [], depth + 1);
+        if (content.some(value => value.type !== 'text' || value.text.trim())) output.push(paragraph(content));
+        pending = [];
+      }
+    };
+    for (const child of nodes) {
+      budget(depth);
+      if (child.nodeType === 3) { pending.push(child); continue; }
+      if (child.nodeType !== 1) continue;
+      const tag = child.localName;
+      if (wrappers.has(tag) && [...child.children].some(value => blockTags.has(value.localName) || wrappers.has(value.localName))) {
+        flush(); output.push(...blocks(child.childNodes, depth + 1, inItem));
+      } else if (!blockTags.has(tag)) {
+        // Unknown/active tags are discarded, not converted to executable markup.
+        if (markTags[tag] || ['a', 'br'].includes(tag) || wrappers.has(tag)) pending.push(child);
+      } else {
+        flush();
+        if (['p', 'h1', 'h2', 'h3'].includes(tag)) {
+          const content = inline(child.childNodes, [], depth + 1);
+          // A lone BR inside a list paragraph is an editor placeholder, not a line break.
+          if (inItem && content.length === 1 && content[0].type === 'hardBreak') content.length = 0;
+          output.push(tag === 'p' ? paragraph(content) : { type: 'heading', attrs: { level: Number(tag[1]) }, content });
+        } else if (tag === 'pre') {
+          // textContent does not import attributes or interpret code as markup.
+          const text = [...child.childNodes].filter(value => value.nodeType === 3 || value.nodeType === 1 && value.localName === 'code').map(value => value.textContent).join('').replace(/\r\n?/g, '\n');
+          output.push({ type: 'codeBlock', ...(text ? { content: [{ type: 'text', text }] } : {}) });
+        } else if (tag === 'blockquote') {
+          const content = blocks(child.childNodes, depth + 1);
+          if (content.length) output.push({ type: 'blockquote', content });
+        } else {
+          const type = tag === 'ol' ? 'orderedList' : child.getAttribute('data-type') === 'taskList' ? 'taskList' : 'bulletList';
+          const content = [];
+          for (const item of child.children) {
+            budget(depth + 1);
+            if (item.localName !== 'li') continue;
+            const itemBlocks = blocks(item.childNodes, depth + 1, true);
+            if (itemBlocks[0]?.type !== 'paragraph') itemBlocks.unshift(paragraph([]));
+            content.push({ type: type === 'taskList' ? 'taskItem' : 'listItem', content: itemBlocks,
+              ...(type === 'taskList' ? { attrs: { checked: item.getAttribute('data-checked') === 'true' } } : {}) });
+          }
+          if (content.length) {
+            const start = child.getAttribute('start'), style = child.getAttribute('type');
+            output.push({ type, content, ...(type === 'orderedList' ? { attrs: {
+              start: /^\d{1,6}$/.test(start || '') ? listStart(Number(start)) : 1,
+              type: listTypes.has(style) ? style : null,
+            } } : {}) });
+          }
+        }
+      }
+    }
+    flush(); return output;
+  };
+  try { const content = blocks(root.childNodes); return content.length ? content : null; }
+  catch { return null; }
+}
+
+export function clipboardText(text) {
+  const lines = text.replace(/\r\n?/g, '\n').split('\n');
+  const paragraph = text => ({ type: 'paragraph', ...(text ? { content: text.split('\n').flatMap((line, index) => [
+    ...(index ? [{ type: 'hardBreak' }] : []), ...(line ? [{ type: 'text', text: line }] : []),
+  ]) } : {}) });
+  const item = line => {
+    const match = /^(\s*)(?:([-*+\u2022])\s+(?:\[([ xX])\]\s+)?|(\d{1,6})[.)]\s+|\[([ xX])\]\s+)(.*)$/.exec(line);
+    if (!match || match[4] && listStart(Number(match[4])) !== Number(match[4])) return null;
+    const checked = match[3] ?? match[5];
+    return { indent: match[1].replace(/\t/g, '    ').length, type: checked !== undefined ? 'taskList' : match[4] ? 'orderedList' : 'bulletList',
+      start: Number(match[4] || 1), checked: checked?.toLowerCase() === 'x', text: match[6] };
+  };
+  const output = []; let at = 0;
+  const list = (first, depth = 0) => {
+    if (depth > 12) throw new Error('Clipboard list too deep');
+    const node = { type: first.type, content: [], ...(first.type === 'orderedList' ? { attrs: { start: first.start, type: null } } : {}) };
+    while (at < lines.length) {
+      const current = item(lines[at]);
+      if (!current || current.indent !== first.indent || current.type !== first.type) break;
+      const entry = { type: first.type === 'taskList' ? 'taskItem' : 'listItem', content: [paragraph(current.text)],
+        ...(first.type === 'taskList' ? { attrs: { checked: current.checked } } : {}) };
+      node.content.push(entry); at++;
+      while (item(lines[at] || '')?.indent > first.indent) entry.content.push(list(item(lines[at]), depth + 1));
+      // Plaintext copied from an HTML list can have one spacer between each LI.
+      const next = item(lines[at + 1] || '');
+      if (lines[at] === '' && next?.indent === first.indent && next.type === first.type) at++;
+    }
+    return node;
+  };
+  while (at < lines.length) {
+    const current = item(lines[at]);
+    if (current) { output.push(list(current)); continue; }
+    if (!lines[at].trim()) { output.push(paragraph('')); at++; continue; }
+    const run = [];
+    while (at < lines.length && lines[at].trim() && !item(lines[at])) run.push(lines[at++]);
+    output.push(paragraph(run.join('\n')));
+  }
+  // One empty line separates paragraphs; additional empty lines remain intentional.
+  return output.filter((node, index) => node.content || index === 0 || !output[index - 1].content || index === output.length - 1);
+}
+
+export function pasteClipboard(editor, event) {
+  event.preventDefault();
+  const clipboard = event.clipboardData;
+  if (!clipboard) return true;
+  const text = clipboard.getData('text/plain');
+  if (text.length > 200000) return true;
+  if (editor.isActive('codeBlock')) {
+    if (text) editor.view.dispatch(editor.state.tr.insertText(text.replace(/\r\n?/g, '\n')).scrollIntoView());
+  } else {
+    try {
+      const content = clipboardHTML(clipboard.getData('text/html')) || (text ? clipboardText(text) : null);
+      if (content && new Blob([JSON.stringify({ type: 'doc', content })]).size <= 200000) editor.commands.insertContent(content);
+    } catch { /* Oversized/deep clipboard structures leave the document untouched. */ }
+  }
+  return true;
 }
 
 const SafeLink = Link.extend({
@@ -170,12 +326,7 @@ export function mount(element, options) {
       ...(options.meeting ? [TimestampExtension.configure({ context: options.timingContext, ...(options.clock ? { clock: options.clock } : {}) })] : [])],
     editorProps: {
       attributes: { role: 'textbox', 'aria-label': options.label || 'Note body', 'aria-multiline': 'true' },
-      handlePaste: (_view, event) => {
-        event.preventDefault();
-        const text = event.clipboardData.getData('text/plain');
-        if (text) editor.commands.insertContent(text.split(/\r?\n/).map(line => ({ type: 'paragraph', content: line ? [{ type: 'text', text: line }] : [] })));
-        return true;
-      },
+      handlePaste: (_view, event) => pasteClipboard(editor, event),
       handleKeyDown: (_view, event) => {
         if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 's') {
           event.preventDefault(); event.stopPropagation();
@@ -329,7 +480,10 @@ export function render(documentBody) {
     }
     const tag = value.type === 'heading' ? `h${Math.max(1, Math.min(3, value.attrs?.level || 1))}` : tags[value.type] || 'div';
     const element = document.createElement(tag);
-    if (value.type === 'orderedList') element.start = value.attrs?.start || 1;
+    if (value.type === 'orderedList') {
+      element.start = listStart(value.attrs?.start);
+      if (listTypes.has(value.attrs?.type)) element.setAttribute('type', value.attrs.type);
+    }
     if (value.type === 'taskItem') { const check = document.createElement('input'); check.type = 'checkbox'; check.disabled = true; check.checked = !!value.attrs?.checked; element.append(check); }
     for (const child of value.content || []) element.append(node(child));
     return element;

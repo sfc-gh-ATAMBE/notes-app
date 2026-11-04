@@ -14,6 +14,26 @@ class StrictBody(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
 
+class OccurrenceHide(StrictBody):
+    occurrence_version: str = Field(pattern=r'^[0-9a-f]{64}$')
+
+
+@router.post('/api/upcoming/{key}/hide')
+def hide_upcoming(key: str, body: OccurrenceHide):
+    from . import upcoming
+    if len(key) != 64 or any(char not in '0123456789abcdef' for char in key):
+        raise HTTPException(422, 'Invalid occurrence key')
+    return operation(upcoming.hide, key, body.occurrence_version)
+
+
+@router.post('/api/upcoming/{key}/restore')
+def restore_upcoming(key: str):
+    from . import upcoming
+    if len(key) != 64 or any(char not in '0123456789abcdef' for char in key):
+        raise HTTPException(422, 'Invalid occurrence key')
+    return operation(upcoming.restore, key)
+
+
 class StreamCreate(StrictBody):
     name: str = Field(min_length=1, max_length=200)
     parent_id: str | None = None
@@ -58,11 +78,19 @@ def operation(call, *args):
 
 
 class Completion(StrictBody):
-    base_revision: int = Field(ge=0)
+    base_revision: int = Field(ge=0, strict=True)
 
 
 class DocumentEdit(Completion):
     body: dict
+
+
+class DocumentChoice(Completion):
+    editor_epoch: int = Field(ge=0, strict=True)
+
+
+class DocumentRestore(DocumentChoice):
+    revision: int = Field(ge=0, strict=True)
 
 
 class PersonEdit(Completion):
@@ -303,6 +331,79 @@ def task_slack_context(tid: str, body: SlackContextRead):
     return operation(task_context.fetch_slack, tid, body.ref, body.cursor)
 
 
+class ContextScopeEdit(StrictBody):
+    base_revision: int = Field(ge=0, strict=True)
+    providers: list[str] = Field(default_factory=list, max_length=2)
+    source_refs: list[str] = Field(default_factory=list, max_length=50)
+
+
+class ContextPrepare(StrictBody):
+    expected_manifest_hash: str = Field(pattern=r'^[0-9a-f]{64}$')
+    scope_revision: int = Field(ge=0, strict=True)
+    resume_revision: int | None = Field(default=None, ge=1, strict=True)
+    pages: int = Field(default=8, ge=1, le=20, strict=True)
+    seconds: int = Field(default=30, ge=1, le=60, strict=True)
+
+
+@router.get('/api/todos/{tid}/context/preparation')
+def context_preparation(tid: str):
+    from . import task_gather
+    return context_read(task_gather.source_status, tid)
+
+
+@router.put('/api/todos/{tid}/context/scope')
+def context_scope(tid: str, body: ContextScopeEdit):
+    from . import task_gather
+    return operation(task_gather.update_scope, tid, body.base_revision, body.providers, body.source_refs)
+
+
+@router.post('/api/todos/{tid}/context/prepare')
+def prepare_context(tid: str, body: ContextPrepare):
+    from . import task_gather
+    return operation(task_gather.compile_context, tid, body.expected_manifest_hash, body.scope_revision,
+                     body.resume_revision, body.pages, body.seconds)
+
+
+@router.get('/api/todos/{tid}/context/search')
+def context_search(tid: str, query: str = '', cursor: str = '', limit: int = 20, kind: str = ''):
+    from . import task_gather
+    return context_read(task_gather.search, tid, query, cursor, limit, kind)
+
+
+class ProviderDiscovery(StrictBody):
+    provider: str = Field(pattern=r'^(drive|slack)$')
+    query: str = Field(default='', max_length=200)
+    cursor: str = Field(default='', max_length=2000)
+    limit: int = Field(default=20, ge=1, le=20, strict=True)
+
+
+@router.post('/api/todos/{tid}/context/provider-search')
+def provider_context_search(tid: str, body: ProviderDiscovery):
+    from . import task_gather
+    return operation(task_gather.provider_search, tid, body.provider, body.query, body.cursor, body.limit)
+
+
+@router.get('/api/todos/{tid}/context/relationships')
+def context_relationships(tid: str, focus: str, direction: str = 'both', cursor: str = '',
+                          limit: int = 40, relation: str = '', provenance: str = '', review: str = ''):
+    from . import task_gather
+    def read(con):
+        return task_gather.discovery_safe(task_gather.relationships(con, tid, focus, direction, cursor,
+                                                                    limit, relation, provenance, review))
+    return context_read(read)
+
+
+@router.get('/api/todos/{tid}/context/source')
+def pinned_source(tid: str, ref: str, package_revision: int, expected_hash: str, offset: int = 0):
+    from . import task_gather
+    def read(con):
+        state = task_gather.prepared(con, tid)
+        if not state['fresh'] or state['package']['revision'] != package_revision:
+            raise workspace.Conflict({'reason': 'preparation_changed', 'restart_required': True})
+        return task_gather.read_source(con, tid, package_revision, ref, expected_hash, offset)
+    return context_read(read)
+
+
 @router.get('/api/context-refs/search')
 def search_context_refs(q: str = '', limit: int = 20):
     from . import context_refs
@@ -424,6 +525,23 @@ def knowledge_retry(body: GraphRetry):
     return operation(knowledge.retry, body.entity_id, body.epoch, body.fingerprint)
 
 
+@router.get('/api/knowledge/relationships')
+def knowledge_relationships(focus: str = '', direction: str = 'both', query: str = '',
+                           node_type: str = '', relation: str = '', provenance: str = '',
+                           review: str = '', audience: str = 'agent', include_pending: bool = False,
+                           include_outdated: bool = False, include_rejected: bool = False,
+                           include_archived: bool = False, limit: int = 40, cursor: str = ''):
+    from . import local_graph
+    def read():
+        with db.connect(timeout=2) as con:
+            con.execute('begin')
+            return local_graph.relationships(con, focus=focus, direction=direction, query=query,
+                node_type=node_type, relation=relation, provenance=provenance, review=review,
+                audience=audience, include_pending=include_pending, include_outdated=include_outdated,
+                include_rejected=include_rejected, include_archived=include_archived, limit=limit, cursor=cursor)
+    return operation(read)
+
+
 @router.get('/api/knowledge')
 def knowledge_graph():
     from . import knowledge
@@ -473,6 +591,76 @@ def edit_meeting_document(mid: str, body: DocumentEdit):
         summarize.export_markdown(mid)
         return result
     return operation(update)
+
+
+@router.post('/api/meetings/{mid}/document/activity')
+def document_activity(mid: str, body: Completion):
+    from . import meeting_document
+    return operation(meeting_document.editor_activity, mid, body.base_revision)
+
+
+@router.get('/api/meetings/{mid}/document/history')
+def document_history(mid: str, before: int | None = None, limit: int = 30):
+    from . import meeting_document
+    return operation(meeting_document.history, mid, before, limit)
+
+
+@router.get('/api/meetings/{mid}/document/history/{revision}')
+def document_revision(mid: str, revision: int):
+    from . import meeting_document
+    return operation(meeting_document.revision, mid, revision)
+
+
+@router.get('/api/meetings/{mid}/document/candidates')
+def document_candidates(mid: str, after: int = 0, limit: int = 20):
+    from . import meeting_document
+    return operation(meeting_document.candidates, mid, after, limit)
+
+
+@router.get('/api/meetings/{mid}/document/originals')
+def document_originals(mid: str, after: str = '', limit: int = 30):
+    from . import meeting_document
+    return operation(meeting_document.sources, mid, after, limit)
+
+
+@router.get('/api/meetings/{mid}/document/originals/{key}')
+def document_original(mid: str, key: str):
+    from . import meeting_document
+    return operation(meeting_document.source, mid, key)
+
+
+def document_mutation(call, *args):
+    from . import summarize
+    result = call(*args)
+    db.reindex(args[0]); summarize.export_markdown(args[0])
+    return result
+
+
+@router.post('/api/meetings/{mid}/document/candidates/{key}/apply')
+def apply_document_candidate(mid: str, key: str, body: DocumentChoice):
+    from . import meeting_document
+    return operation(document_mutation, meeting_document.apply_candidate, mid, key, body.base_revision, body.editor_epoch)
+
+
+@router.post('/api/meetings/{mid}/document/restore')
+def restore_document(mid: str, body: DocumentRestore):
+    from . import meeting_document
+    return operation(document_mutation, meeting_document.restore, mid, body.base_revision, body.revision, body.editor_epoch)
+
+
+@router.post('/api/meetings/{mid}/document/regenerate', status_code=202)
+def regenerate_document(mid: str, body: Completion):
+    from . import meeting_document, pipeline
+    def enqueue():
+        current = meeting_document.read(mid)
+        if current['revision'] != body.base_revision:
+            raise workspace.Conflict(current)
+        meeting = db.get_meeting(mid)
+        if meeting['status'] != 'done' or not db.get_segments(mid):
+            raise ValueError('Completed transcript required')
+        pipeline.jobs.put(('document', mid))
+        return {'queued': True}
+    return operation(enqueue)
 
 
 @router.post('/api/meetings/{mid}/document/finish')
@@ -552,6 +740,16 @@ def export_page(key: str):
         page = workspace.read_page(key)
         return {"markdown": "# " + page["title"] + "\n\n" + richdoc.to_markdown(page["body"]), "id": key, "revision": page["revision"]}
     return operation(export)
+
+
+@router.get('/api/meetings/{mid}/summaries/{source}')
+def original_summary(mid: str, source: str):
+    def read():
+        result = db.get_summaries(mid).get(source)
+        if result is None:
+            raise KeyError('Summary not found')
+        return result
+    return operation(read)
 
 
 @router.put('/api/meetings/{mid}/summaries/{source}')

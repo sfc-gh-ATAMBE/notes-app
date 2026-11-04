@@ -69,6 +69,46 @@ class ExecutionTest(unittest.TestCase):
             runs.tick()
         return self.get(run)
 
+    def test_new_tools_actual_subprocess_callbacks_and_neighbor_denial(self):
+        from mn import task_gather
+        with db.connect() as con:
+            manifest = task_context.manifest(con, 'task')
+        task_gather.compile_context('task', manifest['manifest_hash'], 0)
+        with db.connect() as con:
+            current = task_plans.read(con, 'task')
+        plan = current['plan']['plan']
+        source = next(item for item in current['context']['manifest']['resources'] if item['requested_ref'] == self.ref)
+        plan['citations'] = [{'ref': self.ref, 'content_hash': source['content_hash']}]
+        saved = task_plans.save('task', current['revision'], current['snapshot_hash'], plan)
+        self.approved = task_plans.approve('task', saved['revision'], saved['snapshot_hash'], saved['plan']['revision'], saved['plan']['plan_hash'])
+        with self.enabled(), patch.object(acp, 'command', return_value=[sys.executable, str(FIXTURE), 'gather_tools']):
+            run = self.start('gather')
+            stop = threading.Event()
+            def approve():
+                while not stop.wait(0.01):
+                    value = self.get(run)
+                    for item in value['permissions']:
+                        if item['state'] == 'pending':
+                            try:
+                                runs.decide('task', run['id'], item['id'], item['operation_hash'], 'approve_once')
+                            except workspace.Conflict:
+                                pass
+            broker = threading.Thread(target=approve)
+            broker.start()
+            try:
+                runs.tick()
+            finally:
+                stop.set(); broker.join(2)
+        value = self.get(run)
+        self.assertEqual(value['state'], 'failed', 'denied neighbor callback prevents success')
+        with db.connect() as con:
+            evidence = runs.events(con, 'task', run['id'], limit=100)
+        output = json.dumps(evidence)
+        for name in ('mn_knowledge_search', 'mn_relationships', 'mn_source_read', 'mn_context_compile'):
+            self.assertIn(name + ':ok=True', output)
+        self.assertIn('neighbor_denied=True', output)
+        self.assertFalse(db.list_todos('active')[0]['done'])
+
     def test_runtime_policy_proof_required_and_expires(self):
         identity = {'binary_hash': 'synthetic', 'connection': acp.CONNECTION, 'settings_hash': 'synthetic'}
         proof = {'verified_at': time.time(), 'identity': identity, 'policy_verified': True}
@@ -115,6 +155,10 @@ class ExecutionTest(unittest.TestCase):
         def complete(method, params):
             client.on_request('mn_task_manifest', {})
             client.on_request('mn_task_resource', {'ref': 'page:synthetic', 'expected_hash': '0' * 64})
+            client.on_request('mn_knowledge_search', {'query': 'synthetic', 'limit': 1})
+            client.on_request('mn_relationships', {'focus': 'page:synthetic', 'limit': 1})
+            client.on_request('mn_source_read', {'ref': 'page:synthetic', 'expected_hash': '0' * 64})
+            client.on_request('mn_context_compile', {})
             client.on_request('mn_task_draft', {'filename': 'synthetic.txt', 'content': 'MN_SYNTHETIC_RUNTIME_42', 'operation': 'create', 'expected_hash': None})
             client.on_update({'sessionUpdate': 'agent_message_chunk', 'content': {'text': 'MN_SYNTHETIC_RUNTIME_42'}})
             return {'stopReason': 'end_turn'}
@@ -141,14 +185,14 @@ class ExecutionTest(unittest.TestCase):
         messages = ['All hooks disabled via disableAllHooks', 'Discovered 0 skill(s): (none)',
                     'AgentService initialized with dedicated agent connection: ' + acp.CONNECTION,
                     *['Registering client tool: ' + name for name in acp.TOOL_NAMES],
-                    'Sending request with 3 tools, 0 tool resources']
+                    f'Sending request with {len(acp.CLIENT_TOOLS)} tools, 0 tool resources']
         path = logs / 'coco.log'
         client = acp.Client(directory, lambda *_: None, lambda _: None)
         client.process = SimpleNamespace(pid=123)
         try:
             path.write_text('\n'.join(json.dumps({'pid': 123, 'msg': msg}) for msg in messages))
             self.assertTrue(all(client.policy_evidence().values()))
-            for extra in ('Sending request with 4 tools, 0 tool resources', 'Discovered 1 skill(s): bad'):
+            for extra in (f'Sending request with {len(acp.CLIENT_TOOLS) + 1} tools, 0 tool resources', 'Discovered 1 skill(s): bad'):
                 path.write_text('\n'.join(json.dumps({'pid': 123, 'msg': msg}) for msg in messages + [extra]))
                 self.assertFalse(all(client.policy_evidence().values()))
         finally:
@@ -526,6 +570,7 @@ class ExecutionTest(unittest.TestCase):
         with self.enabled():
             run = self.start()
         with db.connect() as con:
+            con.execute("update task_runs set state='running' where id=?", (run['id'],))
             row = con.execute('select * from task_runs where id=?', (run['id'],)).fetchone()
             response = runs.context_tool(con, row, 'mn_task_resource', {'ref': self.ref, 'expected_hash': self.source_hash})
             self.assertNotIn('synthetic-secret', response['chunk'])
@@ -607,6 +652,7 @@ class ExecutionTest(unittest.TestCase):
                 with self.assertRaises(workspace.Conflict):
                     self.start('capacity')
         with db.connect() as con:
+            con.execute("update task_runs set state='running' where id=?", (run['id'],))
             row = con.execute('select * from task_runs where id=?', (run['id'],)).fetchone()
             parts, offset = [], 0
             while True:

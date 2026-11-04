@@ -337,9 +337,26 @@ def draft_tool(con, run, args, grant, stopped=lambda: False):
 def validate_context_arguments(method, args):
     if not isinstance(args, dict) or method not in acp.CONTEXT_TOOL_NAMES:
         raise ValueError('Unsupported tool')
-    if method == 'mn_task_manifest':
+    if method in ('mn_task_manifest', 'mn_context_compile'):
         if args:
-            raise ValueError('Manifest accepts no arguments')
+            raise ValueError('Operation accepts no arguments')
+        return
+    if method in ('mn_knowledge_search', 'mn_relationships'):
+        from . import task_gather
+        allowed = ({'query', 'kind', 'cursor', 'limit'} if method == 'mn_knowledge_search' else
+                   {'focus', 'direction', 'relation', 'provenance', 'review', 'cursor', 'limit'})
+        if set(args) - allowed or (method == 'mn_relationships' and 'focus' not in args):
+            raise ValueError('Invalid discovery arguments')
+        for key, value in args.items():
+            if key == 'limit':
+                if type(value) is not int or not 1 <= value <= 100:
+                    raise ValueError('Invalid discovery limit')
+            else:
+                task_gather.bounded_text(value, 2000 if key == 'cursor' else 500 if key == 'focus' else 200)
+        if method == 'mn_relationships':
+            context_refs.parse(args['focus'])
+            if args.get('direction', 'both') not in ('both', 'incoming', 'outgoing'):
+                raise ValueError('Invalid direction')
         return
     if set(args) - {'ref', 'offset', 'expected_hash'} or not {'ref', 'expected_hash'} <= set(args):
         raise ValueError('Invalid resource arguments')
@@ -354,14 +371,26 @@ def validate_context_arguments(method, args):
 def context_tool(con, run, method, args):
     """Server-owned task identity and approved manifest; no arbitrary read expansion."""
     validate_context_arguments(method, args)
+    if 'state' in run.keys() and run['state'] != 'running':
+        raise ValueError('Run not active')
     contract = json.loads(run['contract_json'])
     current = task_plans.read(con, run['todo_id'])
     if not current['ready'] or current['approval_id'] != run['approval_id'] or current['snapshot_hash'] != contract['snapshot_hash']:
         raise ValueError('Run approval changed; renewed review required')
+    from . import task_gather
+    if method == 'mn_knowledge_search':
+        return acp.filtered(task_gather.search(con, run['todo_id'], pinned=contract['snapshot'], **args))
+    if method == 'mn_relationships':
+        return acp.filtered(task_gather.relationships(con, run['todo_id'], pinned=contract['snapshot'], **args))
+    if method == 'mn_context_compile':
+        package = contract['snapshot'].get('context_package')
+        if not package:
+            raise ValueError('Prepare/pin context before planning; no dynamic extension')
+        return acp.filtered(package)
     if method == 'mn_task_manifest':
-        if args:
-            raise ValueError('Manifest accepts no arguments')
         return acp.filtered(contract['snapshot']['manifest'])
+    if method == 'mn_source_read' and not contract['snapshot'].get('context_package'):
+        raise ValueError('Prepare selected source before planning; refresh and reapprove')
     if set(args) - {'ref', 'offset', 'expected_hash'} or not {'ref', 'expected_hash'} <= set(args):
         raise ValueError('Invalid resource arguments')
     ref, offset = args['ref'], args.get('offset', 0)
@@ -373,6 +402,9 @@ def context_tool(con, run, method, args):
     pinned = next((item for item in contract['snapshot']['manifest']['resources'] if item['requested_ref'] == ref), None)
     if not pinned or pinned['content_hash'] != args['expected_hash']:
         raise ValueError('Outside approved task context or hash mismatch')
+    if contract['snapshot'].get('context_package'):
+        return task_gather.read_source(con, run['todo_id'], contract['snapshot']['context_package']['revision'],
+                                       ref, args['expected_hash'], offset)
     value = task_context.resource(con, ref)
     if value['resource']['content_hash'] != pinned['content_hash']:
         raise ValueError('Approved context changed; renewed review required')
@@ -557,9 +589,12 @@ def tick():
                 event(con, run_id, 'prompt_dispatch_boundary', {'session_id': client.session_id, 'prompt_turns': 1,
                                                               'delivery': 'not yet known; no replay'})
             runtime['dispatch_boundary_committed'] = True
-        prompt = ('Execute the approved plan using only mn_task_manifest, mn_task_resource and mn_task_draft. '
+        prompt = ('Execute the approved plan using only mn_task_manifest, mn_task_resource, mn_knowledge_search, mn_relationships, mn_source_read, mn_context_compile and mn_task_draft. '
                   'The earlier synthetic verification is finished. These callbacks now perform real task reads and '
                   'actual approved local file writes, NOT simulated writes. Do not reuse synthetic probe content. '
+                  'Discovery does not authorize neighboring bodies. Source reads and compilation use only the approved pinned package. '
+                  'No dynamic scope extension is available: missing/new external sources require explicit pre-plan refresh and reapproval. '
+                  'Do not present selected sections or budget-limited sources as complete. '
                   'Read full pinned resources using their typed refs, expected hashes and next_offset chunks. '
                   'Deliver actual local draft files with mn_task_draft (safe single filename .md/.txt/.json/.csv, '
                   'at most 8000 UTF-8 bytes each; create with expected_hash null, update with the last returned hash). '

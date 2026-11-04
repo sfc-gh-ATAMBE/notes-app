@@ -6,6 +6,7 @@ parameters (qmark style), so it does not appear in query text / query history.
 import json
 import re
 import threading
+import time
 from datetime import datetime, timedelta, timezone
 
 import snowflake.connector
@@ -168,48 +169,64 @@ def _hms(s):
         return None
 
 
-def find_zoom_transcript(start_ts: float, end_ts: float | None, title: str, my_names):
-    """Find the Zoom recording overlapping this meeting. Returns (zoom_meeting_id, segments) or None.
+def find_zoom_transcript(start_ts: float, end_ts: float | None, title: str, my_names,
+                         *, meeting_id=None, recording_start=None):
+    """Read only a pinned meeting ID and unambiguous recording occurrence.
 
-    Candidates are recordings starting within the meeting window. A candidate wins if
-    I appear as a speaker; otherwise the topic must match the calendar title.
+    Title/attendees/name matches are deliberately not selection evidence. Keep the
+    existing arguments for callers, but never rank recordings by them. No SSO here.
     """
+    from . import postmeeting
+    if not isinstance(meeting_id, str) or not re.fullmatch(r'[A-Za-z0-9+/=_-]{1,200}', meeting_id):
+        raise postmeeting.ImportUnavailable('exact_meeting_id_required')
+    if end_ts is None or end_ts <= start_ts:
+        raise postmeeting.ImportUnavailable('completed_meeting_interval_required')
     cfg = config.load()
+    with _lock:
+        conn = _conns.get(cfg['zoom_role'])
+        if conn is None or conn.is_closed():
+            raise SessionRequired('Zoom transcript reader needs an already authorized existing session.')
+    deadline = time.monotonic() + 60
+    def read(sql, params):
+        remaining = int(deadline - time.monotonic())
+        if remaining < 1:
+            raise postmeeting.ImportUnavailable('provider_read_deadline_exceeded')
+        return _query_existing(conn, sql, params, timeout=min(15, remaining))
     start = datetime.fromtimestamp(start_ts, timezone.utc).replace(tzinfo=None)
-    end = datetime.fromtimestamp(end_ts or start_ts + 3600, timezone.utc).replace(tzinfo=None)
-    lo, hi = start - timedelta(minutes=20), end
-    full_name = max(my_names, key=len)
-    rows = _query(cfg["zoom_role"], """
-        with cand as (
-          select meeting_id, recording_start_ts, any_value(meeting_topic) topic,
-                 count_if(startswith(transcript, ?)) my_lines, max(snapshot_at) snap
-          from ZOOM_DB.ZOOM.TRANSCRIPT_VW
-          where recording_start_ts between ? and ?
-          group by 1, 2
-        )
-        select meeting_id, recording_start_ts, topic, my_lines, snap from cand
-        where my_lines > 0 or lower(topic) = lower(?) or contains(lower(topic), lower(?))
-        order by my_lines desc, abs(datediff('second', recording_start_ts, ?)) limit 1
-    """, (full_name + ":", lo, hi, title, title[:40], start))
-    if not rows:
-        return None
-    zid, rec_start, _topic, _mine, snap = rows[0]
-    lines = _query(cfg["zoom_role"], """
-        select transcript_start_time, transcript_end_time, transcript
+    end = datetime.fromtimestamp(end_ts, timezone.utc).replace(tzinfo=None)
+    # A bounded candidate inventory is not a title search. Prefer an already pinned
+    # occurrence; otherwise inspect all candidate clocks and reject multiple overlaps.
+    rows = read("""
+        select meeting_id, recording_start_ts, max(snapshot_at)
         from ZOOM_DB.ZOOM.TRANSCRIPT_VW
-        where meeting_id = ? and recording_start_ts = ? and snapshot_at = ?
-        order by transcript_start_time
-    """, (zid, rec_start, snap))
-    # Offset Zoom times so they line up with my local recording clock.
-    shift = (rec_start - start).total_seconds()
-    segs = []
-    for st, en, txt in lines:
-        m = _LINE.match(txt or "")
-        speaker, text = (m.group(1).strip(), m.group(2).strip()) if m else ("Unknown", (txt or "").strip())
-        s0 = _hms(st) or 0.0
-        e0 = _hms(en) or s0
-        segs.append({"start": s0 + shift, "end": max(e0, s0) + shift, "speaker": speaker, "text": text})
-    return zid, segs
+        where meeting_id = ? and recording_start_ts between ? and ?
+        group by 1, 2 order by recording_start_ts limit 21
+    """, (meeting_id, start - timedelta(hours=12), end))
+    if len(rows) > 20:
+        raise postmeeting.ImportUnavailable('occurrence_inventory_budget_limited')
+    matches = []
+    for zid, rec_start, snap in rows:
+        if str(zid) != meeting_id:
+            raise postmeeting.ImportUnavailable('meeting_identity_mismatch')
+        if recording_start is not None and postmeeting.epoch(rec_start) != postmeeting.epoch(recording_start):
+            continue
+        lines = read("""
+            select transcript_start_time, transcript_end_time, transcript
+            from ZOOM_DB.ZOOM.TRANSCRIPT_VW
+            where meeting_id = ? and recording_start_ts = ? and snapshot_at = ?
+            order by transcript_start_time, transcript_end_time limit 20001
+        """, (zid, rec_start, snap))
+        try:
+            segments = postmeeting.zoom_segments(lines, recording_start=rec_start,
+                local_start=start_ts, local_end=end_ts, occurrence=meeting_id, snapshot=snap)
+        except postmeeting.ImportUnavailable as exc:
+            if str(exc) == 'no_transcript_overlap':
+                continue
+            raise
+        matches.append((str(zid), segments))
+        if len(matches) > 1:
+            raise postmeeting.ImportUnavailable('ambiguous_recording_occurrence')
+    return matches[0] if matches else None
 
 
 def find_zoom_summary(zoom_meeting_id: str, start_ts: float):

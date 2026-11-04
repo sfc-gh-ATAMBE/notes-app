@@ -54,8 +54,10 @@ try {
   editor.view.dom.dispatchEvent(paste);
   assert.ok(paste.defaultPrevented);
   assert.equal(new Set(paragraphs().map(node => node.attrs.blockId)).size, paragraphs().length);
-  assert.equal(editor.getText().includes('Forged'), false);
-  assert.match(editor.getText(), /Pasted one/);
+  assert.equal(editor.getText().includes('Forged'), true, 'safe HTML text is retained');
+  assert.equal(editor.getText().includes('Pasted one'), false, 'structured HTML takes precedence');
+  assert.equal(paragraphs().filter(node => node.attrs.blockId === first.blockId).length, 1, 'copied block identity is stripped');
+  assert.equal(paragraphs().at(-1).attrs.timing.authoredAt, 200);
   // Composition-tagged transactions exercise the same first-insertion path without synthetic spoken timing.
   now = 220000; editor.commands.setTextSelection(editor.state.doc.content.size - 1); editor.commands.splitBlock();
   editor.view.dispatch(editor.state.tr.insertText('日本語').setMeta('composition', 1));
@@ -82,5 +84,30 @@ try {
   assert.equal(element.querySelectorAll('.rt-bar svg').length, 11);
   assert.ok(element.querySelector('select[aria-label="Block format"]'));
   assert.ok([...element.querySelectorAll('.rt-bar button')].every(button => button.getAttribute('aria-label') && button.title));
-  console.log('PASS first insertion, whitespace, delayed Enter, joins/provenance, undo/redo, plain paste, composition transactions, post-meeting timing, multi-draft recovery and icon toolbar');
+  assert.ok(window.MNEditor.internalRef('#/ref/document:m:' + first.blockId + ':r2'));
+  const generatedBody = { type: 'doc', content: [{ type: 'paragraph', attrs: {
+    blockId: window.crypto.randomUUID(), timing: { kind: 'generated', authoredAt: 300, sourceRefs: ['transcript:m:local'] } },
+    content: [{ type: 'text', text: 'Generated fixture' }] }] };
+  editor.commands.setContent(generatedBody, { emitUpdate: false });
+  editor.commands.setTextSelection(6); editor.commands.splitBlock();
+  assert.ok(paragraphs().every(node => node.attrs.timing?.kind === 'generated'), 'splitting generated prose never makes it original');
+  editor.commands.setTextSelection(2);
+  editor.commands.insertContent('User correction ');
+  assert.equal(paragraphs()[0].attrs.timing.kind, 'generated', 'user correction does not relabel generated text as original');
+  controller.session.edit({ body: editor.getJSON() });
+  assert.equal(controller.session.dirty, true);
+  const generation = controller.session.generation;
+  // An async reviewed apply must not replace intervening editor generations.
+  const reviewed = structuredClone(generatedBody);
+  editor.commands.insertContent('New draft ');
+  assert.notEqual(controller.session.generation, generation);
+  assert.match(editor.getText(), /New draft/);
+  assert.equal(reviewed.content[0].content[0].text, 'Generated fixture');
+  const authoredBody = structuredClone(generatedBody);
+  authoredBody.content[0].attrs = { blockId: window.crypto.randomUUID(), timing: { kind: 'authored', authoredAt: 100 } };
+  editor.commands.setContent({ type: 'doc', content: [authoredBody.content[0], generatedBody.content[0]] }, { emitUpdate: false });
+  editor.commands.setTextSelection(editor.state.doc.child(0).nodeSize + 1);
+  assert.equal(editor.commands.joinBackward(), true);
+  assert.equal(paragraphs()[0].attrs.timing.kind, 'generated', 'joining into an authored block cannot launder generated prose');
+  console.log('PASS first insertion, whitespace, delayed Enter, joins/provenance, undo/redo, plain paste, composition transactions, post-meeting timing, multi-draft recovery, generated provenance and revision refs');
 } finally { controller.destroy(); window.close(); }

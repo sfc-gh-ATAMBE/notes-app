@@ -26,8 +26,11 @@ window.eval(fs.readFileSync(path.join(__dirname, '../mn/static/knowledge.js'), '
 (async () => {
   await window.knowledgeGraph();
   assert.equal(window.document.querySelectorAll('#graphClaims tr').length, 2);
+  assert.equal(doc.querySelectorAll('#graphVisual svg').length, 1);
   assert.equal(window.document.querySelectorAll('#graphVisual svg line').length, 4);
   assert.equal(doc.querySelectorAll('#graphVisual svg circle').length, 6);
+  const legacyVisual = doc.getElementById('graphVisual'); legacyVisual.classList.add('graph-visual');
+  window.renderKnowledge();
   const edge = doc.querySelector('#graphVisual svg line');
   assert.equal(window.getComputedStyle(edge).stroke, '#58677a', 'relationship edges use legible ink, not the faint card-border token');
   for (const selector of ['.graph-visual', '.graph-table-wrap']) {
@@ -47,6 +50,7 @@ window.eval(fs.readFileSync(path.join(__dirname, '../mn/static/knowledge.js'), '
   assert.equal(window.document.querySelectorAll('a[href^="javascript:"]').length, 0);
   assert.match(window.document.getElementById('graphHealth').textContent, /existing Snowflake sign-in/);
   assert.match(window.document.getElementById('graphParticipants').textContent, /invited/);
+  assert.equal(window.document.querySelectorAll('#graphClaims tr').length, 2);
   const query = window.document.getElementById('graphSearch'); query.value = 'Historical'; query.dispatchEvent(new window.Event('input'));
   assert.equal(window.document.querySelectorAll('#graphClaims tr').length, 1);
   assert.match(window.document.getElementById('graphClaims').textContent, /Outdated evidence/);

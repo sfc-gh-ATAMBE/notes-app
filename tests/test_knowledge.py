@@ -477,13 +477,15 @@ class KnowledgeTest(unittest.TestCase):
         self.assertEqual(knowledge.snapshot()['claims'], [])
         self.assertEqual(knowledge.status()['jobs'][0]['state'], 'pending')
 
-    def test_finished_meeting_guard_blocks_summary_when_document_unfinished(self):
+    def test_completed_summary_remains_eligible_with_unfinished_authored_edit(self):
         mid = db.create_meeting('Synthetic'); db.update_meeting(mid, status='done')
         db.save_summary(mid, 'local', 'Mira will review the pilot.', 'mock')
         document = db.get_meeting_document(mid)
         overview.finish('document', mid, document['revision'])
         meeting_document.update(mid, document['revision'], richdoc.from_markdown('Unfinished edit'))
-        self.assertIsNone(self.context('meeting:' + mid))
+        context = self.context('meeting:' + mid)
+        self.assertEqual([source['text'] for source in context['sources']], ['Mira will review the pilot.'])
+        self.assertNotIn('Unfinished edit', json.dumps(context))
 
     def test_metadata_status_health_retry_and_local_guards(self):
         self.page()

@@ -70,6 +70,7 @@ win.fetch = async (url, options = {}) => {
     if (holdDetail) { holdDetail = false; await new Promise(resolve => { releaseDetail = resolve; }); }
     return response({ task: items[0], attached_context: attachments, origin: [origin], backlinks: [{ source: resource }], evidence: { quote: '<script>evidence</script>' } });
   }
+  if (url === '/api/todos/one/context/preparation') return response({ scope: { revision: 0, providers: [], source_refs: [] }, package: null, fresh: false });
   if (url === '/api/todos/one/context') {
     if (method === 'PUT') {
       assert.deepEqual(Object.keys(body).sort(), ['attachments', 'base_revision']);
@@ -136,6 +137,17 @@ const count = url => calls.filter(call => call.url === url && call.method === 'P
 (async () => {
   await flush(); assert.equal(doc.querySelector('.task-open').getAttribute('href'), '#/task/one');
   await navigate('#/task/one');
+  assert.ok(doc.querySelector('#contextScope'));
+  assert.deepEqual([...doc.querySelectorAll('.task-stages a')].map(link => link.textContent), ['1 Prepare', '2 Review', '3 Run', '4 Results']);
+  assert.equal(doc.querySelector('#planAdvanced').open, false);
+  assert.equal(doc.querySelector('#runDiagnostics').open, false);
+  assert.match(doc.querySelector('#taskNextState').textContent, /prepare context/);
+  assert.ok(doc.querySelector('#taskNext'));
+  assert.equal(doc.querySelector('#contextPreparationStatus').closest('details'), null, 'compact coverage remains visible');
+  assert.match(doc.querySelector('#contextScope').textContent, /Discovery does not grant neighbor bodies/);
+  assert.equal(doc.querySelector('#contextDrive').checked, false);
+  assert.equal(doc.querySelector('#contextResume').disabled, true);
+  assert.equal(calls.filter(call => call.url.endsWith('/context/prepare')).length, 0, 'opening task never starts external reads');
   assert.equal(doc.querySelector('#taskExecute').disabled, true); assert.equal(doc.querySelector('#executionReason').textContent, reason);
   assert.equal(computed('#taskExecute').cursor, 'not-allowed');
   assert.equal(computed('#taskExecute').backgroundColor, 'rgb(237, 241, 246)');
@@ -187,6 +199,12 @@ const count = url => calls.filter(call => call.url === url && call.method === 'P
   await navigate('#/tasks'); await navigate('#/task/one'); assert.equal(doc.querySelector('#taskPlan').value, '{invalid');
   input('#taskPlan', JSON.stringify(validPlan)); await click('#planSave'); assert.equal(plan.state, 'draft');
   assert.equal(win.localStorage.getItem('rich-draft:task-plan:one'), null);
+  assert.match(doc.querySelector('#taskPlanReview').textContent, /Read context.*Steps.*Read.*Expected outputs.*Summary/s);
+  const mountedPlan = doc.querySelector('#taskPlan'), mountedDescription = doc.querySelector('#taskDescription');
+  doc.querySelector('#planAdvanced').open = true;
+  await click('#contextRefresh');
+  assert.equal(doc.querySelector('#taskPlan'), mountedPlan); assert.equal(doc.querySelector('#taskDescription'), mountedDescription);
+  assert.equal(doc.querySelector('#planAdvanced').open, true, 'polling does not reset disclosure');
   // 409 does not wipe text/undo or submit again without explicit rebase/save.
   planConflict = true; const changed = { ...validPlan, goal: 'Retained edit' }; input('#taskPlan', JSON.stringify(changed)); await click('#planSave');
   assert.equal(doc.querySelector('#planConflict').hidden, false); assert.equal(doc.querySelector('#taskPlan').value, JSON.stringify(changed));
@@ -264,6 +282,9 @@ const count = url => calls.filter(call => call.url === url && call.method === 'P
   await navigate('#/tasks'); await navigate('#/task/one');
   assert.equal(doc.querySelector('#runDeliverables a').getAttribute('href'), '/api/todos/one/runs/run-one/outputs/output-one');
   assert.equal(doc.querySelector('#runDeliverables a').download, 'synthetic.md');
+  assert.match(doc.querySelector('#resultSummary').textContent, /1 saved output receipt/);
+  assert.match(doc.querySelector('#runDeliverables details pre').textContent, /content_hash/);
+  assert.equal(doc.querySelector('#runDiagnostics').open, false);
   await click('#runDeliverables button'); assert.match(doc.querySelector('#draftRead').textContent, /<script>draft/);
   assert.equal(doc.querySelector('#draftRead script'), null);
   assert.equal(doc.querySelector('#runAllowLogin').checked, false, 'navigation/restoration never retain consent');

@@ -19,7 +19,7 @@ from pathlib import Path
 
 import numpy as np
 
-from . import config, db, transcribe
+from . import config, db, transcribe, speakers
 
 log = logging.getLogger("mn")
 
@@ -180,11 +180,12 @@ class LiveSession:
         self.version += 1
 
     def _commit(self, t: TrackState, segs):
+        segs = [speakers.local(segment, t.name) for segment in segs]
         for s in segs:
             s["start"] += self.base
             s["end"] += self.base
         if t.name == "mic":  # drop speaker bleed already heard on the system track
-            others = [s for s in db.get_segments(self.mid, "live") if s["speaker"] == "Others"]
+            others = [s for s in db.get_segments(self.mid, "live") if speakers.channel(s) == 'system']
             others = [{"start": o["start_s"], "end": o["end_s"], "text": o["text"]} for o in others[-40:]]
             segs = transcribe._drop_echo(segs, others)
         db.append_segments(self.mid, "live", transcribe.mark_mentions(segs, self.names))
@@ -193,7 +194,7 @@ class LiveSession:
         out = []
         for t in self.tracks:
             for s in t.provisional:
-                out.append({**s, "start": s["start"] + self.base, "end": s["end"] + self.base})
+                out.append({**speakers.local(s, t.name), "start": s["start"] + self.base, "end": s["end"] + self.base})
         return sorted(out, key=lambda s: s["start"])
 
 
@@ -251,5 +252,5 @@ def leftovers(sdir: Path, rec_started_at: float, cfg):
         for segment in tail:
             segment["start"] += base
             segment["end"] += base
-            segs.append(segment)
+            segs.append(speakers.local(segment, name))
     return segs, covered

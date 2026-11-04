@@ -52,7 +52,7 @@ def mcp_url(server):
 
 def _load_tokens(server):
     r = subprocess.run(["security", "find-generic-password", "-s", SERVERS[server][1], "-a", "default", "-w"],
-                       capture_output=True, text=True)
+                       capture_output=True, text=True, timeout=5)
     if r.returncode != 0:
         return None
     try:
@@ -64,15 +64,23 @@ def _load_tokens(server):
 def _save_tokens(server, tok):
     # -U updates in place. The secret is passed as an argument, visible only to this user's processes.
     subprocess.run(["security", "add-generic-password", "-U", "-s", SERVERS[server][1], "-a", "default",
-                    "-w", json.dumps(tok)], check=True, capture_output=True)
+                    "-w", json.dumps(tok)], check=True, capture_output=True, timeout=5)
 
 
-def _post(url, data, headers=None, form=False, timeout=60):
+def _post(url, data, headers=None, form=False, timeout=60, max_bytes=None):
     body = urllib.parse.urlencode(data).encode() if form else json.dumps(data).encode()
     h = {"Content-Type": "application/x-www-form-urlencoded" if form else "application/json"}
     h.update(headers or {})
-    with urllib.request.urlopen(urllib.request.Request(url, body, h), timeout=timeout) as r:
-        return r.headers, r.read().decode()
+    class NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, request, response, code, message, headers, new_url):
+            raise ValueError('Nova redirects denied')
+    opener = urllib.request.build_opener(NoRedirect()) if max_bytes is not None else None
+    opened = opener.open if opener is not None else urllib.request.urlopen
+    with opened(urllib.request.Request(url, body, h), timeout=timeout) as r:
+        body = r.read(max_bytes + 1) if max_bytes is not None else r.read()
+        if max_bytes is not None and len(body) > max_bytes:
+            raise ValueError('Nova response exceeds byte limit')
+        return r.headers, body.decode()
 
 
 def _store(server, tok, client_id, old=None):
@@ -176,7 +184,7 @@ def login(server, open_browser=True, wait=300):
         _store(server, json.loads(tok), client_id)
 
 
-def access_token(server):
+def access_token(server, *, timeout=60):
     tok = _load_tokens(server)
     if not tok:
         raise LoginRequired(f"run: mn connect {server}")
@@ -186,7 +194,7 @@ def access_token(server):
         raise LoginRequired(f"no refresh token; run: mn connect {server}")
     try:
         _, r = _post(OAUTH + "/token", {"grant_type": "refresh_token", "refresh_token": tok["refresh_token"],
-                                        "client_id": tok["client_id"], "resource": mcp_url(server)}, form=True)
+                                        "client_id": tok["client_id"], "resource": mcp_url(server)}, form=True, timeout=timeout)
     except urllib.error.HTTPError as e:
         if e.code in (400, 401):
             raise LoginRequired(f"{server} sign-in expired; run: mn connect {server}") from e
@@ -212,15 +220,21 @@ def unwrap(v):
 class Session:
     """One MCP session to a Nova server."""
 
-    def __init__(self, server):
+    def __init__(self, server, *, timeout=60, max_bytes=None, deadline=None):
+        self.timeout, self.max_bytes, self.deadline = timeout, max_bytes, deadline
         self.server, self.url = server, mcp_url(server)
-        self.token, self.sid, self.n = access_token(server), None, 0
+        self.token, self.sid, self.n = access_token(server, timeout=timeout), None, 0
         self.rpc("initialize", {"protocolVersion": "2025-03-26", "capabilities": {},
                                 "clientInfo": {"name": "meeting-notes", "version": "1"}})
         self.rpc("notifications/initialized", {}, notify=True)
         self._tools = None
 
     def rpc(self, method, params, notify=False, timeout=60):
+        if self.deadline is not None:
+            remaining = self.deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError('Nova deadline exceeded')
+            timeout = min(timeout, remaining)
         h = {"Authorization": "Bearer " + self.token, "Accept": "application/json, text/event-stream"}
         if self.sid:
             h["Mcp-Session-Id"] = self.sid
@@ -228,7 +242,7 @@ class Session:
         if not notify:
             self.n += 1
             body["id"] = self.n
-        hdrs, txt = _post(self.url, body, h, timeout=timeout)
+        hdrs, txt = _post(self.url, body, h, timeout=min(timeout, self.timeout), max_bytes=self.max_bytes)
         self.sid = hdrs.get("Mcp-Session-Id") or self.sid
         if txt.lstrip().startswith(("event:", "data:")):
             txt = "\n".join(line[5:] for line in txt.splitlines() if line.startswith("data:"))
@@ -239,7 +253,20 @@ class Session:
 
     def tools(self):
         if self._tools is None:
-            self._tools = {t["name"]: t for t in self.rpc("tools/list", {}).get("tools", [])}
+            self._tools = {}
+            cursor = None
+            for _ in range(5):
+                result = self.rpc('tools/list', {'cursor': cursor} if cursor else {})
+                self._tools.update({tool['name']: tool for tool in result.get('tools', [])})
+                next_cursor = result.get('nextCursor')
+                if not next_cursor:
+                    break
+                if next_cursor == cursor:
+                    raise ValueError('Repeated Nova tools cursor')
+                cursor = next_cursor
+            else:
+                self._tools = None
+                raise ValueError('Nova tool schema pagination limit exceeded')
         return self._tools
 
     def read_only(self, name):

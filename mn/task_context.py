@@ -1,7 +1,7 @@
 """Task-scoped context reads and independently revisioned authored attachments.
 
-Connection-taking readers share one SQLite snapshot, never materialize notes or
-fetch connectors. HTTP is the read interface; no ACP extension is assumed.
+Connection-taking readers share one SQLite snapshot. External preparation and
+ACP pinned-body reads are implemented in task_gather/task_sources.
 """
 import json
 import time
@@ -87,7 +87,7 @@ def detail(con, tid):
             'evidence': row['evidence'], 'trust': 'untrusted context; not execution authorization'}
 
 
-def resource(con, ref):
+def resource(con, ref, *, max_bytes=None):
     """Full current authority including metadata/timing; never overview projections."""
     import copy
     metadata = refs.resolve(con, ref)
@@ -95,6 +95,15 @@ def resource(con, ref):
     content = None
     text = ''
     forward = []
+    if max_bytes is not None:
+        checks = {'page': ('note_pages', 'id', 'body_json'), 'document': ('meeting_documents', 'meeting_id', 'body_json'),
+                  'note': ('meeting_documents', 'meeting_id', 'body_json'), 'summary': ('summaries', 'meeting_id', 'markdown'),
+                  'todo': ('todos', 'id', 'body')}
+        if kind in checks:
+            table, column, field = checks[kind]
+            row = con.execute(f'select max(length({field})) from {table} where {column}=?', (key,)).fetchone()
+            if row and (row[0] or 0) > max_bytes:
+                raise ValueError('Local source exceeds bounded context size; select blocks')
     if metadata['availability'] != 'missing':
         if kind in ('resource', 'client', 'concept'):
             content = metadata['metadata']
@@ -118,7 +127,10 @@ def resource(con, ref):
             row = con.execute('select * from meeting_documents where meeting_id=?', (key,)).fetchone()
             content = dict(row)
             body = json.loads(content.pop('body_json'))
-            if kind == 'note' or component:
+            if metadata.get('historical'):
+                body = metadata['historical_body']
+                content['revision'] = metadata['historical_revision']
+            elif kind == 'note' or component:
                 identities = set(metadata.get('canonical_refs', [metadata['ref']]))
                 def select(node):
                     if 'document:' + key + ':' + node.get('attrs', {}).get('blockId', '') in identities:
@@ -141,9 +153,14 @@ def resource(con, ref):
             text = content['markdown']
             forward = [target for _, target, _ in refs.links(richdoc.from_markdown(text))]
         elif kind == 'transcript':
+            if max_bytes is not None:
+                largest = con.execute('select max(length(text)) as largest,sum(length(text)) as total from segments where meeting_id=? and source=?', (key, component[0])).fetchone()
+                if (largest['total'] or 0) > max_bytes:
+                    raise ValueError('Local transcript exceeds bounded source size')
             content = {'meeting_id': key, 'source': component[0], 'segments': [dict(row) for row in con.execute(
                 'select * from segments where meeting_id=? and source=? order by idx', (key, component[0]))]}
-            text = '\n'.join(f"[{row['start_s']} - {row['end_s']}] {row['speaker']}: {row['text']}" for row in content['segments'])
+            from . import speakers
+            text = speakers.guidance() + '\n' + '\n'.join(f"[{row['start_s']} - {row['end_s']}] {speakers.label(row)}: {row['text']}" for row in content['segments'])
         elif kind == 'todo':
             item = detail(con, key)
             # Exclude transport/list timestamps and revision state from content.
@@ -169,6 +186,8 @@ def resource(con, ref):
                             else 'current local entity metadata' if kind in ('person', 'workstream', 'client', 'concept')
                             else 'retained evidence only; not a complete Slack thread' if kind == 'slack'
                             else 'complete current local resource' if content is not None else 'unavailable')
+    if kind == 'document' and metadata.get('historical') and content is not None:
+        metadata['coverage'] = 'complete immutable historical block; not current editor text'
     metadata['source_links'] = [metadata['href']] + ([metadata['navigation_url']] if metadata.get('navigation_url') else [])
     # Bind all serialized metadata too: archive/revision changes between chunk
     # reads must not allow a mixed snapshot even when the body is unchanged.
@@ -178,6 +197,8 @@ def resource(con, ref):
     forward = list(dict.fromkeys(forward))
     serialized = json.dumps({'resource': metadata, 'content': content, 'text': text,
                              'outgoing_edges': graph_edges, 'forward_truncated': graph_truncated}, ensure_ascii=False, sort_keys=True)
+    if max_bytes is not None and len(serialized.encode('utf-8')) > max_bytes:
+        raise ValueError('Local serialized source exceeds bounded context size; select blocks')
     return {'resource': metadata, 'content': content, 'text': text, 'serialized': serialized,
             'forward_refs': forward, 'forward_edges': graph_edges, 'forward_truncated': graph_truncated}
 

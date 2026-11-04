@@ -237,9 +237,7 @@ def context(con, entity_id):
         participant_ids.update(row[0] for row in con.execute('select person_id from knowledge_participants where source_id=?', ('calendar:' + (entity['cal_uid'] or ''),)))
         document = con.execute('select * from meeting_documents where meeting_id=?', (key,)).fetchone()
         finished = con.execute('select * from overview_sources where id=?', ('document:' + key,)).fetchone()
-        if document and (not finished or finished['revision'] != document['revision']):
-            return None
-        if document and finished:
+        if document and finished and finished['revision'] == document['revision']:
             from . import meeting_document
             for block in meeting_document.blocks(json.loads(document['body_json'])):
                 text = richdoc.to_markdown({'type': 'doc', 'content': [block]}, plain=True).strip()
@@ -247,11 +245,26 @@ def context(con, entity_id):
                 if text and block_id:
                     sources.append({'id': 'document:' + key + ':' + block_id, 'text': text,
                                     'date': _date(finished['date']), 'url': url + '?block=' + block_id})
+        else:
+            # A completed generated revision is immutable evidence even while the
+            # editor has unpublished authored changes. Never infer from those edits.
+            generated = con.execute("select * from meeting_document_revisions where meeting_id=? and kind='generated' order by revision desc limit 1", (key,)).fetchone()
+            if generated:
+                from . import meeting_document
+                for block in meeting_document.blocks(json.loads(generated['body_json'])):
+                    text = richdoc.to_markdown({'type': 'doc', 'content': [block]}, plain=True).strip()
+                    block_id = block.get('attrs', {}).get('blockId')
+                    if text and block_id:
+                        sources.append({'id': 'document:' + key + ':' + block_id + ':r' + str(generated['revision']),
+                                        'text': text, 'revision': generated['revision'], 'provenance': 'completed_generated_snapshot',
+                                        'date': _date(generated['created_at']), 'url': url + '?block=' + block_id})
         for task in con.execute("select * from todos where meeting_id=? and status!='dismissed' order by updated_at desc", (key,)):
             sources.append({'id': 'todo:' + task['id'], 'text': todo_evidence.inference_text(task),
                             **todo_evidence.context(task),
                             'date': _date(task['updated_at']), 'url': safe_url(task['source_url']) or '#/tasks'})
         for summary in con.execute('select * from summaries where meeting_id=? order by source', (key,)):
+            if any(item.get('provenance') == 'completed_generated_snapshot' for item in sources):
+                break
             sources.append({'id': 'summary:' + key + ':' + summary['source'], 'text': summary['markdown'],
                             'date': _date(summary['updated_at'] or summary['created_at']), 'url': url})
     elif kind == 'page':
@@ -870,25 +883,30 @@ def review(table, key, revision, decision, fields=None):
 def snapshot():
     with db.connect(timeout=2) as con:
         con.execute('begin')
-        fingerprints = {}
-        def outdated(row):
-            key = row['entity_id']
-            if key not in fingerprints:
-                try:
-                    data = context(con, key)
-                    fingerprints[key] = data['fingerprint'] if data else None
-                except (KeyError, ValueError, TypeError, OverflowError):
-                    fingerprints[key] = None
-            return fingerprints[key] != row['fingerprint']
-        claims = [{**dict(row), 'outdated': outdated(row)} for row in con.execute('select * from knowledge_claims order by source_date desc,id')]
-        assignments = [{**dict(row), 'outdated': outdated(row)} for row in con.execute('select * from knowledge_assignments order by source_date desc,id')]
-        from . import local_graph
-        composite = local_graph.compose(con, claims, assignments)
-        return {**composite, 'people': people(con), 'claims': claims, 'assignments': assignments,
-                'participants': [dict(row) for row in con.execute('select * from knowledge_participants')],
-                'workstreams': [dict(row) for row in con.execute('select id,name,parent_id from workstreams')],
-                'jobs': [dict(row) for row in con.execute('select * from knowledge_jobs')],
-                'signed_in': snow.has_session()}
+        return snapshot_from(con)
+
+
+def snapshot_from(con):
+    """Compose current graph and evidence freshness in the caller's read snapshot."""
+    fingerprints = {}
+    def outdated(row):
+        key = row['entity_id']
+        if key not in fingerprints:
+            try:
+                data = context(con, key)
+                fingerprints[key] = data['fingerprint'] if data else None
+            except (KeyError, ValueError, TypeError, OverflowError):
+                fingerprints[key] = None
+        return fingerprints[key] != row['fingerprint']
+    claims = [{**dict(row), 'outdated': outdated(row)} for row in con.execute('select * from knowledge_claims order by source_date desc,id')]
+    assignments = [{**dict(row), 'outdated': outdated(row)} for row in con.execute('select * from knowledge_assignments order by source_date desc,id')]
+    from . import local_graph
+    composite = local_graph.compose(con, claims, assignments)
+    return {**composite, 'people': people(con), 'claims': claims, 'assignments': assignments,
+            'participants': [dict(row) for row in con.execute('select * from knowledge_participants')],
+            'workstreams': [dict(row) for row in con.execute('select id,name,parent_id from workstreams')],
+            'jobs': [dict(row) for row in con.execute('select * from knowledge_jobs')],
+            'signed_in': snow.has_session()}
 
 
 def initialize_local(con):

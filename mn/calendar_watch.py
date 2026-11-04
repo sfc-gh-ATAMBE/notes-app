@@ -139,6 +139,9 @@ def fetch_events(force=False):
             "start_ts": start.timestamp(),
             "end_ts": end.timestamp() if isinstance(end, datetime) else start.timestamp() + 1800,
             "attendees": ", ".join(names[:40]),
+            "upcoming_response": next((str(a.params.get('PARTSTAT', '')) for a in attendees
+                if str(a).lower().removeprefix('mailto:') == cfg['my_email'].lower()), ''),
+            "upcoming_owned": str(ev.get('ORGANIZER', '')).lower().removeprefix('mailto:') == cfg['my_email'].lower() and bool(cfg['my_email']),
             "location": zoom.group(0) if zoom else str(ev.get("LOCATION", ""))[:300],
         })
     events.sort(key=lambda e: e["start_ts"])

@@ -268,6 +268,9 @@ def update_summary(mid, source, revision, markdown):
         current = decode(con.execute('select * from summaries where meeting_id=? and source=?', (mid, source)).fetchone())
         if current['revision'] != revision:
             raise Conflict({**current, 'markdown': clean_summary(current['markdown'])})
+        from . import meeting_document
+        meeting_document.retain_source(con, mid, 'summary', current)
+        meeting_document.retain_source(con, mid, 'summary', {'source': source, 'markdown': markdown, 'kind': 'manual_edit'})
         con.execute('update summaries set markdown=?,revision=revision+1,updated_at=? where meeting_id=? and source=?', (markdown, time.time(), mid, source))
         return decode(con.execute('select * from summaries where meeting_id=? and source=?', (mid, source)).fetchone())
 

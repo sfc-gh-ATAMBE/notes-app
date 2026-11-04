@@ -53,7 +53,7 @@ def validate(document):
         attrs = node.get("attrs", {})
         if not isinstance(attrs, dict):
             raise ValueError("Invalid node attributes")
-        allowed = {"heading": {"level"}, "orderedList": {"start"}, "taskItem": {"checked"}, "codeBlock": {"language"}}.get(kind, set())
+        allowed = {"heading": {"level"}, "orderedList": {"start", "type"}, "taskItem": {"checked"}, "codeBlock": {"language"}}.get(kind, set())
         if kind in {'paragraph', 'heading', 'codeBlock'}:
             allowed |= {'blockId', 'timing', 'provenance'}
             block_id = attrs.get('blockId')
@@ -70,10 +70,17 @@ def validate(document):
                 raise ValueError('Invalid block provenance')
             timings += provenance
             for timing in timings:
-                if not block_id or not isinstance(timing, dict) or set(timing) - {'kind', 'authoredAt', 'offset', 'legacyNoteId', 'workstreamId'}:
+                if not block_id or not isinstance(timing, dict) or set(timing) - {'kind', 'authoredAt', 'offset', 'legacyNoteId', 'workstreamId', 'sourceRefs'}:
                     raise ValueError('Invalid timing metadata')
-                if timing.get('kind') not in {'recording', 'authored', 'legacy'}:
+                if timing.get('kind') not in {'recording', 'authored', 'legacy', 'generated'}:
                     raise ValueError('Invalid timing kind')
+                if 'sourceRefs' in timing:
+                    from .context_refs import parse
+                    refs = timing['sourceRefs']
+                    if timing['kind'] != 'generated' or not isinstance(refs, list) or len(refs) > 100:
+                        raise ValueError('Invalid generated provenance')
+                    for ref in refs:
+                        parse(ref)
                 for field in ('authoredAt', 'offset'):
                     value = timing.get(field)
                     if value is not None and (type(value) not in (int, float) or not math.isfinite(value) or not 0 <= value <= 1e12):
@@ -90,6 +97,8 @@ def validate(document):
             raise ValueError("Heading level must be 1-3")
         if kind == "orderedList" and (type(attrs.get("start", 1)) is not int or not 1 <= attrs.get("start", 1) <= 100000):
             raise ValueError("Invalid list start")
+        if kind == "orderedList" and attrs.get("type") not in (None, "1", "a", "A", "i", "I"):
+            raise ValueError("Invalid list type")
         if kind == "taskItem" and type(attrs.get("checked")) is not bool:
             raise ValueError("Invalid checklist state")
         if kind == "codeBlock" and attrs.get("language") is not None and (not isinstance(attrs["language"], str) or len(attrs["language"]) > 40):

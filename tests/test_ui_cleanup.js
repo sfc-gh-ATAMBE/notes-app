@@ -116,7 +116,7 @@ const pages = [{ id: 'deliverable', title: 'Child deliverable', workstream_id: '
 const note = { id: 1, meeting_id: 'meeting-one', offset_s: 12, body: body('Timestamp original'), workstream_id: 'other', effective_workstream_id: 'other', revision: 0 };
 const meeting = { id: 'meeting-one', title: 'Meeting', workstream_id: 'atlas', revision: 0, status: 'done', notes_updated_at: 1700000100, start_ts: 1000, workstream_name: 'Atlas' };
 const documentNote = { meeting_id: 'meeting-one', body: body('Timestamp original'), revision: 0 };
-let failNoteSave = false, todoConflict = false;
+let failNoteSave = false, todoConflict = false, pendingApply = null, deferApply = false;
 win.fetch = async (url, options = {}) => {
   const sent = options.body ? JSON.parse(options.body) : null;
   let value;
@@ -141,6 +141,19 @@ win.fetch = async (url, options = {}) => {
     else value = { items, version, suggested: [], slack_poll: { status: 'needs_signin', error: 'Long private diagnostics should not show' } };
   } else if (url === '/api/meetings') { meetingCreates.push(sent); value = { id: 'meeting-one' }; }
   else if (url === '/api/meetings/meeting-one') value = { meeting, notes: [note], segments: [], summaries: {}, recording: false, recorder: {}, folder: 'offline', my_names: [] };
+  else if (url === '/api/meetings/meeting-one/document/activity') value = { ...documentNote, editor_epoch: 1 };
+  else if (url === '/api/meetings/meeting-one/document/history') value = { revisions: [{ revision: 0, kind: 'original' }], next_before: null };
+  else if (url === '/api/meetings/meeting-one/document/history/0') value = { revision: 0, body: body('Original fixture restored') };
+  else if (url === '/api/meetings/meeting-one/document/restore') {
+    assert.equal(sent.base_revision, documentNote.revision);
+    Object.assign(documentNote, { body: body('Original fixture restored'), revision: documentNote.revision + 1, editor_epoch: 2 }); value = documentNote;
+  }
+  else if (url === '/api/meetings/meeting-one/document/candidates') value = [{ id: 'fixture', generation: 1, coverage: { authored_total: 1 }, body: body('Generated fixture review') }];
+  else if (url === '/api/meetings/meeting-one/document/candidates/fixture/apply') {
+    Object.assign(documentNote, { body: body('Generated fixture review'), revision: documentNote.revision + 1, editor_epoch: 3 }); value = documentNote;
+    if (deferApply) await new Promise(resolve => { pendingApply = resolve; });
+  }
+  else if (url === '/api/meetings/meeting-one/document/originals?after=') value = { sources: [], next_after: null };
   else if (url === '/api/meetings/meeting-one/document') {
     if (options.method === 'PUT') {
       if (failNoteSave) return { ok: false, status: 503, statusText: 'offline', json: async () => ({ detail: 'offline' }) };
@@ -164,7 +177,7 @@ win.fetch = async (url, options = {}) => {
   else throw new Error('Unexpected endpoint ' + url);
   return { ok: true, json: async () => structuredClone(value) };
 };
-win.eval(['editor.js', 'workspace.js', 'knowledge.js', 'app.js'].map(file => fs.readFileSync(path.join(root, 'mn/static', file), 'utf8')).join('\n'));
+win.eval(['editor.js', 'workspace.js', 'knowledge.js', 'app.js'].map(file => fs.readFileSync(path.join(root, 'mn/static', file), 'utf8')).join('\n') + '\nwindow.fixtureWorkspace = workspaceUI;');
 const flush = async () => { for (let count = 0; count < 50; count++) await Promise.resolve(); };
 const navigate = async hash => { win.location.hash = hash; await new Promise(resolve => win.setTimeout(resolve, 15)); await flush(); };
 const input = (element, value, type = 'input') => { element.value = value; element.dispatchEvent(new win.Event(type, { bubbles: true })); };
@@ -294,6 +307,29 @@ const input = (element, value, type = 'input') => { element.value = value; eleme
   assert.equal(computed(meetingHeading).flexWrap, 'wrap');
   assert.equal(computed('.meeting-controls').flexWrap, 'wrap');
   assert.equal(computed('.meeting-metadata').maxWidth, '100%');
+  assert.equal(doc.querySelector('#summary'), null, 'no separate summary panel');
+  assert.equal(doc.querySelectorAll('#note .ProseMirror').length, 1, 'one canonical editable document');
+  doc.querySelector('#documentHistory').click(); await flush();
+  let review = doc.querySelector('#documentReview details'); review.open = true;
+  review.dispatchEvent(new win.Event('toggle')); await flush();
+  assert.match(review.textContent, /Original fixture restored/);
+  review.querySelector('button').click(); await flush();
+  assert.match(doc.querySelector('#note .ProseMirror').textContent, /Original fixture restored/);
+  doc.querySelector('#documentCandidates').click(); await flush();
+  review = doc.querySelector('#documentReview details'); review.open = true;
+  review.dispatchEvent(new win.Event('toggle')); await flush();
+  review.querySelector('button').click(); await flush();
+  assert.match(doc.querySelector('#note .ProseMirror').textContent, /Generated fixture review/);
+  doc.querySelector('#documentCandidates').click(); await flush();
+  review = doc.querySelector('#documentReview details'); review.open = true;
+  review.dispatchEvent(new win.Event('toggle')); await flush();
+  deferApply = true; review.querySelector('button').click(); await flush();
+  assert.ok(pendingApply, 'reviewed apply is in flight');
+  win.eval("fixtureWorkspace.meetingDocument.editor.commands.insertContent('Typing during apply ')");
+  pendingApply(); await flush(); deferApply = false;
+  assert.match(doc.querySelector('#note .ProseMirror').textContent, /Typing during apply/);
+  assert.ok(win.eval('fixtureWorkspace.meetingDocument.session.conflict'), 'late apply response retains local draft as conflict');
+  await win.eval('fixtureWorkspace.meetingDocument.session.keepDraft()'); await flush();
   const editor = doc.querySelector('#note .ProseMirror'); assert.ok(editor); assert.equal(win.location.hash, '#/m/meeting-one');
   assert.equal(doc.querySelector('ul.notes'), null, 'one document replaces saved entry list');
   editor.textContent = 'Inline changed'; editor.dispatchEvent(new win.Event('input', { bubbles: true })); await new Promise(resolve => win.setTimeout(resolve, 20));
@@ -314,9 +350,9 @@ const input = (element, value, type = 'input') => { element.value = value; eleme
   items.push(...Array.from({ length: 5 }, (_, index) => ({ id: `preview-${index}`, title: index ? `Preview ${index}` : longTitle, body: '', done: false, due_date: `2026-10-${20 + index}`, workstream_id: 'other' })));
   items.push({ id: 'snoozed-preview', title: 'Hidden snoozed', body: '', done: false, snoozed_until: Date.now() / 1000 + 86400 });
   version++; await win.eval('todoRefresh()'); await flush();
-  assert.equal(doc.querySelectorAll('.todo-item').length, 3);
+  assert.equal(doc.querySelectorAll('.todo-item').length, 7);
   assert.equal(doc.querySelector('.snz'), null);
-  assert.deepEqual([...doc.querySelectorAll('.todo-item')].map(row => row.dataset.id), ['preview-0', 'preview-1', 'preview-2']);
+  assert.deepEqual([...doc.querySelectorAll('.todo-item')].slice(0, 5).map(row => row.dataset.id), ['preview-0', 'preview-1', 'preview-2', 'preview-3', 'preview-4']);
   assert.equal(doc.querySelector('.todo-see-more').getAttribute('href'), '#/tasks');
   assert.ok(doc.querySelector('.home-grid > aside'));
   assert.equal(doc.querySelector('.todo-item .tt').value, longTitle);
@@ -324,7 +360,7 @@ const input = (element, value, type = 'input') => { element.value = value; eleme
   taskGrid(375, true, true);
   for (const button of doc.querySelectorAll('.rt-bar .rt-text')) assert.equal(computed(button).width, 'auto');
   input(doc.querySelector('.todo-item .tt'), 'Preview edited'); await win.eval('todoSave()'); await flush();
-  assert.equal(items.length, 10, 'Home saves all tasks, not three preview rows');
+  assert.equal(items.length, 10, 'Home saves all tasks, including completed and snoozed items');
   await navigate('#/tasks'); assert.equal(doc.querySelectorAll('.items > .todo-item').length, 7);
   assert.ok(doc.querySelector('.snz')); assert.ok(doc.querySelector('details.snoozed'));
   atViewport(1100);

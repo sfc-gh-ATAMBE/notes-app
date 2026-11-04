@@ -1,5 +1,5 @@
 // Local graph only. Evidence text uses textContent; SVG uses built-in DOM APIs.
-const knowledgeUI = { data: null, epoch: 0, page: 0, timer: null };
+const knowledgeUI = { data: null, epoch: 0, page: 0, timer: null, focus: null, trail: [], trailStates: [], explorerRequest: 0 };
 function graphElement(tag, text = '', className = '') {
   const element = document.createElement(tag); element.textContent = text;
   if (className) element.className = className;
@@ -20,8 +20,8 @@ async function knowledgeGraph() {
   if (epoch !== knowledgeUI.epoch || location.hash !== '#/graph') return;
   knowledgeUI.data = data; view.dataset.tab = 'knowledge';
   document.querySelectorAll('#tabs a').forEach(anchor => anchor.classList.toggle('active', anchor.dataset.tab === 'graph'));
-  view.innerHTML = `<section class="card knowledge"><div class="row"><h2>Knowledge Graph</h2><button id="graphRefresh">Refresh</button></div>
-    <p class="muted">Evidence-backed people and responsibilities. Invitations and attendance do not imply ownership. Approval changes graph claims only, never task ownership.</p>
+  view.innerHTML = `<section class="card knowledge"><div class="row"><h2>Connection explorer</h2><button id="graphRefresh">Refresh</button></div>
+    <p class="muted">Explore one local entity and its connections. Incoming links retain their original meaning. Manual assertions are not independently verified; pending and outdated evidence are not facts.</p>
     <div class="actions"><button id="addResource">Add resource</button><button id="addClient">Add client</button><button id="addConcept">Add concept</button><button id="linkNodes">Link nodes</button><button id="graphSignin">Sign in to Snowflake</button></div>
     <p id="graphHealth" class="muted" role="status"></p><details><summary>Analysis queue</summary><div id="graphQueue"></div></details>
     <div id="graphForm"></div>
@@ -29,9 +29,9 @@ async function knowledgeGraph() {
     <div class="graph-filters"><label>Search <input id="graphSearch" type="search" placeholder="Person, action or evidence"></label>
     <label>Person <select id="graphPerson"><option value="">All people</option></select></label>
     <label>Workstream <select id="graphStream"><option value="">All workstreams</option></select></label>
-    <label>Review <select id="graphDecision"><option value="">All claims</option><option value="pending">Needs review</option><option value="accepted">Accepted</option><option value="rejected">Dismissed</option></select></label></div>
-    <div id="graphVisual" class="graph-visual"></div><p id="graphCount" class="muted"></p><div id="graphNodes"></div><div id="graphEdges"></div>
-    <div class="graph-table-wrap"><table class="graph-table"><thead><tr><th>Person</th><th>Responsibility</th><th>Workstream</th><th>Evidence</th><th>Review</th></tr></thead><tbody id="graphClaims"></tbody></table></div>
+    <label>Review <select id="graphDecision"><option value="">All claims</option><option value="pending">Needs review</option><option value="accepted">Accepted</option><option value="outdated">Outdated evidence</option><option value="rejected">Dismissed</option></select></label></div>
+    <div id="graphVisual" class="connection-explorer"></div><p id="graphCount" class="muted" role="status" aria-live="polite"></p><details class="graph-inventory"><summary>All entities and relationships - exhaustive lists</summary><div id="graphNodes"></div><div id="graphEdges"></div></details>
+    <details class="graph-inventory"><summary>Responsibility evidence and review</summary><div class="graph-table-wrap"><table class="graph-table"><thead><tr><th>Person</th><th>Responsibility</th><th>Workstream</th><th>Evidence</th><th>Review</th></tr></thead><tbody id="graphClaims"></tbody></table></div></details>
     <h2>Category suggestions</h2><div id="graphAssignments"></div>
     <details><summary>People and identity evidence</summary><div id="graphPeople"></div></details>
     <details><summary>Invited participants and requesters (not owners)</summary><div id="graphParticipants"></div></details>
@@ -57,7 +57,12 @@ async function knowledgeGraph() {
   document.getElementById('addConcept').onclick = () => graphRecordForm('concept');
   document.getElementById('linkNodes').onclick = () => graphEdgeForm();
   document.getElementById('graphSignin').onclick = () => startSignin('snowflake');
-  for (const id of ['graphSearch', 'graphPerson', 'graphStream', 'graphDecision']) document.getElementById(id).oninput = () => { knowledgeUI.page = 0; renderKnowledge(); };
+  for (const id of ['graphSearch', 'graphPerson', 'graphStream', 'graphDecision']) document.getElementById(id).oninput = () => {
+    knowledgeUI.page = 0;
+    const value = document.getElementById(id).value;
+    if (value && ['graphPerson', 'graphStream'].includes(id)) exploreConnection((id === 'graphPerson' ? 'person:' : 'workstream:') + value);
+    else renderKnowledge();
+  };
   renderKnowledge();
   if (data.nodes) pollGraphHealth(epoch);
 }
@@ -69,7 +74,7 @@ function renderKnowledge() {
   const personName = id => data.people.find(person => person.id === id)?.name || 'Unresolved';
   const streamName = id => data.workstreams.find(stream => stream.id === id)?.name || 'Unassigned';
   const claims = data.claims.filter(claim => (!personId || claim.person_id === personId) && (!streamId || claim.workstream_id === streamId)
-    && (!decision || claim.decision === decision) && `${personName(claim.person_id)} ${claim.description} ${claim.quote} ${streamName(claim.workstream_id)}`.toLowerCase().includes(query));
+    && (!decision ? claim.decision !== 'rejected' : decision === 'outdated' ? claim.outdated : claim.decision === decision) && `${personName(claim.person_id)} ${claim.description} ${claim.quote} ${streamName(claim.workstream_id)}`.toLowerCase().includes(query));
   const body = document.getElementById('graphClaims'); body.replaceChildren();
   for (const claim of claims) {
     const row = graphElement('tr');
@@ -82,7 +87,7 @@ function renderKnowledge() {
   document.getElementById('graphCount').textContent = `${claims.length} claims shown; graph displays up to 24 relationships. Dashed edges need review. No claims are hidden from the searchable table.`;
   if (data.nodes) renderTypedGraph(data); else drawKnowledge(claims.filter(claim => claim.decision !== 'rejected').slice(0, 24), data);
   const assignments = document.getElementById('graphAssignments'); assignments.replaceChildren();
-  for (const item of data.assignments.filter(item => (!streamId || item.workstream_id === streamId) && `${item.entity_id} ${item.quote} ${streamName(item.workstream_id)}`.toLowerCase().includes(query))) {
+  for (const item of data.assignments.filter(item => item.decision !== 'rejected' && (!streamId || item.workstream_id === streamId) && `${item.entity_id} ${item.quote} ${streamName(item.workstream_id)}`.toLowerCase().includes(query))) {
     const card = graphElement('article', '', 'graph-suggestion');
     card.append(graphElement('strong', `${item.entity_id} → ${streamName(item.workstream_id)}`), graphElement('p', item.quote),
       graphLink(item.source_url, item.source_id), graphElement('p', `${item.source_date} · ${Math.round(item.confidence * 100)}% · ${item.decision}${item.outdated ? ' · Outdated evidence' : ''}`, 'muted'), graphReviewButtons('assignments', item));
@@ -191,10 +196,10 @@ function renderTypedGraph(data) {
   const relation = document.getElementById('graphRelation').value, provenance = document.getElementById('graphProvenance').value;
   const archived = document.getElementById('graphArchived').checked, person = document.getElementById('graphPerson').value, stream = document.getElementById('graphStream').value;
   const decision = document.getElementById('graphDecision').value;
-  const all = new Map(data.nodes.map(node => [node.ref, node]));
+  const all = new Map(data.nodes.map(node => [node.id || node.requested_ref || node.ref, node]));
   const title = ref => all.get(ref)?.title || 'Unavailable reference';
   let edges = data.edges.filter(edge => !edge.archived && (!relation || edge.relation === relation) && (!provenance || edge.provenance === provenance)
-    && (!decision || edge.decision === decision) && (!person || [edge.source_ref, edge.target_ref].includes('person:' + person))
+    && (!decision ? edge.decision !== 'rejected' : decision === 'outdated' ? edge.outdated : edge.decision === decision) && (!person || [edge.source_ref, edge.target_ref].includes('person:' + person))
     && (!stream || [edge.source_ref, edge.target_ref].includes('workstream:' + stream))
     && (archived || !all.get(edge.source_ref)?.archived && !all.get(edge.target_ref)?.archived)
     && (!type || all.get(edge.source_ref)?.kind === type || all.get(edge.target_ref)?.kind === type)
@@ -204,10 +209,149 @@ function renderTypedGraph(data) {
     && ((!relation && !provenance && !person && !stream && !decision) || connected.has(node.ref))
     && (`${node.title} ${node.kind} ${node.metadata?.description || ''}`.toLowerCase().includes(query) || connected.has(node.ref) && !!query));
   const nodeBox = document.getElementById('graphNodes'), edgeBox = document.getElementById('graphEdges');
-  graphPaged(nodeBox, nodes, node => { const row = graphElement('article', '', 'workspace-entry'); row.append(graphNodeLink(node), graphElement('small', `${node.availability}${node.archived ? ' / archived' : ''} / ${node.provenance || 'existing local authority'}`, 'muted')); row.append(graphButton('Details', () => graphNodeDetail(node.ref))); return row; });
+  graphPaged(nodeBox, nodes, node => { const row = graphElement('article', '', 'workspace-entry'); row.append(graphNodeLink(node), graphElement('small', `${node.availability}${node.archived ? ' / archived' : ''} / ${node.provenance || 'existing local authority'}`, 'muted')); row.append(graphButton('Explore', () => exploreConnection(node.ref)), graphButton('Details', () => graphNodeDetail(node.ref))); return row; });
   graphPaged(edgeBox, edges, edge => graphEdgeRow(edge, all));
-  document.getElementById('graphCount').textContent = `${nodes.length} nodes / ${edges.length} relationships match. SVG shows at most 24 relationships; both paginated lists cover every match. Manual assertions are not independently verified.`;
-  drawTypedGraph(edges.slice(0, 24), all, nodes);
+  document.getElementById('graphCount').textContent = `${nodes.length} entities / ${edges.length} relationships match the exhaustive lists. Explore a focused neighborhood above. Manual assertions are not independently verified.`;
+  renderConnectionExplorer(data).catch(error => {
+    const status = document.getElementById('graphCount');
+    if (status) status.textContent = 'Connections unavailable. Refresh to retry. ' + (error.status === 409 ? 'The graph changed; restart exploration.' : '');
+  });
+}
+const connectionGroups = { person: 'People', client: 'Clients', workstream: 'Workstreams', meeting: 'Meetings', concept: 'Concepts', resource: 'Resources', todo: 'Tasks', page: 'Notes', document: 'Documents', summary: 'Summaries', transcript: 'Transcripts', slack: 'Slack sources' };
+const connectionFilterIds = ['graphSearch', 'graphType', 'graphRelation', 'graphProvenance', 'graphDecision', 'graphArchived', 'graphPerson', 'graphStream'];
+function connectionFilterState() {
+  return Object.fromEntries(connectionFilterIds.map(id => {
+    const field = document.getElementById(id); return [id, field.type === 'checkbox' ? field.checked : field.value];
+  }));
+}
+function exploreConnection(ref, restore = null) {
+  if (!ref) return;
+  const current = knowledgeUI.trail.length - 1;
+  if (current >= 0) knowledgeUI.trailStates[current] = connectionFilterState();
+  if (restore !== null) {
+    const state = knowledgeUI.trailStates[restore];
+    if (state) for (const [id, value] of Object.entries(state)) {
+      const field = document.getElementById(id); if (field.type === 'checkbox') field.checked = value; else field.value = value;
+    }
+    knowledgeUI.trail = knowledgeUI.trail.slice(0, restore + 1);
+    knowledgeUI.trailStates = knowledgeUI.trailStates.slice(0, restore + 1);
+  } else if (knowledgeUI.focus !== ref) {
+    knowledgeUI.trail.push(ref); knowledgeUI.trailStates.push(connectionFilterState());
+  }
+  knowledgeUI.focus = ref;
+  renderKnowledge();
+  document.querySelector('.connection-focus button')?.focus();
+}
+async function renderConnectionExplorer(data) {
+  const box = document.getElementById('graphVisual'); if (!box) return;
+  const eligible = data.nodes.filter(node => !node.archived && node.availability !== 'missing');
+  if (!data.nodes.some(node => node.ref === knowledgeUI.focus)) {
+    knowledgeUI.focus = eligible.find(node => node.kind === 'workstream')?.ref || eligible[0]?.ref;
+    knowledgeUI.trail = knowledgeUI.focus ? [knowledgeUI.focus] : [];
+    knowledgeUI.trailStates = knowledgeUI.focus ? [connectionFilterState()] : [];
+  }
+  const request = ++knowledgeUI.explorerRequest;
+  box.replaceChildren();
+  if (!knowledgeUI.focus) { box.append(graphElement('p', 'No local entities yet. Add a client, concept or resource above.')); return; }
+  const focus = data.nodes.find(node => node.ref === knowledgeUI.focus);
+  const nav = graphElement('nav', '', 'connection-trail'); nav.setAttribute('aria-label', 'Exploration history');
+  const back = graphButton('Back', () => exploreConnection(knowledgeUI.trail.at(-2), knowledgeUI.trail.length - 2)); back.disabled = knowledgeUI.trail.length < 2; nav.append(back);
+  knowledgeUI.trail.forEach((ref, index) => {
+    const button = graphButton(data.nodes.find(node => node.ref === ref)?.title || ref, () => exploreConnection(ref, index));
+    if (index === knowledgeUI.trail.length - 1) button.setAttribute('aria-current', 'location');
+    nav.append(button);
+  });
+  const layout = graphElement('div', '', 'connection-layout'), canvas = graphElement('section', '', 'connection-canvas');
+  canvas.setAttribute('aria-label', 'Focused neighborhood');
+  const center = graphElement('div', '', 'connection-focus');
+  center.append(graphElement('small', connectionGroups[focus.kind] || graphWords(focus.kind), 'connection-eyebrow'), graphElement('h2', focus.title),
+    graphElement('p', focus.metadata?.description || focus.coverage || 'Current local entity', 'muted'), graphButton('Inspect focus', () => inspect(focus)));
+  const groups = graphElement('div', '', 'connection-groups'), inspector = graphElement('aside', '', 'connection-inspector');
+  inspector.tabIndex = -1; inspector.setAttribute('aria-label', 'Connection inspector');
+  const status = graphElement('p', 'Loading local relationships...', 'muted'); status.setAttribute('role', 'status'); status.setAttribute('aria-live', 'polite');
+  const more = graphButton('More connections', () => load(true)); more.hidden = true;
+  canvas.append(center, status, groups, more); layout.append(canvas, inspector); box.append(nav, layout);
+  let pageNodes = new Map(data.nodes.map(node => [node.id || node.requested_ref || node.ref, node])), edges = [], cursor = null, loading = false;
+  function inspect(node, edge = null, moveFocus = true) {
+    inspector.replaceChildren(graphElement('small', connectionGroups[node.kind] || graphWords(node.kind), 'connection-eyebrow'),
+      graphElement('h2', node.title), graphElement('p', `${node.availability}${node.archived ? ' / archived' : ''}`, 'muted'));
+    inspector.append(graphElement('p', node.metadata?.description || node.coverage || 'Current local authority.'));
+    if (edge) {
+      inspector.append(graphElement('h3', 'Original relationship'), graphElement('p',
+        `${pageNodes.get(edge.source_ref)?.title || edge.source_ref} → ${graphWords(edge.relation)} → ${pageNodes.get(edge.target_ref)?.title || edge.target_ref}`),
+        graphElement('p', `${graphWords(edge.provenance)} / ${edge.review_state}${edge.decision ? ' / review: ' + edge.decision : ''}`, 'connection-state ' + edge.review_state));
+      inspector.append(graphElement('p', ['manual', 'manual_claim'].includes(edge.provenance) ? 'Manual assertion, not independently verified.' :
+        ['pending', 'outdated', 'rejected'].includes(edge.review_state) ? 'Unconfirmed or stale evidence. Do not treat this connection as fact.' : 'Recorded local relationship; not proof of ownership.', 'muted'));
+      if (edge.confidence !== null && edge.confidence !== undefined) inspector.append(graphElement('p', `${Math.round(edge.confidence * 100)}% model confidence - not verification.`, 'muted'));
+      const evidence = edge.evidence || {};
+      inspector.append(graphElement('p', evidence.quote || edge.description || 'No evidence excerpt recorded.', 'connection-evidence'));
+      if (evidence.locator || evidence.date) inspector.append(graphElement('p', [evidence.date, evidence.locator].filter(Boolean).join(' / '), 'muted'));
+      if (evidence.ref) inspector.append(graphLink('#/ref/' + evidence.ref, 'Open evidence'));
+      const identity = graphElement('details'); identity.append(graphElement('summary', 'Identity and revisions'), graphElement('p',
+        `${edge.id}\nSource revision: ${edge.source_revision ?? 'not available'}\nTarget revision: ${edge.target_revision ?? 'not available'}\nEdge revision: ${edge.revision ?? 'derived'}\n${edge.relationship_hash || ''}`, 'connection-id')); inspector.append(identity);
+      if (edge.provenance === 'manual') inspector.append(graphButton('Edit link', () => graphEdgeForm({}, edge)));
+      const claim = edge.id.startsWith('claim:') ? data.claims.find(item => 'claim:' + item.id === edge.id) : null;
+      const assignment = edge.id.startsWith('assignment:') ? data.assignments.find(item => 'assignment:' + item.id === edge.id) : null;
+      if (claim || assignment) inspector.append(graphReviewButtons(claim ? 'claims' : 'assignments', claim || assignment));
+    }
+    const explore = graphButton('Explore ' + node.title, () => exploreConnection(node.ref)); explore.className = 'connection-primary'; explore.disabled = node.ref === knowledgeUI.focus;
+    inspector.append(explore, graphButton('Open details / edit', () => graphNodeDetail(node.ref)), graphNodeLink(node));
+    inspector.append(graphButton('Link this entity', () => graphEdgeForm({ source_ref: node.ref })));
+    inspector.onkeydown = event => { if (event.key === 'Escape') { center.querySelector('button').focus(); event.stopPropagation(); } };
+    if (moveFocus) inspector.focus();
+  }
+  function draw() {
+    groups.replaceChildren();
+    const buckets = new Map();
+    for (const edge of edges) {
+      const ref = edge.direction === 'outgoing' || edge.direction === 'self' ? edge.target_ref : edge.source_ref, node = pageNodes.get(ref);
+      if (!node) continue;
+      const heading = connectionGroups[node.kind] || graphWords(node.kind);
+      if (!buckets.has(heading)) buckets.set(heading, new Map());
+      const bucket = buckets.get(heading); if (!bucket.has(ref)) bucket.set(ref, { node, edges: [] }); bucket.get(ref).edges.push(edge);
+    }
+    for (const heading of [...new Set(Object.values(connectionGroups))]) {
+      const bucket = buckets.get(heading); if (!bucket) continue;
+      const group = graphElement('section', '', 'connection-group'); group.append(graphElement('h3', `${heading} / ${bucket.size}`));
+      for (const { node, edges: links } of bucket.values()) {
+        const card = graphElement('article', '', 'connection-neighbor'); card.append(graphElement('strong', node.title));
+        for (const edge of links) {
+          const button = graphButton('', () => inspect(node, edge)); button.className = 'connection-link ' + edge.review_state;
+          button.append(graphElement('span', `${edge.direction === 'self' ? 'Self' : edge.direction === 'incoming' ? 'Incoming' : 'Outgoing'} · ${graphWords(edge.relation)}${edge.role ? ' (' + graphWords(edge.role) + ')' : ''}`),
+            graphElement('small', `${graphWords(edge.provenance)} / ${edge.review_state}`)); button.setAttribute('aria-label', `${node.title}: ${button.textContent}`); card.append(button);
+        }
+        group.append(card);
+      }
+      groups.append(group);
+    }
+  }
+  async function load(append = false) {
+    if (loading) return; loading = true; more.disabled = true;
+    const params = new URLSearchParams({ focus: focus.ref, audience: 'ui', limit: '40',
+      query: document.getElementById('graphSearch').value, node_type: document.getElementById('graphType').value,
+      relation: document.getElementById('graphRelation').value, provenance: document.getElementById('graphProvenance').value,
+      review: document.getElementById('graphDecision').value,
+      include_archived: String(document.getElementById('graphArchived').checked),
+      include_rejected: String(document.getElementById('graphDecision').value === 'rejected') });
+    if (append && cursor) params.set('cursor', cursor);
+    if (!append) { edges = []; cursor = null; }
+    more.textContent = 'More connections';
+    try {
+      const result = await api('/api/knowledge/relationships?' + params);
+      if (request !== knowledgeUI.explorerRequest || !box.isConnected || !groups.isConnected || location.hash !== '#/graph') return;
+      for (const node of result.nodes) pageNodes.set(node.id || node.ref, node);
+      edges = append ? [...edges, ...result.edges] : result.edges; cursor = result.next_cursor;
+      draw(); more.hidden = !result.has_more;
+      status.textContent = `${edges.length} of ${result.total} matching relationships loaded. ${result.has_more ? 'More connections available.' : 'Neighborhood enumeration complete.'} Original direction retained.`;
+      if (!edges.length) groups.append(graphElement('p', 'No connections match these filters. Try another entity in the exhaustive list below.', 'muted'));
+    } catch (error) {
+      if (request !== knowledgeUI.explorerRequest || !groups.isConnected) return;
+      status.textContent = error.status === 409 ? 'The graph changed. Refresh to restart this neighborhood; no pages were mixed.' : 'Connections unavailable. Retry without changing local data.';
+      more.textContent = 'Retry connections'; more.hidden = false;
+      if (error.status === 409) { cursor = null; edges = []; groups.replaceChildren(); }
+    } finally { loading = false; more.disabled = false; }
+  }
+  inspect(focus, null, false); await load();
 }
 function graphEdgeRow(edge, nodes, formHost) {
   const row = graphElement('article', '', 'workspace-entry');
@@ -385,7 +529,7 @@ async function graphNodeDetail(ref, host) {
   const nodes = new Map(data.nodes.map(item => [item.ref, item]));
   for (const [heading, field] of [['Outgoing relationships', 'source_ref'], ['Incoming relationships', 'target_ref']]) {
     card.append(graphElement('h3', heading)); const list = graphElement('div'); card.append(list);
-    graphPaged(list, data.edges.filter(edge => !edge.archived && edge[field] === ref), edge => graphEdgeRow(edge, nodes, formHost));
+    graphPaged(list, data.edges.filter(edge => !edge.archived && edge.decision !== 'rejected' && edge[field] === ref), edge => graphEdgeRow(edge, nodes, formHost));
   }
 }
 function graphCredentialControls(card, record) {
@@ -456,7 +600,7 @@ function pollGraphHealthLater(epoch) {
 async function workstreamResources(key, host, epoch) {
   const data = await api('/api/knowledge'); if (!host.isConnected || epoch !== workspaceUI.epoch) return;
   const nodes = new Map(data.nodes.map(node => [node.ref, node])), ref = 'workstream:' + key;
-  const rows = data.edges.filter(edge => !edge.archived && [edge.source_ref, edge.target_ref].includes(ref) && (nodes.get(edge.source_ref)?.kind === 'resource' || nodes.get(edge.target_ref)?.kind === 'resource') && !nodes.get(edge.source_ref)?.archived && !nodes.get(edge.target_ref)?.archived);
+  const rows = data.edges.filter(edge => !edge.archived && edge.decision !== 'rejected' && [edge.source_ref, edge.target_ref].includes(ref) && (nodes.get(edge.source_ref)?.kind === 'resource' || nodes.get(edge.target_ref)?.kind === 'resource') && !nodes.get(edge.source_ref)?.archived && !nodes.get(edge.target_ref)?.archived);
   host.replaceChildren(); const formHost = graphElement('div');
   host.append(graphButton('Add resource', () => { knowledgeUI.data = data; graphRecordForm('resource', null, { target_ref: ref }, formHost); }), graphButton('Link existing resource', () => { knowledgeUI.data = data; graphEdgeForm({ target_ref: ref, relation: 'supports' }, null, formHost); }));
   host.append(formHost); const list = graphElement('div'); host.append(list); graphPaged(list, rows, edge => graphEdgeRow(edge, nodes, formHost));

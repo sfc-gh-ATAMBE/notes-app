@@ -10,7 +10,7 @@ import re
 _ID = r'[A-Za-z0-9_-]{1,200}'
 _BLOCK = r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
 _PATTERN = re.compile(
-    rf'(?:page|meeting|todo|resource|client|concept|person|workstream):{_ID}|document:{_ID}(?::{_BLOCK})?'
+    rf'(?:page|meeting|todo|resource|client|concept|person|workstream):{_ID}|document:{_ID}(?::{_BLOCK}(?::r[0-9]{{1,10}})?)?'
     rf'|(?:summary):{_ID}:(?:local|zoom|zoom_native)|transcript:{_ID}:(?:local|zoom|live)'
     rf'|note:{_ID}:[1-9][0-9]{{0,18}}|slack:[CDG][A-Z0-9]+:[0-9]{{1,20}}\.[0-9]{{1,10}}')
 PREFIX = '#/ref/'
@@ -125,14 +125,28 @@ def resolve(con, ref):
                     if not refs:
                         return result
                     result.update(ref=refs[0], canonical_refs=refs, href=href(refs[0]), kind='document')
-                    if not selected:
-                        return result
                     parts = refs[0].split(':')
-                if len(parts) == 3:
-                    payload = next((node for node in nodes if node.get('attrs', {}).get('blockId') == parts[2]), None)
+                if len(parts) >= 3:
+                    if len(parts) == 4:
+                        historic = meeting_document.historic_block(con, key, parts[2], int(parts[3][1:]))
+                        if historic is None:
+                            return result
+                        payload = historic['block']
+                        result.update(historical=True, historical_revision=historic['revision'],
+                                      historical_body={'type': 'doc', 'content': [payload]})
+                        url += '?history=' + str(historic['revision'])
+                    else:
+                        payload = next((node for node in nodes if node.get('attrs', {}).get('blockId') == parts[2]), None)
                     if payload is None:
-                        return result
-                    url += '?block=' + parts[2]
+                        historic = meeting_document.historic_block(con, key, parts[2])
+                        if historic is None:
+                            return result
+                        payload = historic['block']
+                        result.update(historical=True, historical_revision=historic['revision'],
+                                      historical_body={'type': 'doc', 'content': [payload]})
+                        url += '?history=' + str(historic['revision'])
+                    elif not result.get('historical'):
+                        url += '?block=' + parts[2]
         elif kind == 'summary':
             row = con.execute('select * from summaries where meeting_id=? and source=?', (key, parts[2])).fetchone()
             payload = row['markdown'] if row else None

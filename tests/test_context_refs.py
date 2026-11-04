@@ -101,7 +101,8 @@ class ContextRefsTest(unittest.TestCase):
         documents.update(self.mid, current['revision'], richdoc.EMPTY)
         self.assertEqual(self.graph('page:' + self.target['id'])['backlinks'], [])
         missing = self.graph(alias_ref)['resource']
-        self.assertEqual(missing['availability'], 'missing')
+        self.assertEqual(missing['availability'], 'available')
+        self.assertTrue(missing['historical'])
         self.assertEqual(missing['ref'], resolved['ref'])
         self.assertEqual(len(self.graph(resolved['ref'])['backlinks']), 1)
         self.assertEqual(db.get_legacy_notes(self.mid), [])

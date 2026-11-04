@@ -161,14 +161,18 @@ def static(name: str):
 
 @app.get("/api/state")
 def state():
+    presented = {'hidden_upcoming': []}
     try:
-        events = calendar_watch.upcoming()
+        from . import upcoming
+        presented = upcoming.presentation(upcoming.current())
+        events = presented['upcoming']
         cal_error = None
         if not config.load()["ics_url"] and not calendar_sync.SNAPSHOT.exists():
             cal_error = "Calendar not connected yet: run `mn calendar-login` once."
     except Exception as e:
         events, cal_error = [], f"Calendar fetch failed: {e}"
     return {"recording": pipeline.recorder.active, "recorder": pipeline.recorder.status(), "upcoming": events,
+            "hidden_upcoming": presented['hidden_upcoming'],
             "calendar_error": cal_error, "meetings": db.list_meetings(100)}
 
 
@@ -226,7 +230,8 @@ def meeting(mid: str):
     m = _must(mid)
     recording = pipeline.recorder.active == mid
     segs = db.get_segments(mid, "live") if recording else db.get_segments(mid)
-    return {"meeting": m, "notes": db.get_notes(mid), "document": db.get_meeting_document(mid), "segments": segs, "live": recording,
+    from . import postmeeting
+    return {"transcript_capabilities": postmeeting.capabilities(), "meeting": m, "notes": db.get_notes(mid), "document": db.get_meeting_document(mid), "segments": segs, "live": recording,
             "audio_available": audio_retention.audio_available(m),
             "summaries": db.get_summaries(mid), "recording": pipeline.recorder.active == mid,
             "recorder": pipeline.recorder.status(),
@@ -343,7 +348,9 @@ def reprocess(mid: str):
 
 @app.post("/api/meetings/{mid}/zoom")
 def zoom(mid: str):
-    _must(mid)
+    m = _must(mid)
+    if m['status'] != 'done' or pipeline.recorder.active == mid:
+        raise HTTPException(409, 'Post-meeting transcripts require a completed, idle meeting.')
     pipeline.jobs.put(("zoom", mid))
     return {"ok": True}
 
@@ -352,6 +359,12 @@ def zoom(mid: str):
 def ask(mid: str, body: Question):
     _must(mid)
     return {"answer": summarize.ask(mid, body.question)}
+
+
+@app.get('/api/transcripts/capabilities')
+def transcript_capabilities():
+    from . import postmeeting
+    return postmeeting.capabilities()
 
 
 @app.get("/api/search")

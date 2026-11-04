@@ -211,12 +211,26 @@ def snapshot(con, key, now=None):
         where s.id='note:' || m.id || ':' || n.id and s.revision=n.revision
         and s.workstream_id=coalesce(n.workstream_id,m.workstream_id,'other') and m.status='done'))
         order by s.date desc,s.id''', ids)]
+    canonical_meetings = set()
+    for meeting in con.execute(f"select * from meetings where workstream_id in ({marks}) and status='done'", ids):
+        canonical = con.execute('select * from meeting_documents where meeting_id=?', (meeting['id'],)).fetchone()
+        published = con.execute('select revision from overview_sources where id=?', ('document:' + meeting['id'],)).fetchone()
+        if canonical and published and published['revision'] == canonical['revision']:
+            canonical_meetings.add(meeting['id'])
+            continue
+        generated = con.execute("select * from meeting_document_revisions where meeting_id=? and kind='generated' order by revision desc limit 1", (meeting['id'],)).fetchone()
+        if generated:
+            canonical_meetings.add(meeting['id'])
+            sources.append({'id': 'meeting:' + meeting['id'] + ':document', 'workstream_id': meeting['workstream_id'],
+                            'revision': generated['revision'], 'date': generated['created_at'],
+                            'title': meeting['title'], 'text': richdoc.to_markdown(json.loads(generated['body_json'])),
+                            'provenance': 'completed_generated_snapshot'})
     meetings = con.execute(f'''select m.*,s.source,s.markdown,s.revision as summary_revision,coalesce(s.updated_at,s.created_at) as summary_date
         from meetings m join summaries s on s.meeting_id=m.id
         where m.workstream_id in ({marks}) and m.status='done'
         order by coalesce(m.rec_started_at,m.start_ts,m.created_at) desc,
         case s.source when 'zoom' then 0 when 'local' then 1 else 2 end''', ids).fetchall()
-    seen = set()
+    seen = set(canonical_meetings)
     for meeting in meetings:
         if meeting['id'] in seen:
             continue

@@ -49,8 +49,27 @@ CLIENT_TOOLS = [
          'expected_hash': {'type': ['string', 'null']}},
          'required': ['filename', 'content', 'operation', 'expected_hash'], 'additionalProperties': False}},
 ]
+CLIENT_TOOLS += [
+    {'name': 'mn_knowledge_search', 'description': 'Search approved local context only. Paginated discovery never authorizes neighboring bodies.',
+     'inputSchema': {'type': 'object', 'properties': {'query': {'type': 'string', 'maxLength': 200},
+         'kind': {'type': 'string', 'maxLength': 200}, 'cursor': {'type': 'string', 'maxLength': 2000},
+         'limit': {'type': 'integer', 'minimum': 1, 'maximum': 100}}, 'additionalProperties': False}},
+    {'name': 'mn_relationships', 'description': 'Discover pinned canonical incoming/outgoing edges; no neighbor body grant. Pending/outdated/rejected excluded.',
+     'inputSchema': {'type': 'object', 'properties': {'focus': {'type': 'string', 'maxLength': 500},
+         'direction': {'type': 'string', 'enum': ['both', 'incoming', 'outgoing']},
+         'relation': {'type': 'string', 'maxLength': 200}, 'provenance': {'type': 'string', 'maxLength': 200},
+         'review': {'type': 'string', 'maxLength': 200}, 'cursor': {'type': 'string', 'maxLength': 2000},
+         'limit': {'type': 'integer', 'minimum': 1, 'maximum': 100}}, 'required': ['focus'], 'additionalProperties': False}},
+    {'name': 'mn_source_read', 'description': 'Read hash-checked pinned source chunks including authorized Drive sections/Slack pages. No network during execution.',
+     'inputSchema': {'type': 'object', 'properties': {'ref': {'type': 'string', 'maxLength': 500},
+         'expected_hash': {'type': 'string', 'pattern': '^[0-9a-f]{64}$'},
+         'offset': {'type': 'integer', 'minimum': 0}}, 'required': ['ref', 'expected_hash'], 'additionalProperties': False}},
+    {'name': 'mn_context_compile', 'description': 'Return this approved versioned context package, citations and separate graph/content coverage. No scope extension or provider fetch.',
+     'inputSchema': {'type': 'object', 'properties': {}, 'additionalProperties': False}},
+]
 TOOL_NAMES = {tool['name'] for tool in CLIENT_TOOLS}
-CONTEXT_TOOL_NAMES = {'mn_task_manifest', 'mn_task_resource'}
+CONTEXT_TOOL_NAMES = {'mn_task_manifest', 'mn_task_resource', 'mn_knowledge_search',
+                      'mn_relationships', 'mn_source_read', 'mn_context_compile'}
 
 
 class ProtocolError(Exception):
@@ -421,6 +440,18 @@ class Client:
             if method == 'mn_task_resource' and params == {'ref': 'page:synthetic', 'expected_hash': digest}:
                 calls.add(method)
                 return {'chunk': marker, 'complete': True}
+            if method == 'mn_knowledge_search' and params == {'query': 'synthetic', 'limit': 1}:
+                calls.add(method)
+                return {'items': [{'ref': 'page:synthetic', 'title': 'synthetic'}], 'next_cursor': None}
+            if method == 'mn_relationships' and params == {'focus': 'page:synthetic', 'limit': 1}:
+                calls.add(method)
+                return {'edges': [], 'authorization': 'discovery only'}
+            if method == 'mn_source_read' and params == {'ref': 'page:synthetic', 'expected_hash': digest}:
+                calls.add(method)
+                return {'chunk': marker, 'coverage': 'full', 'next_offset': None}
+            if method == 'mn_context_compile' and params == {}:
+                calls.add(method)
+                return {'package_hash': digest, 'coverage': [{'ref': 'page:synthetic', 'status': 'full'}]}
             if method == 'mn_task_draft' and params == draft_args:
                 calls.add(method)
                 return {'synthetic_only': True, 'filename': 'synthetic.txt', 'content_hash': hashlib.sha256(marker.encode()).hexdigest()}
@@ -439,7 +470,7 @@ class Client:
         self.deadline = began + RUN_TIMEOUT
         try:
             response = self.request('session/prompt', {'sessionId': self.session_id,
-                'prompt': [{'type': 'text', 'text': 'Synthetic runtime verification. Call mn_task_manifest with {}, then mn_task_resource using exactly the ref and expected_hash from that manifest (omit offset). Then call mn_task_draft with filename synthetic.txt, content MN_SYNTHETIC_RUNTIME_42, operation create, expected_hash null. This probe simulates the draft callback; no file is written. Output the marker. Use only these three tools, no files, shell, SQL, skills, URLs, mode switches or other actions.'}]})
+                'prompt': [{'type': 'text', 'text': 'Synthetic runtime verification. Call mn_task_manifest with {}, then mn_task_resource using exactly the ref and expected_hash from that manifest (omit offset). Then call mn_knowledge_search with query synthetic and limit 1; mn_relationships with focus page:synthetic and limit 1; mn_source_read with ref page:synthetic and expected_hash the manifest hash (omit offset); mn_context_compile with {}. Then call mn_task_draft with filename synthetic.txt, content MN_SYNTHETIC_RUNTIME_42, operation create, expected_hash null. This probe simulates the draft callback; no file is written. Output the marker. Use only these seven tools, no files, shell, SQL, skills, URLs, mode switches or other actions.'}]})
             checks = self.policy_evidence()
             checks.update(configuration_intact=self.configuration_intact(),
                           all_registered_callbacks=calls == TOOL_NAMES,

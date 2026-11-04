@@ -1,4 +1,5 @@
 """Composite typed local graph over existing authorities, not another node store."""
+import base64
 import json
 
 from . import context_refs as refs, resources, richdoc
@@ -15,7 +16,8 @@ def derived_edges(con):
         source = row['source_ref']
         if source.startswith('document:') and row['source_block']:
             source += ':' + row['source_block']
-        yield edge(source, row['target_ref'], 'references', 'authored', label=row['label'])
+        yield edge(source, row['target_ref'], 'references', 'authored',
+                   label=row['label'], evidence_ref=source, evidence_locator=row['source_block'])
     for row in con.execute('select todo_id,attachments_json from task_context order by todo_id'):
         for item in json.loads(row['attachments_json']):
             yield edge('todo:' + row['todo_id'], item['ref'], 'attached_context', 'task', label=item['label'])
@@ -49,7 +51,9 @@ def derived_edges(con):
         except ValueError:
             continue
         yield edge(row['source_id'], 'person:' + row['person_id'], 'participant', 'participant_evidence',
-                   role=row['role'], date=row['date'])
+                   refs.fingerprint([row['source_id'], row['person_id'], 'participant', row['role']]),
+                   role=row['role'], date=row['date'], evidence_ref=row['source_id'],
+                   evidence_quote=row['quote'], evidence_date=row['date'])
 
 
 def local_edges(con):
@@ -106,6 +110,101 @@ def forward(con, ref, limit=100):
     return candidates[:limit], len(candidates) > limit
 
 
+def relationships(con, *, focus='', direction='both', query='', node_type='',
+                  relation='', provenance='', review='', audience='agent',
+                  include_pending=False, include_outdated=False, include_rejected=False,
+                  include_archived=False, limit=40, cursor=''):
+    """Read-only discovery, never authorization. Cursor pins the filtered snapshot.
+
+    UI and future agent callers share this reader. Agents must explicitly opt into
+    pending/outdated evidence. The existing task forward traversal is unchanged.
+    """
+    if focus:
+        refs.parse(focus)
+    if direction not in ('both', 'incoming', 'outgoing') or audience not in ('ui', 'agent'):
+        raise ValueError('Invalid discovery mode')
+    if review not in ('', 'pending', 'accepted', 'rejected', 'outdated', 'asserted', 'recorded'):
+        raise ValueError('Invalid review state')
+    if type(limit) is not int or not 1 <= limit <= 100 or len(cursor) > 2000:
+        raise ValueError('Invalid pagination')
+    if any(not isinstance(value, str) or len(value) > 200 for value in (query, node_type, relation, provenance)):
+        raise ValueError('Invalid relationship filter')
+    from . import knowledge
+    graph = knowledge.snapshot_from(con)
+    nodes = {node['id']: node for node in graph['nodes']}
+    focus_node = nodes.get(focus) or next((node for node in nodes.values() if node['ref'] == focus), None)
+    if focus and focus_node is None:
+        raise KeyError('Entity not found')
+    def focused(ref):
+        node = nodes.get(ref)
+        return bool(focus and node and (ref == focus or focus in node.get('canonical_refs', [node['ref']])))
+    selected = {}
+    for original in graph['edges']:
+        source, target = original['source_ref'], original['target_ref']
+        if focus and not ((direction != 'incoming' and focused(source)) or
+                          (direction != 'outgoing' and focused(target))):
+            continue
+        if source not in nodes or target not in nodes:
+            continue
+        pending = original.get('decision') == 'pending'
+        outdated = bool(original.get('outdated'))
+        rejected = original.get('decision') == 'rejected'
+        if rejected and not include_rejected:
+            continue
+        if audience == 'agent' and ((pending and not include_pending) or (outdated and not include_outdated)):
+            continue
+        if not include_archived and (original.get('archived') or nodes[source]['archived'] or nodes[target]['archived']):
+            continue
+        neighbor = target if focused(source) else source
+        if node_type and (nodes[neighbor]['kind'] != node_type if focus else
+                          nodes[source]['kind'] != node_type and nodes[target]['kind'] != node_type):
+            continue
+        state = ('rejected' if rejected else 'outdated' if outdated else 'pending' if pending else
+                 original.get('decision') or ('asserted' if original['provenance'] in ('manual', 'manual_claim') else 'recorded'))
+        if relation and original['relation'] != relation or provenance and original['provenance'] != provenance or review and state != review:
+            continue
+        if query.casefold() not in ' '.join(str(value or '') for value in
+                (nodes[source]['title'], nodes[target]['title'], original['relation'], original['provenance'],
+                 original.get('description'), original.get('evidence_quote'), original.get('evidence_locator'))).casefold():
+            continue
+        item = {**original, 'review_state': state, 'revision': original.get('revision'),
+                'confidence': original.get('confidence'), 'outdated': outdated,
+                'canonical_source_ref': nodes[source]['ref'], 'canonical_target_ref': nodes[target]['ref'],
+                'direction': 'self' if focused(source) and focused(target) else 'outgoing' if focused(source) else 'incoming' if focused(target) else None,
+                'source_revision': nodes[source]['revision'], 'target_revision': nodes[target]['revision'],
+                'evidence': {'ref': original.get('evidence_ref'), 'quote': original.get('evidence_quote', ''),
+                             'locator': original.get('evidence_locator', ''), 'date': original.get('evidence_date'),
+                             'fingerprint': original.get('evidence_fingerprint')},
+                'relationship_hash': refs.fingerprint(original)}
+        selected[item['id']] = item
+    items = sorted(selected.values(), key=lambda item: item['id'])
+    filters = [focus, direction, query, node_type, relation, provenance, review, audience,
+               include_pending, include_outdated, include_rejected, include_archived]
+    version = refs.fingerprint([filters, items, graph['nodes']])
+    after = ''
+    if cursor:
+        try:
+            token = json.loads(base64.b64decode(cursor.encode(), altchars=b'-_', validate=True))
+            if not isinstance(token, dict) or set(token) != {'snapshot', 'after'} or not isinstance(token['after'], str):
+                raise ValueError('Invalid cursor')
+        except (ValueError, TypeError, UnicodeError) as exc:
+            raise ValueError('Invalid cursor') from exc
+        if token['snapshot'] != version:
+            from .workspace import Conflict
+            raise Conflict({'reason': 'relationship_snapshot_changed', 'restart_required': True})
+        after = token['after']
+    page = [item for item in items if item['id'] > after][:limit]
+    has_more = bool(page and page[-1]['id'] != (items[-1]['id'] if items else ''))
+    next_cursor = base64.urlsafe_b64encode(json.dumps({'snapshot': version, 'after': page[-1]['id']}).encode()).decode() if has_more else None
+    included = {ref for item in page for ref in (item['source_ref'], item['target_ref'])}
+    if focus_node:
+        included.add(focus_node['id'])
+    return {'schema_version': 1, 'focus': focus_node, 'nodes': [nodes[ref] for ref in sorted(included)],
+            'edges': page, 'total': len(items), 'has_more': has_more, 'next_cursor': next_cursor,
+            'snapshot': version, 'coverage': graph['coverage'],
+            'authorization': 'discovery_only; neighboring content requires separate task authorization'}
+
+
 def compose(con, claims=(), assignments=()):
     edges = list(local_edges(con))
     for claim in claims:
@@ -116,11 +215,16 @@ def compose(con, claims=(), assignments=()):
                           'manual_claim' if claim.get('manual') else 'inference', 'claim:' + claim['id'],
                           decision=claim['decision'], outdated=claim['outdated'],
                           confidence=claim['confidence'], evidence_ref=claim['source_id'],
+                          evidence_quote=claim.get('quote', ''), evidence_date=claim.get('source_date'),
+                          revision=claim.get('revision'), evidence_fingerprint=claim.get('fingerprint'),
                           description=claim['description'], responsibility_kind=claim['kind']))
     for assignment in assignments:
         edges.append(edge(assignment['entity_id'], 'workstream:' + assignment['workstream_id'],
                           'suggested_assignment', 'inference', 'assignment:' + assignment['id'],
-                          decision=assignment['decision'], outdated=assignment['outdated'], confidence=assignment['confidence']))
+                          decision=assignment['decision'], outdated=assignment['outdated'], confidence=assignment['confidence'],
+                          revision=assignment.get('revision'), evidence_ref=assignment.get('source_id'),
+                          evidence_quote=assignment.get('quote', ''), evidence_date=assignment.get('source_date'),
+                          evidence_fingerprint=assignment.get('fingerprint')))
     identities = set()
     for table, prefix, key in [('local_resources', 'resource', 'id'), ('local_clients', 'client', 'id'),
                               ('local_concepts', 'concept', 'id'), ('people', 'person', 'id'),
@@ -128,6 +232,9 @@ def compose(con, claims=(), assignments=()):
                               ('meeting_documents', 'document', 'meeting_id'), ('note_pages', 'page', 'id'),
                               ('todos', 'todo', 'id')]:
         identities.update(prefix + ':' + row[0] for row in con.execute(f'select {key} from {table}'))
+    for row in con.execute('select meeting_id from meeting_documents order by meeting_id'):
+        edges.append(edge('meeting:' + row['meeting_id'], 'document:' + row['meeting_id'],
+                          'has_component', 'local_authority'))
     for row in con.execute('select meeting_id,source from summaries order by meeting_id,source'):
         ref = 'summary:' + row['meeting_id'] + ':' + row['source']
         try:
@@ -145,6 +252,9 @@ def compose(con, claims=(), assignments=()):
         identities.add(ref)
         edges.append(edge('meeting:' + row['meeting_id'], ref, 'has_component', 'local_authority'))
     for item in edges:
+        if item['provenance'] not in ('manual', 'manual_claim', 'inference'):
+            item['id'] = refs.fingerprint([item['source_ref'], item['target_ref'], item['relation'],
+                                           item['provenance'], item.get('role', '')])
         identities.update([item['source_ref'], item['target_ref']])
     nodes = []
     for ref in sorted(identities):

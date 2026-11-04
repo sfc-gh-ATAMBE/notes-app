@@ -1,8 +1,7 @@
 """Local transcription with mlx-whisper.
 
-The mic track is attributed to me and the system-audio track to "Others", which gives
-reliable two-way speaker labels without a diarization model. Named speakers come from
-the Zoom transcript when one is available.
+Mic/system labels describe capture channels, not recognized people. Platform imports
+may carry provider-reported display names; those are not verified account identities.
 """
 import difflib
 import json
@@ -15,7 +14,7 @@ from typing import NamedTuple
 
 import numpy as np
 
-from . import config
+from . import config, speakers
 
 MODEL_LOCK = threading.Lock()  # MLX Whisper calls are serialized (live transcription runs concurrently)
 RATE = 16000
@@ -321,15 +320,16 @@ def transcribe_meeting(meeting_dir: Path, cfg=None, rec_started_at=None, progres
         if progress:
             progress(f"Transcribing audio {i}/{len(parts)}")
         if track == "system":
-            system += _transcribe_track(path, model, "Others", offset)
+            system += [speakers.local(row, 'system') for row in _transcribe_track(path, model, "Others", offset)]
         else:
-            mic += _transcribe_track(path, model, cfg["my_label"], offset)
+            mic += [speakers.local(row, 'mic') for row in _transcribe_track(path, model, cfg["my_label"], offset)]
     return finalize(mic + system, cfg)
 
 
 def finalize(segs, cfg):
     """Echo removal across tracks, mention flags, time order."""
-    system = [s for s in segs if s["speaker"] == "Others"]
-    mic = [s for s in segs if s["speaker"] != "Others"]
-    segs = sorted(_drop_echo(mic, system) + system, key=lambda s: s["start"])
+    system = [s for s in segs if speakers.channel(s) == 'system']
+    mic = [s for s in segs if speakers.channel(s) == 'mic']
+    other = [s for s in segs if speakers.channel(s) not in ('mic', 'system')]
+    segs = sorted(_drop_echo(mic, system) + system + other, key=lambda s: s["start"])
     return mark_mentions(segs, cfg["my_names"])

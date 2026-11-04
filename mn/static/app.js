@@ -236,7 +236,7 @@ todo.el.innerHTML = `
   <div class="row"><h2>TODO</h2><span class="grow"></span><span class="todo-status muted"></span><button class="todo-save">Save</button><details class="overflow-menu"><summary aria-label="TODO actions">…</summary><div class="menu-panel"><a class="todo-archive" href="#/archive">Completed TODOs</a></div></details></div>
   <div class="slack-status muted"></div>
   <div class="sugg"></div>
-  <div class="items"></div>
+  <div class="todo-scroll-shell"><div class="items"></div></div>
   <a class="todo-see-more" href="#/tasks">See more</a><button class="todo-add linkish">+ Add item</button>`;
 
 function todoStatus() {
@@ -334,13 +334,16 @@ function todoMerge(base, local, server) {
 
 // Re-render the list without losing the cursor (used when another tab's changes arrive).
 function todoRenderKeepFocus() {
+  const box = $('.items', todo.el), scrollTop = box.scrollTop, scrollLeft = box.scrollLeft;
   const a = document.activeElement, row = a?.closest?.(".todo-item");
-  const id = row?.dataset.id, cls = a?.classList?.contains("body") ? ".body" : a?.classList?.contains("due-date") ? ".due-date" : ".tt";
+  const id = row?.dataset.id, cls = a?.classList?.length ? '.' + CSS.escape(a.classList[0]) : '.tt';
   const sel = id ? [a.selectionStart, a.selectionEnd] : null;
   todoRenderItems();
-  if (!id) return;
-  const el = $(`.todo-item[data-id="${CSS.escape(id)}"] ${cls}`, todo.el);
-  if (el) { el.focus(); try { el.setSelectionRange(...sel); } catch (e) { /* ignore */ } }
+  if (id) {
+    const el = a.isConnected ? a : $(`.todo-item[data-id="${CSS.escape(id)}"] ${cls}`, todo.el);
+    if (el) { el.focus({ preventScroll: true }); try { el.setSelectionRange(...sel); } catch { /* Non-text control. */ } }
+  }
+  box.scrollTop = scrollTop; box.scrollLeft = scrollLeft; todoScrollUpdate();
 }
 
 // Refresh from the same full-array base used for CAS; merge only local dirty fields.
@@ -381,24 +384,61 @@ function todoRenderItems(focusId, focusEnd = true) {
   todo.el.classList.toggle('todo-preview', preview);
   todo.el.querySelector('.slack-status').hidden = view.dataset.tab === 'home';
   $('.todo-see-more', todo.el).hidden = !preview;
-  const shown = urgencyOrder(scoped.filter((t) => !t.done && !isSnoozed(t))).slice(0, preview ? 3 : Infinity), snoozed = preview ? [] : scoped.filter(isSnoozed);
+  const shown = urgencyOrder(scoped.filter((t) => !t.done && !isSnoozed(t))), snoozed = preview ? [] : scoped.filter(isSnoozed);
   const completed = scoped.filter((t) => t.done).sort((a, b) => (b.done_at || 0) - (a.done_at || 0));
   const wasOpen = $("details.snoozed", box)?.open;
   $('.todo-archive', todo.el).href = workspaceUI.key ? `#/w/${encodeURIComponent(workspaceUI.key)}/archive` : '#/archive';
   $('.todo-add', todo.el).hidden = !!workspaceUI.archive || preview;
-  box.innerHTML = workspaceUI.archive
+  const rendered = workspaceUI.archive
     ? (completed.map(t => row(t).replace('<span></span><span></span>', `<span></span><span class="muted done-when">${t.done_at ? esc(fmtDate(t.done_at)) : ''}</span>`)).join('') || '<p class="muted">No completed TODOs.</p>')
     : (shown.map(row).join("") || `<div class="muted empty">Nothing here yet. Click “Add item” or save a suggestion.</div>`)
       + (snoozed.length ? `<details class="snoozed"${wasOpen ? " open" : ""}><summary class="muted">Snoozed (${snoozed.length})</summary>${snoozed.map(row).join("")}</details>` : "");
+  const template = document.createElement('template'); template.innerHTML = rendered;
+  const oldRows = new Map([...box.querySelectorAll(':scope > .todo-item')].map(row => [row.dataset.id, row]));
+  const nodes = [...template.content.childNodes].map(next => {
+    if (!next.matches?.('.todo-item')) return next;
+    const old = oldRows.get(next.dataset.id), markup = next.outerHTML;
+    if (old && old.todoMarkup === markup) return old;
+    next.todoMarkup = markup; return next;
+  });
+  const retained = new Set(nodes);
+  for (const child of [...box.childNodes]) if (!retained.has(child)) child.remove();
+  let position = box.firstChild;
+  for (const node of nodes) {
+    if (node === position) position = position.nextSibling;
+    else box.insertBefore(node, position);
+  }
+  while (position) { const next = position.nextSibling; position.remove(); position = next; }
+  todoScrollMount();
   box.querySelectorAll(".todo-item").forEach((row) => {
     const t = todo.items.find((x) => x.id === row.dataset.id);
-    $(".tt", row).value = t.title;  // set as values, never as HTML
-    $(".body", row).value = t.body;
+    if ($('.tt', row).value !== t.title) $('.tt', row).value = t.title;
+    if ($('.body', row).value !== t.body) $('.body', row).value = t.body;
   });
   if (focusId) {
     const inp = $(`.todo-item[data-id="${CSS.escape(focusId)}"] .tt`, box);
     if (inp) { inp.focus(); const n = focusEnd ? inp.value.length : 0; inp.setSelectionRange(n, n); }
   }
+}
+
+let todoScrollCleanup = null;
+function todoScrollUpdate() {
+  const box = $('.items', todo.el);
+  todo.el.classList.toggle('todo-more-below', view.dataset.tab === 'home' && box.scrollHeight - box.clientHeight - box.scrollTop > 2);
+}
+function todoScrollMount() {
+  todoScrollCleanup?.(); todoScrollCleanup = null;
+  const box = $('.items', todo.el), home = view.dataset.tab === 'home';
+  box.tabIndex = home ? 0 : -1;
+  box.setAttribute('aria-label', 'Open unsnoozed tasks');
+  if (home) {
+    box.addEventListener('scroll', todoScrollUpdate, { passive: true });
+    window.addEventListener('resize', todoScrollUpdate);
+    const observer = typeof ResizeObserver === 'function' ? new ResizeObserver(todoScrollUpdate) : null;
+    observer?.observe(box); [...box.children].forEach(child => observer?.observe(child));
+    todoScrollCleanup = () => { observer?.disconnect(); box.removeEventListener('scroll', todoScrollUpdate); window.removeEventListener('resize', todoScrollUpdate); };
+  }
+  todoScrollUpdate();
 }
 
 const AUTH_SESSION = 'meeting-notes:snowflake-auto';
@@ -773,9 +813,9 @@ const noteItems = (notes) => notes.map((n) => `<li><span class="ts" data-ts="${f
 if (tabs) tabs.onmessage = async ({ data: msg }) => {
   if (msg?.type === 'document' && location.hash === `#/m/${encodeURIComponent(msg.mid)}`) {
     const controller = workspaceUI.meetingDocument;
-    if (!controller || controller.session.dirty || controller.session.saving) return;
+    if (!controller || controller.session.dirty || controller.session.saving || typing()) return;
     const latest = await api(`/api/meetings/${encodeURIComponent(msg.mid)}/document`).catch(() => null);
-    if (!latest || controller !== workspaceUI.meetingDocument || controller.session.dirty || controller.session.saving) return;
+    if (!latest || controller !== workspaceUI.meetingDocument || controller.session.dirty || controller.session.saving || typing()) return;
     controller.session.remote = latest; controller.session.document = structuredClone(latest);
     controller.editor.commands.setContent(latest.body, { emitUpdate: false }); controller.session.changed(); return;
   }
@@ -855,6 +895,7 @@ function calendarInsightsHtml(data) {
 
 // Home refreshes only calendar panels, never the mounted task/auth shell.
 let homePanel = null;
+let upcomingUndo = null;
 // Tabs: home = TODO + Upcoming; todos = full TODO list (with Completed) + meeting notes; upcoming = calendar.
 async function home(tab = "home") {
   const epoch = workspaceUI.epoch;
@@ -924,12 +965,14 @@ async function home(tab = "home") {
 }
 
 function renderHomeState(s, full) {
+  const responseLabels = { owned: 'Your event', accepted: 'Accepted', tentative: 'Tentative', unanswered: 'Not answered', declined: 'Declined', unknown: 'RSVP unknown' };
   const up = s.upcoming.map((e) => {
     const cls = startCls(e.start_ts);
     return `
     <div class="card row upcoming-card">
-      <div class="meeting-copy"><div class="meeting-title">${esc(e.title)}</div><div class="muted">${esc(fmtDate(e.start_ts))}${e.location ? " · " + esc(e.location) : ""}</div></div>
+      <div class="meeting-copy"><div class="meeting-title">${esc(e.title)}</div><div class="muted">${esc(fmtDate(e.start_ts))}${e.location ? " · " + esc(e.location) : ""}</div><div class="muted">${esc(responseLabels[e.response_state] || 'RSVP unknown')}</div></div>
       <div class="actions">
+        ${e.dismissible === true ? `<button data-hide="${esc(e.occurrence_key)}" data-version="${esc(e.occurrence_version)}" aria-label="Hide this occurrence: ${esc(e.title)}">Hide locally</button>` : ''}
         <button data-ev='${esc(JSON.stringify(e))}' data-join="0" class="${e.join_url ? "" : cls}">Take notes</button>
         ${e.join_url ? `<button class="${cls}" data-ev='${esc(JSON.stringify(e))}' data-join="1">Join &amp; take notes</button>` : ""}
       </div>
@@ -937,7 +980,35 @@ function renderHomeState(s, full) {
   }).join("");
   const upHtml = `<h2>Upcoming</h2>
     ${s.calendar_error ? `<div class="card muted">${esc(s.calendar_error)}</div>` : up || `<div class="muted">No upcoming meetings.</div>`}`;
-  $("#homeUpcoming").innerHTML = full ? '' : upHtml;
+  const hidden = s.hidden_upcoming || [];
+  const hiddenPanel = $('#homeUpcoming details'), hiddenOpen = hiddenPanel?.open;
+  const focused = document.activeElement?.dataset;
+  $('#homeUpcoming').innerHTML = full ? '' : upHtml + `<p id="upcomingNotice" role="status"></p>`
+    + (upcomingUndo ? `<button data-restore="${esc(upcomingUndo)}">Undo last hide</button>` : '')
+    + `<details${hiddenOpen ? ' open' : ''}><summary>Hidden locally (${hidden.length})</summary><p class="muted">Only this list changes. Calendar, reminders and recording inputs are unchanged.</p>${hidden.map(e => `<div class="card row"><span>${esc(e.title)} · ${esc(fmtDate(e.start_ts))}</span><button data-restore="${esc(e.occurrence_key)}">Restore occurrence</button></div>`).join('')}</details>`;
+  if (!full) {
+    for (const button of $('#homeUpcoming').querySelectorAll('[data-hide], [data-restore]')) button.onclick = async () => {
+      const key = button.dataset.hide || button.dataset.restore, hiding = !!button.dataset.hide, panel = homePanel;
+      button.disabled = true;
+      try {
+        await boundedRequest('/api/upcoming/' + encodeURIComponent(key) + (hiding ? '/hide' : '/restore'),
+          { method: 'POST', ...(hiding ? { body: { occurrence_version: button.dataset.version } } : {}) });
+        if (homePanel !== panel) return;
+        upcomingUndo = hiding ? key : upcomingUndo === key ? null : upcomingUndo;
+        await panel.refresh();
+        if (homePanel !== panel) return;
+        $('#homeUpcoming [data-restore]')?.focus({ preventScroll: true });
+      } catch (error) {
+        if (homePanel !== panel) return;
+        await panel.refresh();
+        if (homePanel !== panel) return;
+        $('#upcomingNotice').textContent = error.status === 409 ? 'Occurrence changed. Refreshed; accepted and owned events cannot be hidden.' : 'Local visibility change failed: ' + error.message;
+      } finally { if (button.isConnected) button.disabled = false; }
+    };
+    const matching = [...$('#homeUpcoming').querySelectorAll('button')].find(button =>
+      (focused?.hide && button.dataset.hide === focused.hide) || (focused?.restore && button.dataset.restore === focused.restore));
+    matching?.focus({ preventScroll: true });
+  }
   $("#homeRecording").innerHTML = s.recording ? `<div class="card row"><span class="rec">● Recording in progress</span><a href="#/m/${esc(s.recording)}">Open notes →</a></div>` : '';
   $("#adhocBtn").textContent = s.recording ? 'Stop current & record new' : 'Record now';
   view.querySelectorAll("button[data-ev]").forEach((b) => (b.onclick = async () => {
@@ -1041,7 +1112,12 @@ async function startNotes(mid, join) {
   await openNotes(mid, result.join_token);
 }
 
-const segHtml = (s) => `<div class="seg ${s.mentions_me ? "me-mention" : ""}" data-start="${s.start_s}"><span class="ts" data-ts="${fmtTs(s.start_s)}">${fmtTs(s.start_s)}</span><span class="spk">${esc(s.speaker)}:</span>${esc(s.text)}</div>`;
+const speakerLabel = (s) => {
+  const channel = s.audio_channel || (['zoom', 'meet'].includes(s.source) ? 'platform' : s.speaker === 'Others' ? 'system' : 'mic');
+  return channel === 'mic' ? 'Microphone (identity unknown)' : channel === 'system' ? 'System audio (identity unknown)' : s.speaker || 'Unknown';
+};
+const speakerEvidence = (s) => s.speaker_provenance === 'platform_display_name' ? 'Platform-reported display name; account identity and confidence unverified.' : 'Capture channel is not a recognized speaker identity.';
+const segHtml = (s) => `<div class="seg ${s.mentions_me ? "me-mention" : ""}" data-start="${s.start_s}"><span class="ts" data-ts="${fmtTs(s.start_s)}">${fmtTs(s.start_s)}</span><span class="spk" title="${esc(speakerEvidence(s))}">${esc(speakerLabel(s))}:</span>${esc(s.text)}</div>`;
 
 // Live transcript while recording: committed segments are appended, the provisional tail
 // (still being re-transcribed) is shown greyed out. Auto-scrolls unless you've scrolled up.
@@ -1059,7 +1135,7 @@ function liveTranscript(mid, after) {
       $("#segs").insertAdjacentHTML("beforeend", p.committed.map(segHtml).join(""));
     }
     $("#prov").innerHTML = p.provisional.map((s) =>
-      `<div class="seg provisional"><span class="ts">${fmtTs(s.start)}</span><span class="spk">${esc(s.speaker)}:</span>${esc(s.text)}</div>`).join("");
+      `<div class="seg provisional"><span class="ts">${fmtTs(s.start)}</span><span class="spk">${esc(speakerLabel(s))}:</span>${esc(s.text)}</div>`).join("");
     if (stick) box.scrollTop = box.scrollHeight;
   };
   es.addEventListener("end", () => es.close());
@@ -1098,12 +1174,11 @@ async function meeting(mid) {
     <div class="grid" style="margin-top:16px">
       <div>
         <div class="card">
-          <div class="row"><strong>My notes</strong></div>
+          <div class="row"><strong>Meeting document</strong><button id="documentHistory">History / restore</button><button id="documentOriginals">Original resources</button><button id="documentCandidates">Review generated version</button>${m.status === 'done' && d.segments.length ? '<button id="documentRegenerate">Regenerate for review</button>' : ''}</div>
+          <div id="documentReview" hidden></div>
           <div id="note" tabindex="0"></div>
         </div>
-        ${sources.length ? `<div class="card">
-          <div class="row tabs"><strong>Summary</strong><span>${sources.map((s) => `<button data-src="${esc(s)}">${esc(s === "zoom_native" ? "Zoom AI" : s)}</button>`).join(" ")}</span><button id="editSummary">Edit summary</button></div>
-          <div class="md" id="summary"></div><div id="summaryEditor" hidden></div></div>` : ""}
+
         ${d.segments.length ? `<div class="card">
           <strong>Ask this meeting</strong>
           <div class="row" style="margin-top:8px"><input id="question" class="text" placeholder="e.g. What did we decide about the budget?"><button id="askBtn">Ask</button></div>
@@ -1113,45 +1188,13 @@ async function meeting(mid) {
       </div>
       <details class="card transcript" id="transcript" ${transcriptOpen ? 'open' : ''}>
         <summary><strong>Transcript — show / hide</strong><span class="muted">${d.live ? "live" : esc(m.transcript_source || "")}${d.segments.some((s) => s.mentions_me) ? " · highlighted = mentions you" : ""}</span></summary>
+        <details><summary>Speaker evidence / provider access</summary><p class="muted">Local tracks are capture channels, not people. Platform names are reported labels, not verified identities. Guests and duplicate names remain unresolved.</p><p class="muted">${esc(m.transcript_import_status || 'No post-meeting import checked.')}</p>${Object.values(d.transcript_capabilities || {}).map((item) => `<p class="muted">${esc(item.status)}: ${esc(item.reason)}</p>`).join('')}</details>
         <div id="segs">${d.segments.map(segHtml).join("") || `<div class="muted" id="noSegs">${d.live ? "Listening… text appears a few seconds after people speak." : "No transcript yet."}</div>`}</div>
         <div id="prov"></div>
       </details>
     </div>`;
 
-  let summarySource = preferred, summaryController = null;
-  const showSummary = (src) => {
-    summarySource = src;
-    $("#summary").innerHTML = md(d.summaries[src].markdown, names);
-    view.querySelectorAll(".tabs button[data-src]").forEach((b) => b.classList.toggle("active", b.dataset.src === src));
-  };
-  if (sources.length) {
-    showSummary(preferred);
-    view.querySelectorAll(".tabs button[data-src]").forEach((b) => (b.onclick = async () => {
-      if (summaryController && (summaryController.session.dirty || summaryController.session.saving)) {
-        alert('Save or resolve your summary draft before switching sources.'); return;
-      }
-      if (summaryController) { summaryController.destroy(); summaryController = null; }
-      $('#summaryEditor').hidden = true; $('#summary').hidden = false; showSummary(b.dataset.src);
-    }));
-    $('#editSummary').onclick = () => {
-      if (summaryController) return;
-      const source = summarySource, saved = d.summaries[source];
-      $('#summaryEditor').hidden = false; $('#summary').hidden = true;
-      summaryController = bindEditor($('#summaryEditor'), { key: `summary:${mid}:${source}`,
-        document: { ...saved, body: MNEditor.fromMarkdown(saved.markdown) },
-        save: async (value, revision) => {
-          try {
-            const result = await api(`/api/meetings/${encodeURIComponent(mid)}/summaries/${encodeURIComponent(source)}`, {
-              method: 'PUT', body: { base_revision: revision, markdown: MNEditor.toMarkdown(value.body) } });
-            d.summaries[source] = result;
-            return { ...result, body: value.body };
-          } catch (error) {
-            if (error.data?.document) error.data.document.body = MNEditor.fromMarkdown(error.data.document.markdown);
-            throw error;
-          }
-        } });
-    };
-  }
+  meetingDocumentControls(mid);
 
   const act = (id, path, body) => { const b = $(id); if (b) b.onclick = () => api(`/api/meetings/${encodeURIComponent(mid)}/${path}`, { method: "POST", body }).then(() => meeting(mid)).catch(alertErr); };
   for (const [selector, join] of [["#start", false], ["#startJoin", true]]) {
@@ -1173,7 +1216,7 @@ async function meeting(mid) {
     referencePanel(references, 'meeting:' + mid);
     meetingAssignment(mid, d);
     const controller = workspaceUI.meetingDocument;
-    if (controller && d.document && !controller.session.dirty && !controller.session.saving && d.document.revision !== controller.session.remote.revision) {
+    if (controller && d.document && !controller.session.dirty && !controller.session.saving && !typing() && d.document.revision !== controller.session.remote.revision) {
       controller.session.remote = d.document; controller.session.document = structuredClone(d.document);
       controller.editor.commands.setContent(d.document.body, { emitUpdate: false });
     }
@@ -1242,6 +1285,7 @@ async function search(q) {
 $("#searchForm").onsubmit = (e) => { e.preventDefault(); const q = $("#q").value.trim(); if (q) location.hash = `#/search/${encodeURIComponent(q)}`; };
 
 function route() {
+  if (typeof todoScrollCleanup === 'function') { todoScrollCleanup(); todoScrollCleanup = null; }
   homePanel = null;
   clearTimeout(timer);
   clearTimeout(signin.timer);
@@ -1262,7 +1306,13 @@ function route() {
           panel.open = true; panel.scrollIntoView?.({ block: 'center' });
         }
       }
-      else { view.querySelector(`button[data-src="${source}"]`)?.click(); $('#summary')?.scrollIntoView?.({ block: 'center' }); }
+      else {
+        const data = await api(`/api/meetings/${encodeURIComponent(mid)}/summaries/${source}`);
+        if (location.hash !== h) return;
+        const panel = $('#documentReview'); panel.hidden = false;
+        panel.textContent = 'Original generated resource (read-only): ' + source;
+        panel.append(MNEditor.render(MNEditor.fromMarkdown(data.markdown)));
+      }
     }).catch(alertErr);
   }
   else if ((m = h.match(/^#\/m\/([^?]+)(?:\?(?:join=([A-Za-z0-9_-]+)|block=([A-Za-z0-9-]+)))?$/))) {
@@ -1271,7 +1321,11 @@ function route() {
     if (token) history.replaceState(null, "", `#/m/${encodeURIComponent(mid)}`);
     renderedHash = location.hash;
     renderNotesThenJoin(mid, token).then(() => {
-      if (m[3]) view.querySelector(`[data-block-id="${CSS.escape(m[3])}"]`)?.scrollIntoView({ block: 'center' });
+      if (m[3]) {
+        const block = view.querySelector(`[data-block-id="${CSS.escape(m[3])}"]`);
+        if (block) block.scrollIntoView({ block: 'center' });
+        else openContextRef('document:' + mid + ':' + m[3]).catch(alertErr);
+      }
     }).catch(alertErr);
   }
   else if ((m = h.match(/^#\/search\/(.+)$/))) search(decodeURIComponent(m[1])).catch((e) => (view.textContent = e.message));

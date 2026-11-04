@@ -68,12 +68,15 @@ def migrate(con):
 
 def snapshot(con, tid):
     manifest = task_context.manifest(con, tid)
+    from . import task_gather
+    manifest, context_scope, context_package = task_gather.enriched_snapshot(con, tid, manifest)
     row = task_context.task_row(con, tid)
     task = {field: row[field] for field in (
         'id', 'title', 'body', 'due_date', 'workstream_id', 'meeting_id', 'source',
         'source_message_key', 'source_requester', 'source_url', 'evidence_json', 'created_at')}
     value = {'task': task, 'task_content_hash': manifest['task_content_hash'],
-             'attachment_revision': manifest['attachment_revision'], 'manifest': manifest}
+             'attachment_revision': manifest['attachment_revision'], 'manifest': manifest,
+             'context_scope': context_scope, 'context_package': context_package}
     return value, refs.fingerprint(value)
 
 
@@ -102,7 +105,9 @@ def read(con, tid, number=None):
                     and approval['plan_hash'] == plan['plan_hash'] and approval['snapshot_hash'] == current_hash)
     task = task_context.task_row(con, tid)
     eligible = task['status'] == 'active' and not task['done']
-    return {**current, 'plan': plan, 'snapshot_hash': current_hash,
+    prepared = not saved_snapshot['context_scope']['source_refs'] or saved_snapshot['context_package'] is not None
+    approved = approved and prepared
+    return {**current, 'plan': plan, 'snapshot_hash': current_hash, 'context_prepared': prepared,
             'context': saved_snapshot, 'fresh': fresh, 'approved': approved,
             'ready': approved and eligible, 'state': 'approved' if approved else 'stale' if plan and not fresh else 'draft' if plan else 'empty',
             'approval_id': approval['id'] if approved else None,
@@ -196,6 +201,8 @@ def approve(tid, base_revision, expected_snapshot_hash, plan_revision, plan_hash
     with db.connect() as con:
         con.execute('begin immediate')
         current, value, actual_hash = checked(con, tid, base_revision, expected_snapshot_hash)
+        if value['context_scope']['source_refs'] and not value['context_package']:
+            raise ValueError('Prepare selected sources before approval; refresh and reapprove')
         if current['current_revision'] != plan_revision:
             raise workspace.Conflict(read(con, tid))
         plan = revision(con, tid, plan_revision)
@@ -235,7 +242,14 @@ def require_ready(con, tid, approval_id):
 def model_input(con, value, prior, feedback):
     sources = []
     for metadata in value['manifest']['resources']:
-        resource = task_context.resource(con, metadata['requested_ref'])
+        if value.get('context_package'):
+            from . import task_gather
+            from . import task_acp
+            resource = task_acp.filtered(task_gather.body(con, value['task']['id'], value['context_package']['revision'], metadata['requested_ref']))
+            serialized = json.dumps(resource, ensure_ascii=True)
+            resource = {'text': resource['text'], 'serialized': serialized}
+        else:
+            resource = task_context.resource(con, metadata['requested_ref'])
         sources.append({'ref': metadata['requested_ref'], 'requested_ref': metadata['requested_ref'], 'content_hash': metadata['content_hash'],
                         'title': metadata['title'][:200], 'availability': metadata['availability'],
                         'coverage': metadata['coverage'], 'text': resource['text'][:2400],
@@ -244,7 +258,14 @@ def model_input(con, value, prior, feedback):
     task = {key: val[:2400] if isinstance(val, str) else val for key, val in value['task'].items()}
     payload = {'task': task, 'sources': sources, 'prior_plan': prior, 'feedback': feedback,
                'coverage': {'manifest_complete': value['manifest']['complete'],
+                            'content_sources': [{key: item.get(key) for key in ('ref', 'status', 'reason', 'remaining_section', 'section_count')} for item in value['context_package']['coverage']][:50] if value.get('context_package') else [],
+                            'graph_enumeration_complete': value.get('context_package', {}).get('graph_enumeration_complete') if value.get('context_package') else value['manifest']['complete'],
                             'omissions': value['manifest']['omissions'][:50], 'bounded_excerpts': True}}
+    from . import task_acp
+    # Redact structured provider secrets before serialization/truncation, so
+    # slicing cannot hide a credential's key from the output filter.
+    payload = task_acp.filtered(payload)
+    sources, task = payload['sources'], payload['task']
     # JSON expansion (including non-ASCII escapes) counts against the ceiling.
     while len(json.dumps(payload, ensure_ascii=True)) > MAX_INPUT - 2048 and len(sources) > 1:
         sources.pop()
@@ -299,6 +320,8 @@ def generate(tid, base_revision, expected_snapshot_hash, request_id, feedback=''
                 raise workspace.Conflict(read(con, tid))
             return job_status(con, tid, existing['id'])
         current, value, actual_hash = checked(con, tid, base_revision, expected_snapshot_hash)
+        if value['context_scope']['source_refs'] and not value['context_package']:
+            raise ValueError('Prepare selected sources before planning')
         prior = revision(con, tid, current['current_revision'])['plan'] if current['current_revision'] is not None else None
         payload = model_input(con, value, prior, feedback)
     with db.connect() as con:
