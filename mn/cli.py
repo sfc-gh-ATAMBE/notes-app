@@ -127,7 +127,9 @@ def main(argv=None):
         if not a.confirm:
             print("Refusing: this creates a test Google Doc in your Drive. Re-run with --confirm.")
             return 2
-        from . import db, publish
+        # Import only publish: re-importing db here would make it local to main()
+        # and break every other command, including serve.
+        from . import publish
         db.init()
         print(json.dumps(publish.verify_image_route(confirm=True), indent=2))
         return 0

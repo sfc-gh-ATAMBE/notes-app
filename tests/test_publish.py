@@ -464,6 +464,20 @@ class Guards(Base):
         with patch.object(publish, 'verify_image_route', side_effect=AssertionError('must not run')):
             self.assertEqual(cli.main(['publish-verify-images']), 2)
 
+    def test_cli_other_commands_reach_shared_db_init(self):
+        # Regression: a function-local `from . import db` in the publish branch made
+        # `db` local to main() and crashed every other command, including `serve`.
+        import ast
+        from mn import cli
+        main = next(node for node in ast.parse(Path(cli.__file__).read_text()).body
+                    if isinstance(node, ast.FunctionDef) and node.name == 'main')
+        local = {alias.asname or alias.name for node in ast.walk(main)
+                 if isinstance(node, (ast.Import, ast.ImportFrom)) for alias in node.names}
+        self.assertNotIn('db', local)
+        with patch.object(cli.db, 'init', side_effect=SystemExit('reached db.init')):
+            with self.assertRaisesRegex(SystemExit, 'reached db.init'):
+                cli.main(['list'])
+
     def test_nova_call_still_read_only(self):
         s = FakeSession('drive')
         s.call = nova.Session.call.__get__(s)
