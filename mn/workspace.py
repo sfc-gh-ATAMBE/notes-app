@@ -1,5 +1,6 @@
 """Local workspace storage. All mutations and revision checks share one transaction."""
 import json
+import os
 import re
 import time
 import uuid
@@ -150,8 +151,11 @@ def read_page(key):
         return decode(con.execute("select * from note_pages where id=?", (key,)).fetchone())
 
 
-def create_page(title, stream_id, body):
+def create_page(title, stream_id, body, deliverable=False):
     title = checked_text(title, 500, True)
+    # A Document is a deliverable Note page; classification is set atomically at creation.
+    if not isinstance(deliverable, bool):
+        raise ValueError('Deliverable must be a boolean')
     richdoc.validate(body)
     key, now = uuid.uuid4().hex, time.time()
     with db.connect() as con:
@@ -159,8 +163,8 @@ def create_page(title, stream_id, body):
         require_stream(con, stream_id)
         from . import context_refs
         context_refs.validate_links(con, body)
-        con.execute("insert into note_pages(id,title,body_json,workstream_id,created_at,updated_at) values(?,?,?,?,?,?)",
-                    (key, title, json.dumps(body), stream_id, now, now))
+        con.execute("insert into note_pages(id,title,body_json,workstream_id,deliverable,created_at,updated_at) values(?,?,?,?,?,?,?)",
+                    (key, title, json.dumps(body), stream_id, int(deliverable), now, now))
         con.execute('update note_pages set workstream_manual=? where id=?', (int(stream_id != 'other'), key))
         context_refs.replace_index(con, 'page:' + key, body)
         return decode(con.execute("select * from note_pages where id=?", (key,)).fetchone())
@@ -195,6 +199,8 @@ def update_page(key, revision, fields):
                 overview.queue(con, fields['workstream_id'])
                 fields['workstream_manual'] = 1
         fields.update(revision=revision + 1, updated_at=time.time())
+        # A saved revision ends any unsaved-editing lease guarding agent applies.
+        con.execute('update page_editor_activity set until=0 where page_id=?', (key,))
         con.execute("update note_pages set " + ",".join(f"{field}=?" for field in fields) + " where id=?", (*fields.values(), key))
         context_refs.replace_index(con, 'page:' + key, body)
         return decode(con.execute("select * from note_pages where id=?", (key,)).fetchone())
@@ -280,9 +286,46 @@ def export_page(page):
     directory = db.config.DATA_DIR / "note_pages"
     directory.mkdir(mode=0o700, exist_ok=True)
     path = directory / (page["id"] + ".md")
-    text = f"# {page['title'].replace(chr(10), ' ')}\n\n<!-- note-page:{page['id']} revision:{page['revision']} workstream:{page['workstream_id']} -->\n\n" + richdoc.to_markdown(page["body"]) + "\n"
+    asset_paths = export_assets(directory, page["body"])
+    text = f"# {page['title'].replace(chr(10), ' ')}\n\n<!-- note-page:{page['id']} revision:{page['revision']} workstream:{page['workstream_id']} -->\n\n" + richdoc.to_markdown(page["body"], asset_paths=asset_paths) + "\n"
+    # Endnotes, then Sources consulted last, from the same citation model as the UI.
+    from . import chat_apply
+    with db.connect() as con:
+        sections = chat_apply.markdown_sections(con, 'page:' + page['id'])
+    if sections:
+        text += "\n" + sections + "\n"
     temporary = path.with_suffix(".tmp")
     temporary.write_text(text)
     temporary.chmod(0o600)
     temporary.replace(path)
     return path
+
+
+def export_assets(directory, body):
+    """Private copies beside the local export so `assets/<id>.<ext>` resolves; never staged elsewhere."""
+    from . import assets
+    ids = list(dict.fromkeys(assets.image_ids(body)))
+    if not ids:
+        return {}
+    target = directory / "assets"
+    target.mkdir(mode=0o700, exist_ok=True)
+    if target.is_symlink() or not target.is_dir():
+        raise ValueError("Unsafe export asset directory")
+    paths = {}
+    with db.connect() as con:
+        for asset_id in ids:
+            try:
+                row, data = assets.read(con, asset_id)
+            except (KeyError, ValueError, OSError):
+                continue  # Missing bytes keep the reference; export never invents content.
+            name = f"{row['id']}.{assets.MIMES[row['mime']]}"
+            paths[asset_id] = "assets/" + name
+            final = target / name
+            if final.exists() and not final.is_symlink() and final.stat().st_size == len(data):
+                continue
+            temporary = target / (".tmp-" + uuid.uuid4().hex)
+            fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(data)
+            os.replace(temporary, final)
+    return paths

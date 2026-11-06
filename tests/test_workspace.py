@@ -150,6 +150,29 @@ class WorkspaceTest(unittest.TestCase):
         self.assertEqual(len(workspace.contents('atlas')['pages']), 0)
         self.assertEqual(workspace.contents('finance-suite')['pages'][0]['id'], saved['id'])
 
+    def test_document_is_deliverable_page_created_atomically(self):
+        from fastapi.testclient import TestClient
+        from mn import server
+        document = workspace.create_page('Brief', 'atlas', richdoc.EMPTY, deliverable=True)
+        # Same note_pages record and identity; pinning stays independent.
+        self.assertEqual(workspace.read_page(document['id'])['deliverable'], 1)
+        self.assertEqual(document['revision'], 0); self.assertFalse(document['pinned'])
+        for invalid in (1, 'true', None):
+            with self.assertRaises(ValueError):
+                workspace.create_page('Bad', 'other', richdoc.EMPTY, deliverable=invalid)
+        client = TestClient(server.app)
+        headers = {'Host': f"127.0.0.1:{config.load()['port']}"}
+        with mock.patch.object(workspace, 'export_page'):
+            created = client.post('/api/note-pages', headers=headers, json={'title': 'Doc', 'workstream_id': 'other', 'deliverable': True})
+            self.assertEqual(created.status_code, 200)
+            self.assertEqual(created.json()['deliverable'], 1)
+            self.assertEqual(client.post('/api/note-pages', headers=headers, json={'title': 'Note'}).json()['deliverable'], 0)
+            # Strict boolean: string or integer values are rejected, and no page is created.
+            before = len(workspace.contents('other')['pages'])
+            for invalid in ('yes', 1):
+                self.assertEqual(client.post('/api/note-pages', headers=headers, json={'title': 'X', 'deliverable': invalid}).status_code, 422)
+            self.assertEqual(len(workspace.contents('other')['pages']), before)
+
     def test_deliverable_migration_revision_and_atomicity(self):
         from mn import context_refs
         page = workspace.create_page('Output', 'atlas', richdoc.EMPTY)

@@ -16,7 +16,7 @@ from .deadlines import validate_due_date
 
 from . import audio_retention, calendar_insights, calendar_nova, calendar_sync, calendar_watch, config, db, live, pipeline, prep, slack_todos, summarize
 
-from . import nova, richdoc, snow, workspace, workspace_api
+from . import chat, chat_agent, chat_api, nova, richdoc, snow, workspace, workspace_api
 
 log = logging.getLogger("mn")
 STATIC = Path(__file__).parent / "static"
@@ -28,16 +28,27 @@ async def lifespan(app):
     # The CLI initializes schema before serving. Recovery never replays work.
     task_plans.recover()
     task_runs.recover()
+    prior_chat = getattr(app.state, 'chat_worker', None)
+    if prior_chat and not prior_chat.stop(timeout=0):
+        raise RuntimeError('Previous chat worker still stopping; refusing replacement')
+    chat.transaction(chat.recover)
+    chat_worker = chat_agent.Worker()
+    app.state.chat_worker = chat_worker
+    app.state.chat_shutdown_complete = False
+    chat_worker.start()
     stop = threading.Event()
     worker = threading.Thread(target=task_plans.watch, args=(stop,), daemon=True)
-    worker.start()
     execution_worker = threading.Thread(target=task_runs.watch, args=(stop,), daemon=True)
-    execution_worker.start()
-    knowledge.start_worker()
     try:
+        worker.start()
+        execution_worker.start()
+        knowledge.start_worker()
         yield
     finally:
         stop.set()
+        app.state.chat_shutdown_complete = await asyncio.to_thread(chat_worker.stop)
+        if not app.state.chat_shutdown_complete:
+            log.error('Chat worker join timed out; shutdown is incomplete, no replacement allowed')
         await asyncio.to_thread(knowledge.stop_worker)
         await asyncio.to_thread(task_plans.recover)
         await asyncio.to_thread(task_runs.recover)
@@ -47,6 +58,7 @@ async def lifespan(app):
 
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
 app.include_router(workspace_api.router)
+app.include_router(chat_api.router)
 
 
 from fastapi.exceptions import RequestValidationError
@@ -95,6 +107,14 @@ class NewMeeting(BaseModel):
 
 class StartOpts(BaseModel):
     join: bool = False
+
+
+class CaptureRequest(BaseModel):
+    url: str = Field(min_length=8, max_length=4000)
+    target: str | None = Field(None, max_length=300)       # session name to open on the page
+    passcode: str | None = Field(None, max_length=200)     # used once, never stored
+    description: str | None = Field(None, max_length=5000)
+    title: str | None = Field(None, max_length=300)
 
 
 class NotesReady(BaseModel):
@@ -316,6 +336,38 @@ def stop(mid: str):
     return {"ok": True}
 
 
+@app.post("/api/meetings/{mid}/read")
+def mark_read(mid: str):
+    _must(mid)
+    db.update_meeting(mid, unread=0)
+    return {"ok": True}
+
+
+@app.post("/api/capture-url")
+def capture_url(body: CaptureRequest):
+    from . import url_capture
+    try:
+        return url_capture.submit(body.url, target=body.target, passcode=body.passcode,
+                                  description=body.description, title=body.title)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
+@app.get("/api/capture")
+def capture_list():
+    from . import url_capture
+    return {"jobs": url_capture.list_jobs()}
+
+
+@app.get("/api/capture/{key}")
+def capture_status(key: str):
+    from . import url_capture
+    s = url_capture.status(key)
+    if not s:
+        raise HTTPException(404, "capture not found")
+    return s
+
+
 @app.post("/api/meetings/{mid}/notes")
 def note(mid: str, body: Note):
     m = _must(mid)
@@ -336,7 +388,7 @@ def note(mid: str, body: Note):
 def reprocess(mid: str):
     with pipeline.recorder.lock:
         m = _must(mid)
-        if m["status"] in ("recording", "processing") or pipeline.recorder.active == mid:
+        if m["status"] in ("recording", "processing", "capturing") or pipeline.recorder.active == mid:
             raise HTTPException(409, "This meeting is recording or processing.")
         if not audio_retention.audio_available(m):
             raise HTTPException(409, "Recording audio expired or is missing. Transcript and notes are preserved.")
@@ -444,6 +496,8 @@ def main():
     db.init()
     prep.init()
     pipeline.recover()
+    from . import url_capture
+    url_capture.recover()
     threading.Thread(target=pipeline.worker, daemon=True).start()
     threading.Thread(target=pipeline.recorder.monitor, daemon=True).start()
     threading.Thread(target=calendar_watch.watch, daemon=True).start()

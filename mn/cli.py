@@ -5,6 +5,9 @@
   mn show <id> [--transcript]   summary (and optionally transcript) as markdown
   mn ask <id> <question...>     ask Cortex a question about one meeting
   mn zoom <id>                  check Snowhouse for the Zoom transcript now
+  mn capture-url <url> [--target NAME] [--passcode P] [--description D] [--title T] [--wait]
+                                headlessly capture a recorded session from a web page into a new meeting
+  mn capture-status [<job|id>]  progress of URL captures
   mn serve                      run the local app
   mn install | uninstall        start the app at login (launchd) / remove that
 """
@@ -58,6 +61,36 @@ def uninstall():
     print("uninstalled")
 
 
+def _api(method, path, body=None):
+    """Call the running local service (captures run there so they survive this process)."""
+    import requests
+    port = config.load()["port"]
+    try:
+        r = requests.request(method, f"http://127.0.0.1:{port}{path}", json=body, timeout=30)
+    except requests.ConnectionError:
+        sys.exit("Meeting Notes isn't running (start it with `mn install` or `mn serve`).")
+    if r.status_code >= 400:
+        try:
+            detail = r.json().get("detail")
+        except ValueError:
+            detail = r.text[:300]
+        sys.exit(f"error {r.status_code}: {detail}")
+    return r.json()
+
+
+def _wait_capture(key, as_json):
+    last = None
+    while True:
+        s = _api("GET", f"/api/capture/{key}")
+        line = s.get("meeting_progress") or s.get("progress") or s.get("state")
+        if not as_json and line != last:
+            print(f"  {line}", flush=True)
+            last = line
+        if s["state"] in ("done", "error"):
+            return s
+        time.sleep(5)
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(prog="mn", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -75,11 +108,60 @@ def main(argv=None):
     sub.add_parser("calendar-pull", help="fetch the calendar from Nova now")
     cn = sub.add_parser("connect", help="one-time browser sign-in to a Nova server (read-only access)")
     cn.add_argument("server", choices=["calendar", "slack", "drive"])
+    cu = sub.add_parser("capture-url", help="headlessly capture a recorded session from a web page")
+    cu.add_argument("url")
+    cu.add_argument("--target", help="name of the session/video to open on the page")
+    cu.add_argument("--passcode", help="page passcode (used once, never stored)")
+    cu.add_argument("--description", help="context saved as the meeting's first note")
+    cu.add_argument("--title", help="meeting title (default: target or page heading)")
+    cu.add_argument("--wait", action="store_true", help="wait until transcribed and summarized")
+    cu.add_argument("--json", action="store_true")
+    cs = sub.add_parser("capture-status", help="progress of URL captures")
+    cs.add_argument("key", nargs="?", help="job id or meeting id (default: all captures this session)")
+    cs.add_argument("--wait", action="store_true")
+    cs.add_argument("--json", action="store_true")
+    pv = sub.add_parser("publish-verify-images", help="create a synthetic 2x2 PNG test Google Doc to verify image publishing")
+    pv.add_argument("--confirm", action="store_true", help="required: really create the test Doc")
     a = p.parse_args(argv)
+    if a.cmd == "publish-verify-images":
+        if not a.confirm:
+            print("Refusing: this creates a test Google Doc in your Drive. Re-run with --confirm.")
+            return 2
+        from . import db, publish
+        db.init()
+        print(json.dumps(publish.verify_image_route(confirm=True), indent=2))
+        return 0
     if a.cmd == "install":
         return install()
     if a.cmd == "uninstall":
         return uninstall()
+
+    if a.cmd == "capture-url":
+        s = _api("POST", "/api/capture-url", {"url": a.url, "target": a.target, "passcode": a.passcode,
+                                             "description": a.description, "title": a.title})
+        if not a.json:
+            print(f"queued capture {s['job']} -> meeting {s['meeting_id']}")
+        if a.wait:
+            s = _wait_capture(s["job"], a.json)
+        if a.json:
+            return print(json.dumps(s, indent=1))
+        if s["state"] == "error":
+            sys.exit(f"capture failed: {s.get('error') or s.get('meeting_error')}")
+        if a.wait:
+            print(f"done: {s.get('title')}  (mn show {s['meeting_id']})")
+        return
+    if a.cmd == "capture-status":
+        if not a.key:
+            jobs = _api("GET", "/api/capture")["jobs"]
+            if a.json:
+                return print(json.dumps(jobs, indent=1))
+            for j in jobs:
+                print(f"{j['job']}  {j['meeting_id']}  [{j['state']}] {j.get('meeting_progress') or j.get('progress') or ''}  {j.get('title')}")
+            return
+        s = _wait_capture(a.key, a.json) if a.wait else _api("GET", f"/api/capture/{a.key}")
+        return print(json.dumps(s, indent=1) if a.json else
+                     f"{s['meeting_id']} [{s['state']}] {s.get('meeting_progress') or s.get('progress') or ''} "
+                     f"{s.get('error') or ''}  {s.get('title')}")
     db.init()
 
     if a.cmd == "connect":

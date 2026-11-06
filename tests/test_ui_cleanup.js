@@ -110,7 +110,7 @@ let items = [{ id: 'open-task', title: 'Open', body: 'Detail', workstream_id: 'c
   { id: 'done-new', title: 'New done', body: '', workstream_id: 'child', done: true, done_at: 200 },
   { id: 'outside-task', title: 'Outside', body: '', workstream_id: 'other', done: true, done_at: 300 }];
 let overviewRequests = [];
-let version = 0, writes = [], meetingCreates = [], authPosts = 0, authState = 'idle';
+let version = 0, writes = [], meetingCreates = [], pageCreates = [], authoringStarts = [], authPosts = 0, authState = 'idle';
 const pages = [{ id: 'deliverable', title: 'Child deliverable', workstream_id: 'child', workstream_name: 'Child', body: body('Output'), pinned: true, deliverable: true, revision: 0, pin_order: 0, updated_at: 1700000000 },
   { id: 'pinned', title: '<img onerror=bad> Pinned', workstream_id: 'atlas', workstream_name: 'Atlas', body: body('Pinned text'), pinned: true, revision: 0, pin_order: 0 }];
 const note = { id: 1, meeting_id: 'meeting-one', offset_s: 12, body: body('Timestamp original'), workstream_id: 'other', effective_workstream_id: 'other', revision: 0 };
@@ -140,6 +140,8 @@ win.fetch = async (url, options = {}) => {
     }
     else value = { items, version, suggested: [], slack_poll: { status: 'needs_signin', error: 'Long private diagnostics should not show' } };
   } else if (url === '/api/meetings') { meetingCreates.push(sent); value = { id: 'meeting-one' }; }
+  else if (url === '/api/note-pages' && options.method === 'POST') { pageCreates.push(sent); value = { id: 'new-document', ...sent, revision: 0 }; }
+  else if (url === '/api/chat/authoring/start') { authoringStarts.push(sent); value = { ref: sent.ref, state: { state: 'scoping_questions' }, version: 1 }; }
   else if (url === '/api/meetings/meeting-one') value = { meeting, notes: [note], segments: [], summaries: {}, recording: false, recorder: {}, folder: 'offline', my_names: [] };
   else if (url === '/api/meetings/meeting-one/document/activity') value = { ...documentNote, editor_epoch: 1 };
   else if (url === '/api/meetings/meeting-one/document/history') value = { revisions: [{ revision: 0, kind: 'original' }], next_before: null };
@@ -300,6 +302,19 @@ const input = (element, value, type = 'input') => { element.value = value; eleme
   doc.querySelector('#newMeeting').click(); await flush();
   assert.deepEqual(meetingCreates, [{ title: 'Meeting title', workstream_id: 'atlas', start_recording: true, join: false }]);
   assert.equal(win.location.hash, '#/m/meeting-one');
+  // + Document: a cancelled goal prompt creates nothing; a goal creates a deliverable page and starts authoring.
+  await navigate('#/w/atlas');
+  win.prompt = () => null; doc.querySelector('#newDocument').click(); await flush();
+  assert.equal(pageCreates.length, 0); assert.equal(authoringStarts.length, 0);
+  win.crypto = win.crypto || {}; if (!win.crypto.randomUUID) win.crypto.randomUUID = () => 'request-1';
+  win.prompt = () => '  Explain the Q3 pricing decision to finance  ';
+  doc.querySelector('#newDocument').click(); await flush();
+  assert.deepEqual(pageCreates.map(({ workstream_id, title, deliverable }) => ({ workstream_id, title, deliverable })),
+    [{ workstream_id: 'atlas', title: 'Explain the Q3 pricing decision to finance', deliverable: true }]);
+  assert.equal(authoringStarts.length, 1); assert.equal(authoringStarts[0].ref, 'page:new-document');
+  assert.equal(authoringStarts[0].goal, 'Explain the Q3 pricing decision to finance');
+  assert.equal(win.location.hash, '#/p/new-document');
+  await navigate('#/m/meeting-one');
   assert.equal(doc.querySelector('ul.notes a[href^="#/n/"]'), null);
   const meetingHeading = doc.querySelector('.meeting-heading');
   assert.ok(meetingHeading.querySelector('.meeting-copy'));

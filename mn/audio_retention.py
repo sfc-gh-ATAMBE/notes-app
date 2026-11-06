@@ -63,8 +63,10 @@ def audio_available(meeting):
                         if not isinstance(name, str) or not SESSION_AUDIO.fullmatch(name):
                             return False
                         info = os.stat(name, dir_fd=fd, follow_symlinks=False)
-                        if not stat.S_ISREG(info.st_mode) or info.st_size == 0:
+                        if not stat.S_ISREG(info.st_mode):
                             return False
+                        # Retention unlinks chunks; a zero-byte chunk is an aborted
+                        # capture and contributes no audio rather than signalling loss.
                 for name in os.listdir(fd):
                     if not pattern.fullmatch(name):
                         continue

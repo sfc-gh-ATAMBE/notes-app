@@ -68,7 +68,7 @@ class Recorder:
             current = self.active
             if current == mid:
                 return
-            if m["status"] == "processing":
+            if m["status"] in ("processing", "capturing"):
                 raise RuntimeError("This meeting is still processing.")
             if current:
                 log.info("switching recording %s -> %s", current, mid)
@@ -288,7 +288,10 @@ def process(mid):
             if db.get_meeting(mid)["title_is_placeholder"]:
                 stage("Generating title")
                 summarize.generate_title(mid, cfg)
-        db.update_meeting(mid, status="done", progress=None)
+        done = {"status": "done", "progress": None}
+        if db.get_meeting(mid).get("captured"):
+            done["unread"] = 1  # captured unattended: flag it until it's opened
+        db.update_meeting(mid, **done)
         try:
             try_zoom(mid)
         except Exception:

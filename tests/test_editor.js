@@ -122,7 +122,7 @@ const storage = () => { const data = new Map(); return { getItem: key => data.ge
 
   const element = window.document.createElement('div'); window.document.body.append(element);
   const controller = mount(element, { key: 'real-editor', document: initial, storage: storage(), searchRefs: async () => [], save: async (sent, revision) => ({ ...sent, revision: revision + 1 }) });
-  assert.ok(element.querySelector('.ProseMirror')); assert.equal(element.querySelectorAll('.rt-bar button').length, 12);
+  assert.ok(element.querySelector('.ProseMirror')); assert.equal(element.querySelectorAll('.rt-bar button').length, 14); // + Image, Image text
   assert.equal(element.querySelectorAll('.rt-bar .rt-icon').length, 11);
   for (const button of element.querySelectorAll('.rt-bar .rt-icon')) {
     assert.ok(button.querySelector('svg[aria-hidden="true"]')); assert.ok(button.getAttribute('aria-label'));

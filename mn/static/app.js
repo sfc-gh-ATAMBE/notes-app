@@ -558,6 +558,10 @@ async function startSignin(service) {
     authEmit(); authSchedule();
   }
 }
+window.MNChatAuth = async () => {
+  consumeAutoSignin();
+  return signin.uncertain ? refreshSignin() : startSignin('snowflake');
+};
 let signinChannel = null;
 try {
   if (typeof BroadcastChannel !== 'undefined') signinChannel = new BroadcastChannel('meeting-notes-signin');
@@ -909,7 +913,7 @@ async function home(tab = "home") {
     view.innerHTML = (tab === 'home' ? '<div class="row home-heading"><h2>Home</h2><div id="homeSignin"></div></div>' : '') + '<div class="home-grid"><div id="homeTasks"></div><aside id="homeRest"></aside></div><div id="calendarInsights"></div>';
     if (tab === 'home') mountHomeSignin();
     if (wantTodo) $('#homeTasks').append(todo.el);
-    $('#homeRest').innerHTML = `<div id="homeConnection" class="muted" role="status">Loading calendar...</div><button id="homeRetry">Retry calendar</button><div id="homeUpcoming"></div><div id="homeRecording"></div><div class="card row adhoc-card" ${full ? 'hidden' : ''}><input id="adhoc" class="text" placeholder="Meeting title (optional — generated from the discussion if blank)"><button id="adhocBtn" class="primary">Record now</button></div>`;
+    $('#homeRest').innerHTML = `<div id="homeConnection" class="muted" role="status">Loading calendar...</div><button id="homeRetry">Retry calendar</button><div id="homeUpcoming"></div><div id="homeRecording"></div><div id="homeCaptures"></div><div class="card row adhoc-card" ${full ? 'hidden' : ''}><input id="adhoc" class="text" placeholder="Meeting title (optional — generated from the discussion if blank)"><button id="adhocBtn" class="primary">Record now</button></div>`;
     $('#adhocBtn').onclick = async () => {
       const title = $('#adhoc').value;
       try {
@@ -931,7 +935,7 @@ async function home(tab = "home") {
     receive(state) {
       if (!current()) return;
       renderHomeState(state, full);
-      panel.delay = state.meetings.some(meeting => meeting.status === 'processing') ? 4000 : 15000;
+      panel.delay = state.meetings.some(meeting => meeting.status === 'processing' || meeting.status === 'capturing') ? 4000 : 15000;
       $('#homeConnection').textContent = '';
       $('#homeRetry').hidden = true;
     },
@@ -1010,6 +1014,7 @@ function renderHomeState(s, full) {
     matching?.focus({ preventScroll: true });
   }
   $("#homeRecording").innerHTML = s.recording ? `<div class="card row"><span class="rec">● Recording in progress</span><a href="#/m/${esc(s.recording)}">Open notes →</a></div>` : '';
+  if (!full) renderCaptures(s.meetings || []);
   $("#adhocBtn").textContent = s.recording ? 'Stop current & record new' : 'Record now';
   view.querySelectorAll("button[data-ev]").forEach((b) => (b.onclick = async () => {
     const e = JSON.parse(b.dataset.ev);
@@ -1022,6 +1027,46 @@ function renderHomeState(s, full) {
     } catch (err) { alertErr(err); }
     finally { b.disabled = false; }
   }));
+}
+
+// Captured sessions: a "capture from URL" form plus recent captures (unread first). The form is
+// mounted once so periodic refreshes never clear what's being typed; only the list re-renders.
+function renderCaptures(meetings) {
+  const box = $('#homeCaptures');
+  if (!box) return;
+  if (!box.querySelector('#captureForm')) {
+    box.innerHTML = `<div class="card capture-card"><div class="row"><strong>Captured sessions</strong><span class="muted" id="captureUnread"></span></div>
+      <details id="captureNew"><summary>Capture from URL</summary>
+        <form id="captureForm" class="capture-form">
+          <input class="text" name="url" type="url" required placeholder="Page URL (agenda, session or video page)">
+          <input class="text" name="target" placeholder="Session name to open (optional)">
+          <input class="text" name="passcode" type="password" autocomplete="off" placeholder="Passcode (optional, not stored)">
+          <input class="text" name="description" placeholder="Description / context (optional)">
+          <div class="row"><button class="primary" type="submit">Capture</button><span class="muted" id="captureNotice" role="status"></span></div>
+        </form></details><div id="captureList"></div></div>`;
+    $('#captureForm').onsubmit = async (ev) => {
+      ev.preventDefault();
+      const f = ev.target, btn = f.querySelector('button'), val = (n) => f.elements[n].value.trim() || null;
+      btn.disabled = true;
+      try {
+        await api('/api/capture-url', { method: 'POST', body: { url: val('url'), target: val('target'), passcode: val('passcode'), description: val('description') } });
+        f.reset();
+        $('#captureNotice').textContent = 'Queued. It will appear below and be marked unread when ready.';
+        homePanel?.refresh();
+      } catch (error) { $('#captureNotice').textContent = 'Could not queue: ' + error.message; }
+      finally { btn.disabled = false; }
+    };
+  }
+  const captured = meetings.filter(m => m.captured)
+    .sort((a, b) => (b.unread - a.unread) || ((b.rec_started_at || b.created_at || 0) - (a.rec_started_at || a.created_at || 0)))
+    .slice(0, 12);
+  const unread = meetings.filter(m => m.unread).length;
+  $('#captureUnread').textContent = unread ? `${unread} unread` : '';
+  $('#captureList').innerHTML = captured.map(m => {
+    const busy = m.status === 'capturing' || m.status === 'processing';
+    const state = busy ? (m.progress || m.status) : m.status === 'error' ? 'Failed' : '';
+    return `<div class="capture-row${m.unread ? ' unread' : ''}">${m.unread ? '<span class="unread-dot" aria-label="Unread"></span>' : ''}<a href="#/m/${esc(m.id)}">${esc(m.title)}</a><span class="muted">${esc(fmtDate(m.rec_started_at || m.created_at))}${state ? ' · ' + esc(state) : ''}</span></div>`;
+  }).join('') || '<div class="muted">No captured sessions yet.</div>';
 }
 
 async function todoArchive() {
@@ -1102,7 +1147,11 @@ async function openNotes(mid, token) {
   disposeEditors(); delete view.dataset.meeting; workspaceUI.epoch++;
   history.pushState(null, "", `#/m/${encodeURIComponent(mid)}`);
   renderedHash = location.hash;
+  const chatHash = location.hash;
+  if (typeof window !== 'undefined') window.dispatchEvent(new CustomEvent('mn:route-pending'));
   await renderNotesThenJoin(mid, token);
+  if (typeof window !== 'undefined' && window.MNChat && location.hash === chatHash)
+    window.dispatchEvent(new CustomEvent('mn:route-success', { detail: { target: window.MNWorkspaceChat.target('document:' + mid, mid) } }));
 }
 
 async function startNotes(mid, join) {
@@ -1149,6 +1198,7 @@ async function meeting(mid) {
   const d = await api(`/api/meetings/${encodeURIComponent(mid)}`);
   if (location.hash !== notesHash) throw new Error("Notes navigation changed; meeting was not joined.");
   const m = d.meeting;
+  if (m.unread && m.status === 'done') api(`/api/meetings/${encodeURIComponent(mid)}/read`, { method: 'POST' }).catch(() => {});
   const persistentNote = view.dataset.meeting === mid ? $('#note') : null;
   const transcriptOpen = view.dataset.meeting === mid ? $('#transcript')?.open : d.recording;
   view.dataset.meeting = mid;
@@ -1168,7 +1218,7 @@ async function meeting(mid) {
       </div>
     </div>
     <div id="meetingAssignment"></div>
-    ${m.status === "processing" ? progressBar(m) : ""}
+    ${m.status === "processing" || m.status === "capturing" ? progressBar(m) : ""}
     ${m.error ? `<div class="card err">${esc(m.error)}</div>` : ""}
     ${m.cal_uid ? `<div class="card compact-background" id="prepCard"><div class="row"><strong>Background</strong><span class="muted" id="prepStatus">…</span></div><details open><summary>Background details</summary><div id="prepBody"></div></details></div>` : ''}
     <div class="grid" style="margin-top:16px">
@@ -1179,10 +1229,7 @@ async function meeting(mid) {
           <div id="note" tabindex="0"></div>
         </div>
 
-        ${d.segments.length ? `<div class="card">
-          <strong>Ask this meeting</strong>
-          <div class="row" style="margin-top:8px"><input id="question" class="text" placeholder="e.g. What did we decide about the budget?"><button id="askBtn">Ask</button></div>
-          <div class="answer md" id="answer"></div></div>` : ""}
+        ${d.segments.length ? `<div class="card"><button id="askTranscript">Ask about the transcript</button></div>` : ""}
         <div class="card muted">
           <details class="meeting-actions"><summary aria-label="More meeting actions">…</summary><div>${m.status !== "recording" && m.status !== "scheduled" ? `${d.audio_available && m.status !== "processing" ? `<button id="reprocess">Re-transcribe</button> ` : `<span>${m.audio_deleted_at ? "Audio expired; transcript and notes are preserved." : "Audio unavailable or processing."}</span> `}<button id="zoom">Check Zoom transcript</button>` : ""}</div></details></div>
       </div>
@@ -1225,12 +1272,11 @@ async function meeting(mid) {
     await meetingEditors(mid, d);
   }
 
-  const askBtn = $("#askBtn");
-  if (askBtn) askBtn.onclick = async () => {
-    askBtn.disabled = true; $("#answer").textContent = "Thinking…";
-    try { $("#answer").innerHTML = md((await api(`/api/meetings/${encodeURIComponent(mid)}/ask`, { method: "POST", body: { question: $("#question").value } })).answer, names); }
-    catch (e) { $("#answer").textContent = e.message; }
-    askBtn.disabled = false;
+  const askTranscript = $('#askTranscript');
+  if (askTranscript) askTranscript.onclick = () => {
+    const source = m.transcript_source || d.segments[0]?.source || 'local';
+    window.MNChat?.navigate(window.MNWorkspaceChat.target('transcript:' + mid + ':' + source, m.title + ' - transcript'));
+    window.MNChat?.open();
   };
 
   if (d.recording) {
@@ -1259,7 +1305,7 @@ async function meeting(mid) {
     }, 1000);
   }
   // Keep refreshing while processing, unless the user is typing.
-  if (m.status === "processing") timer = setTimeout(() => { if (!typing() && !MNEditor.pending()) meeting(mid); else timer = setTimeout(() => { if (!MNEditor.pending()) meeting(mid); }, 5000); }, 5000);
+  if (m.status === "processing" || m.status === "capturing") timer = setTimeout(() => { if (!typing() && !MNEditor.pending()) meeting(mid); else timer = setTimeout(() => { if (!MNEditor.pending()) meeting(mid); }, 5000); }, 5000);
 }
 
 // Click any timestamp to jump to that point in the transcript.
@@ -1292,7 +1338,19 @@ function route() {
   todo.signinBusy = false;
   if (liveES) { liveES.close(); liveES = null; }
   disposeTaskWorkspace();
-  const h = location.hash;
+  if (typeof window !== 'undefined') window.dispatchEvent(new CustomEvent('mn:route-pending'));
+  const h = location.hash, routeEpoch = navigationEpoch;
+  const routeSuccess = () => {
+    if (typeof window === 'undefined' || !window.MNChat) return;
+    if (routeEpoch !== navigationEpoch || location.hash !== h) return;
+    let ref = null;
+    const page = h.match(/^#\/p\/([^/]+)$/), component = h.match(/^#\/m\/([^?]+)\?component=(summary|transcript)&source=(\w+)$/);
+    if (page) ref = 'page:' + decodeURIComponent(page[1]);
+    else if (component) ref = component[2] + ':' + decodeURIComponent(component[1]) + ':' + component[3];
+    else if (view.dataset.meeting && /^#\/m\//.test(h)) ref = 'document:' + view.dataset.meeting;
+    window.dispatchEvent(new CustomEvent('mn:route-success', { detail: { hash: h,
+      target: ref ? window.MNWorkspaceChat.target(ref, view.querySelector('h2')?.textContent || workspaceUI.chatEditor?.controller.session.document.title || ref) : null } }));
+  };
   let m;
   if (MNEditor.internalRef(h)) { openContextRef(MNEditor.internalRef(h)).catch(alertErr); }
   else if ((m = h.match(/^#\/m\/([A-Za-z0-9_-]+)\?component=(summary|transcript)&source=(local|zoom|zoom_native|live)$/))) {
@@ -1313,26 +1371,27 @@ function route() {
         panel.textContent = 'Original generated resource (read-only): ' + source;
         panel.append(MNEditor.render(MNEditor.fromMarkdown(data.markdown)));
       }
-    }).catch(alertErr);
+    }).then(routeSuccess).catch(alertErr);
   }
   else if ((m = h.match(/^#\/m\/([^?]+)(?:\?(?:join=([A-Za-z0-9_-]+)|block=([A-Za-z0-9-]+)))?$/))) {
     const mid = decodeURIComponent(m[1]), token = m[2];
     // Remove the one-shot token before any refresh; only this navigation may consume it.
     if (token) history.replaceState(null, "", `#/m/${encodeURIComponent(mid)}`);
     renderedHash = location.hash;
+    const blockId = m[3];
     renderNotesThenJoin(mid, token).then(() => {
-      if (m[3]) {
-        const block = view.querySelector(`[data-block-id="${CSS.escape(m[3])}"]`);
+      if (blockId) {
+        const block = view.querySelector(`[data-block-id="${CSS.escape(blockId)}"]`);
         if (block) block.scrollIntoView({ block: 'center' });
-        else openContextRef('document:' + mid + ':' + m[3]).catch(alertErr);
+        else openContextRef('document:' + mid + ':' + blockId).catch(alertErr);
       }
-    }).catch(alertErr);
+    }).then(() => { if (routeEpoch !== navigationEpoch || typeof window === 'undefined' || !window.MNChat) return; if (token) window.dispatchEvent(new CustomEvent('mn:route-success', { detail: { target: window.MNWorkspaceChat.target('document:' + mid, mid) } })); else routeSuccess(); }).catch(alertErr);
   }
-  else if ((m = h.match(/^#\/search\/(.+)$/))) search(decodeURIComponent(m[1])).catch((e) => (view.textContent = e.message));
-  else if ((m = h.match(/^#\/w\/([^/]+)\/archive$/))) workspaceHome(decodeURIComponent(m[1]), true).catch(alertErr);
-  else if (h === '#/archive') todoArchive().catch(alertErr);
-  else if ((m = h.match(/^#\/w\/([^/]+)$/))) workspaceHome(decodeURIComponent(m[1])).catch(alertErr);
-  else if ((m = h.match(/^#\/p\/([^/]+)$/))) notePage(decodeURIComponent(m[1])).catch(alertErr);
+  else if ((m = h.match(/^#\/search\/(.+)$/))) search(decodeURIComponent(m[1])).then(routeSuccess).catch((e) => (view.textContent = e.message));
+  else if ((m = h.match(/^#\/w\/([^/]+)\/archive$/))) workspaceHome(decodeURIComponent(m[1]), true).then(routeSuccess).catch(alertErr);
+  else if (h === '#/archive') todoArchive().then(routeSuccess).catch(alertErr);
+  else if ((m = h.match(/^#\/w\/([^/]+)$/))) workspaceHome(decodeURIComponent(m[1])).then(routeSuccess).catch(alertErr);
+  else if ((m = h.match(/^#\/p\/([^/]+)$/))) notePage(decodeURIComponent(m[1])).then(routeSuccess).catch(alertErr);
   else if ((m = h.match(/^#\/n\/([^/]+)\/(\d+)$/))) {
     const mid = decodeURIComponent(m[1]), nid = m[2];
     history.replaceState(null, '', `#/m/${encodeURIComponent(mid)}`);
@@ -1341,15 +1400,15 @@ function route() {
       const note = await api(`/api/meetings/${encodeURIComponent(mid)}/notes/${nid}`);
       const block = note.block_ids?.[0];
       if (block) view.querySelector(`[data-block-id="${CSS.escape(block)}"]`)?.scrollIntoView({ block: 'center' });
-    }).catch(alertErr);
+    }).then(() => { if (routeEpoch === navigationEpoch && typeof window !== 'undefined' && window.MNChat) window.dispatchEvent(new CustomEvent('mn:route-success', { detail: { target: window.MNWorkspaceChat.target('document:' + mid, mid) } })); }).catch(alertErr);
   }
-  else if ((m = h.match(/^#\/task\/([A-Za-z0-9_-]+)$/))) taskWorkspace(m[1]).catch(alertErr);
-  else if ((m = h.match(/^#\/(resource|client|concept|person)\/([A-Za-z0-9_-]+)$/))) { disposeEditors(); graphNodeDetail(m[1] + ':' + m[2], view).catch(alertErr); }
-  else if (h === '#/graph') knowledgeGraph().catch(alertErr);
-  else if (h === '#/tasks') home('tasks').catch(alertErr);
-  else if (h === "#/todos") workspaceHome().catch(alertErr);
-  else if (h === "#/upcoming") home("upcoming").catch(alertErr);
-  else home().catch(alertErr);
+  else if ((m = h.match(/^#\/task\/([A-Za-z0-9_-]+)$/))) taskWorkspace(m[1]).then(routeSuccess).catch(alertErr);
+  else if ((m = h.match(/^#\/(resource|client|concept|person)\/([A-Za-z0-9_-]+)$/))) { disposeEditors(); graphNodeDetail(m[1] + ':' + m[2], view).then(routeSuccess).catch(alertErr); }
+  else if (h === '#/graph') knowledgeGraph().then(routeSuccess).catch(alertErr);
+  else if (h === '#/tasks') home('tasks').then(routeSuccess).catch(alertErr);
+  else if (h === "#/todos") workspaceHome().then(routeSuccess).catch(alertErr);
+  else if (h === "#/upcoming") home("upcoming").then(routeSuccess).catch(alertErr);
+  else home().then(routeSuccess).catch(alertErr);
 }
 let renderedHash = location.hash;
 let navigationEpoch = 0;

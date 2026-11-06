@@ -12,12 +12,28 @@
     <a href="#/" class="brand">Meeting Notes</a>
     <nav id="tabs" aria-label="Main navigation"><a href="#/" data-tab="home">Home</a><div id="notesNavigation" class="notes-navigation"><a href="#/todos" data-tab="todos">Notes</a><button id="notesToggle" type="button" aria-label="Choose a parent workstream" aria-expanded="false" aria-controls="notesParents">&#9662;</button><div id="notesParents" class="notes-parents" hidden></div></div><a href="#/tasks" data-tab="tasks">TODO</a><a href="#/upcoming" data-tab="upcoming">Upcoming</a><a href="#/graph" data-tab="graph">Knowledge Graph</a></nav>
     <form id="searchForm"><input id="q" type="search" placeholder="Search all meetings…"></form>
+    <button id="chatToggle" type="button" aria-controls="chatSidebar" aria-expanded="false">Chat</button>
     <span id="recBadge" class="rec hidden">● Recording</span>
   </header>
   <main id="view"></main>
+  <aside id="chatSidebar" class="chat-sidebar" aria-label="Global conversation" hidden>
+    <div id="chatResize" class="chat-resize" role="separator" tabindex="0" aria-label="Resize chat" aria-orientation="vertical" aria-valuemin="300" aria-valuemax="640" aria-valuenow="380"></div>
+    <div class="row"><strong>Conversation</strong><button id="chatClose" type="button" aria-label="Collapse chat">Close</button></div>
+    <div id="chatContext" class="chat-context">No active page</div>
+    <label>History <select id="chatConversations" aria-label="Choose current or archived conversation"></select></label>
+    <div class="row"><button id="chatNew" type="button">New conversation</button><button id="chatRefresh" type="button">Reconnect</button></div>
+    <details><summary>Page changes / activity</summary><ul id="chatNavigation"></ul><ul id="chatProgress"></ul></details>
+    <button id="chatOlder" type="button" hidden>Older messages</button>
+    <div id="chatHistory" class="chat-history" aria-label="Conversation messages"></div>
+    <p id="chatStatus" class="muted" role="status" aria-live="polite">Loading conversation...</p>
+    <div class="row"><button id="chatCancel" type="button" hidden>Cancel turn</button><button id="chatSignin" type="button" hidden>Sign in to Snowflake</button><button id="chatRetrySession" type="button" hidden>Retry this turn</button><button id="chatRetryRequest" type="button" hidden>Retry same send</button></div>
+    <form id="chatForm"><label for="chatComposer">Message</label><textarea id="chatComposer" rows="3" maxlength="12000" placeholder="Ask about the saved page..."></textarea><button id="chatSend" class="primary" type="submit" disabled>Send</button></form>
+  </aside>
   <script src="/static/editor.js"></script>
   <script src="/static/workspace.js"></script>
   <script src="/static/knowledge.js"></script>
+  <script src="/static/chat.js"></script>
+  <script src="/static/publish.js"></script>
   <script src="/static/app.js"></script>
 </body>
 </html>

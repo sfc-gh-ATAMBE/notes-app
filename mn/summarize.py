@@ -7,6 +7,10 @@ import uuid
 from . import config, db, snow, todo_evidence, speakers
 from .deadlines import DEADLINE_POLICY, extracted_due_date, source_date
 
+# Summaries are user-facing: wait for the shared Snowflake query slot instead of failing when a
+# background job (knowledge graph, overview, Slack poll) holds it.
+SLOT_WAIT = 180
+
 
 def fmt_ts(sec):
     sec = int(max(sec or 0, 0))
@@ -161,7 +165,7 @@ def synthesize_document(mid, snapshot, meeting, cfg):
         for index, section in enumerate(sections[:24]):
             prompt = SECTION_PROMPT.format(guidance=evidence['speaker_guidance'],
                                            transcript=json.dumps(section))
-            part = snow.complete_existing(prompt, max_tokens=1600, timeout=60).strip()
+            part = snow.complete_existing(prompt, max_tokens=1600, timeout=60, slot_wait=SLOT_WAIT).strip()
             with db.connect() as con:
                 documents.retain_source(con, mid, 'generated_section_response',
                     {'generation': snapshot['document']['generation'], 'first_idx': section[0]['idx'],
@@ -181,7 +185,7 @@ def synthesize_document(mid, snapshot, meeting, cfg):
     evidence['coverage'] = {'segments_total': len(snapshot['segments']), 'segments_represented': used_segments,
                             'bounded': True, 'condensed': bool(condensed)}
     snapshot['condensed_sections'] = condensed
-    raw = snow.complete_existing(DOCUMENT_PROMPT + json.dumps(evidence), max_tokens=8192, timeout=60)
+    raw = snow.complete_existing(DOCUMENT_PROMPT + json.dumps(evidence), max_tokens=8192, timeout=60, slot_wait=SLOT_WAIT)
     with db.connect() as con:
         documents.retain_source(con, mid, 'generated_response', {'generation': snapshot['document']['generation'],
                                 'source_hash': snapshot['source_hash'], 'response': raw})

@@ -101,9 +101,9 @@ def start_signin():
 
 
 def complete_existing(prompt: str, model: str | None = None, max_tokens: int = 8192,
-                      *, timeout: int | None = None) -> str:
+                      *, timeout: int | None = None, slot_wait: float | None = None) -> str:
     try:
-        return complete(prompt, model, max_tokens, existing_session_only=True, timeout=timeout)
+        return complete(prompt, model, max_tokens, existing_session_only=True, timeout=timeout, slot_wait=slot_wait)
     except snowflake.connector.Error as exc:
         if str(getattr(exc, 'sqlstate', '')).startswith(('08', '28')) or getattr(exc, 'errno', None) in (390110, 390111, 390112, 390114):
             with _lock:
@@ -113,14 +113,14 @@ def complete_existing(prompt: str, model: str | None = None, max_tokens: int = 8
 
 
 def complete(prompt: str, model: str | None = None, max_tokens: int = 8192,
-             *, existing_session_only=False, timeout=None) -> str:
+             *, existing_session_only=False, timeout=None, slot_wait=None) -> str:
     cfg = config.load()
     if existing_session_only:
         with _lock:
             conn = _conns.get(cfg["snowflake_role"])
             if conn is None or conn.is_closed():
                 raise SessionRequired("Sign in to Snowflake to enable Slack suggestions.")
-        query = lambda role, sql, params: _query_existing(conn, sql, params, timeout=timeout)
+        query = lambda role, sql, params: _query_existing(conn, sql, params, timeout=timeout, slot_wait=slot_wait)
     else:
         query = _query
     rows = query(
@@ -135,9 +135,10 @@ def complete(prompt: str, model: str | None = None, max_tokens: int = 8192,
     return out
 
 
-def _query_existing(conn, sql, params, *, timeout=None):
+def _query_existing(conn, sql, params, *, timeout=None, slot_wait=None):
     # Never reconnect here: even an expired session must fail without opening an SSO browser.
-    wait = min(timeout, 5) if timeout is not None else 5
+    # Background jobs give up quickly (5s); user-facing work like summaries may wait longer.
+    wait = slot_wait if slot_wait is not None else (min(timeout, 5) if timeout is not None else 5)
     if not _query_lock.acquire(timeout=wait):
         raise QueryBusy('Existing-session query slot is busy')
     cur = None

@@ -7,13 +7,34 @@ from urllib.parse import urlsplit
 
 MAX_BYTES = 200_000
 EMPTY = {"type": "doc", "content": [{"type": "paragraph"}]}
-BLOCKS = {"paragraph", "heading", "bulletList", "orderedList", "taskList", "blockquote", "codeBlock"}
+BLOCKS = {"paragraph", "heading", "bulletList", "orderedList", "taskList", "blockquote", "codeBlock", "image"}
 CHILDREN = {
     "doc": BLOCKS, "paragraph": {"text", "hardBreak"}, "heading": {"text", "hardBreak"},
     "bulletList": {"listItem"}, "orderedList": {"listItem"}, "taskList": {"taskItem"},
     "listItem": BLOCKS, "taskItem": BLOCKS, "blockquote": BLOCKS, "codeBlock": {"text"},
-    "text": set(), "hardBreak": set(),
+    "text": set(), "hardBreak": set(), "image": set(),
 }
+IMAGE_ATTRS = {"asset", "alt", "caption", "width", "height"}
+
+
+def image_attrs(attrs):
+    """Local asset reference only; a src/URL is never persisted (derived at render)."""
+    if set(attrs) - IMAGE_ATTRS or not isinstance(attrs.get("asset"), str) or not re.fullmatch(r"[0-9a-f]{32}", attrs["asset"]):
+        raise ValueError("Invalid image node")
+    if not isinstance(attrs.get("alt", ""), str) or len(attrs.get("alt", "")) > 500:
+        raise ValueError("Invalid image alt text")
+    if attrs.get("caption") is not None and (not isinstance(attrs["caption"], str) or len(attrs["caption"]) > 1000):
+        raise ValueError("Invalid image caption")
+    for field in ("width", "height"):
+        value = attrs.get(field)
+        if value is not None and (type(value) is not int or not 1 <= value <= 8192):
+            raise ValueError("Invalid image dimensions")
+
+
+def image_text(attrs):
+    """Plain text for overviews/emptiness: an image-only document is never blank."""
+    parts = [value.strip() for value in (attrs.get("alt") or "", attrs.get("caption") or "") if value and value.strip()]
+    return " - ".join(dict.fromkeys(parts)) or "[Image]"
 
 
 def safe_url(value):
@@ -91,6 +112,9 @@ def validate(document):
                     raise ValueError('Invalid legacy identity')
                 if timing.get('workstreamId') is not None and (not isinstance(timing['workstreamId'], str) or len(timing['workstreamId']) > 200):
                     raise ValueError('Invalid timing workstream')
+        if kind == "image":
+            image_attrs(attrs)
+            allowed = IMAGE_ATTRS
         if set(attrs) - allowed:
             raise ValueError("Unsupported node attributes")
         if kind == "heading" and (type(attrs.get("level")) is not int or attrs["level"] not in (1, 2, 3)):
@@ -116,7 +140,7 @@ def validate(document):
             if not isinstance(mark, dict) or set(mark) - {"type", "attrs"}:
                 raise ValueError("Invalid text mark")
             name = mark.get("type")
-            if name not in {"bold", "italic", "underline", "code", "link"} or name in seen:
+            if name not in {"bold", "italic", "underline", "code", "link", "citation"} or name in seen:
                 raise ValueError("Unsupported text mark")
             seen.add(name)
             values = mark.get("attrs", {})
@@ -127,6 +151,8 @@ def validate(document):
                     raise ValueError("Unsafe link")
                 if values.get("target") not in (None, "_blank") or values.get("rel") not in (None, "noopener noreferrer nofollow", "noopener noreferrer") or values.get("class") is not None or values.get("title") is not None:
                     raise ValueError("Unsupported link attributes")
+            elif name == "citation":
+                citation_attrs(values)
             elif values:
                 raise ValueError("Unsupported mark attributes")
         content = node.get("content", [])
@@ -145,6 +171,51 @@ def validate(document):
     return document
 
 
+CITATION_STATUSES = ("cited", "assumption", "unverified")
+
+
+def citation_attrs(values):
+    """Claim marker: opaque citation record IDs only; never prose, numbers or URLs."""
+    if set(values) - {"ids", "status"} or values.get("status", "cited") not in CITATION_STATUSES:
+        raise ValueError("Invalid citation mark")
+    ids = values.get("ids") or ""
+    if not isinstance(ids, str):
+        raise ValueError("Invalid citation mark")
+    parts = ids.split(" ") if ids else []
+    if values.get("status", "cited") == "cited":
+        if not parts or len(parts) > 8 or len(set(parts)) != len(parts) or not all(re.fullmatch(r"[0-9a-f]{32}", part) for part in parts):
+            raise ValueError("Invalid citation IDs")
+    elif parts:
+        raise ValueError("Assumption/unverified claims carry no citation IDs")
+    return parts
+
+
+def citation_numbers(document):
+    """Endnote numbers derive from document order at render time, never stored prose."""
+    numbers = {}
+
+    def visit(node):
+        for mark in node.get("marks", []):
+            if mark.get("type") == "citation":
+                for key in citation_attrs(mark.get("attrs", {})):
+                    numbers.setdefault(key, len(numbers) + 1)
+        for child in node.get("content", []):
+            visit(child)
+    visit(document)
+    return numbers
+
+
+def citation_suffix(marks, numbers):
+    for mark in marks:
+        if mark["type"] == "citation":
+            attrs = mark.get("attrs", {})
+            status = attrs.get("status", "cited")
+            if status != "cited":
+                return " [" + status + "]"
+            return "".join("[" + str(numbers[key]) + "]" for key in citation_attrs(attrs))
+    return ""
+
+
 def _inline(text):
     """Convert legacy inline Markdown, retaining literal unsupported syntax and unsafe links."""
     pattern = re.compile(r"\[([^\]\n]+)\]\(([^)\s]+)\)|\*\*(.+?)\*\*|\+\+(.+?)\+\+|\*([^*\n]+)\*|`([^`\n]+)`")
@@ -152,7 +223,10 @@ def _inline(text):
     for match in pattern.finditer(text):
         if match.start() > at:
             nodes.append({"type": "text", "text": text[at:match.start()]})
-        if match[1] and safe_url(match[2]):
+        if match[1] and match.start() and text[match.start() - 1] == "!":
+            # Markdown images (remote or local) never become nodes or links on import.
+            children, mark = [{"type": "text", "text": match[0]}], None
+        elif match[1] and safe_url(match[2]):
             children, mark = _inline(match[1]), {"type": "link", "attrs": {"href": match[2]}}
         elif match[1]:
             children, mark = [{"type": "text", "text": match[0]}], None
@@ -206,8 +280,24 @@ def from_markdown(text):
     return {"type": "doc", "content": blocks or [{"type": "paragraph"}]}
 
 
-def to_markdown(document, plain=False, annotations=False):
+def to_markdown(document, plain=False, annotations=False, asset_paths=None):
     validate(document)
+    numbers = citation_numbers(document)
+    # One marker per claim: a claim split across adjacent text nodes (e.g. bold
+    # inside it) renders its numbers once, after the last fragment.
+    suppress = set()
+
+    def claim(node):
+        return next((mark for mark in node.get("marks", []) if mark["type"] == "citation"), None) if node.get("type") == "text" else None
+
+    def scan(node):
+        children = node.get("content", [])
+        for left, right in zip(children, children[1:]):
+            if claim(left) is not None and claim(left) == claim(right):
+                suppress.add(id(left))
+        for child in children:
+            scan(child)
+    scan(document)
 
     def render(node):
         rendered = render_node(node)
@@ -221,8 +311,9 @@ def to_markdown(document, plain=False, annotations=False):
         kind, children = node["type"], node.get("content", [])
         if kind == "text":
             text = node["text"]
+            suffix = "" if id(node) in suppress else citation_suffix(node.get("marks", []), numbers)
             if plain:
-                return text
+                return text + suffix
             marks = node.get("marks", [])
             if any(mark["type"] == "code" for mark in marks):
                 fence = "`" * (max((len(x) for x in re.findall(r"`+", text)), default=0) + 1)
@@ -237,9 +328,17 @@ def to_markdown(document, plain=False, annotations=False):
                 elif name == "link":
                     url = mark["attrs"]["href"].replace("(", "%28").replace(")", "%29")
                     text = f"[{text}]({url})"
-            return text
+            return text + suffix
         if kind == "hardBreak":
             return "\n" if plain else "  \n"
+        if kind == "image":
+            attrs = node["attrs"]
+            if plain:
+                return image_text(attrs)
+            alt = re.sub(r"([\\\[\]])", r"\\\1", re.sub(r"\s+", " ", attrs.get("alt") or ""))
+            path = (asset_paths or {}).get(attrs["asset"], "assets/" + attrs["asset"])
+            caption = re.sub(r"([\\`*_\[\]<>#+])", r"\\\1", re.sub(r"\s+", " ", attrs.get("caption") or "").strip())
+            return f"![{alt}]({path})" + (f"\n*{caption}*" if caption else "")
         inner = "".join(map(render, children))
         if kind in {"paragraph", "heading"}:
             return ("#" * node.get("attrs", {}).get("level", 1) + " " if kind == "heading" and not plain else "") + inner

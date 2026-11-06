@@ -3,7 +3,7 @@ from typing import Any
 
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, Field, ConfigDict
+from pydantic import BaseModel, Field, ConfigDict, StrictBool
 
 from . import db, richdoc, workspace
 
@@ -48,6 +48,7 @@ class PageCreate(StrictBody):
     title: str = Field("Untitled note", min_length=1, max_length=500)
     workstream_id: str = "other"
     body: dict = Field(default_factory=lambda: richdoc.from_markdown(""))
+    deliverable: StrictBool = False
 
 
 class NoteEdit(StrictBody):
@@ -714,7 +715,7 @@ def edit_stream(key: str, body: RevisionEdit):
 @router.post("/api/note-pages")
 def create_page(body: PageCreate):
     def create():
-        page = workspace.create_page(body.title, body.workstream_id, body.body)
+        page = workspace.create_page(body.title, body.workstream_id, body.body, deliverable=body.deliverable)
         workspace.export_page(page)
         return page
     return operation(create)
@@ -738,7 +739,12 @@ def edit_page(key: str, body: RevisionEdit):
 def export_page(key: str):
     def export():
         page = workspace.read_page(key)
-        return {"markdown": "# " + page["title"] + "\n\n" + richdoc.to_markdown(page["body"]), "id": key, "revision": page["revision"]}
+        from . import chat_apply
+        with db.connect() as con:
+            sections = chat_apply.markdown_sections(con, 'page:' + key)
+        # Endnotes then Sources consulted last; same citation model as local exports.
+        return {"markdown": "# " + page["title"] + "\n\n" + richdoc.to_markdown(page["body"]) + ("\n\n" + sections if sections else ""),
+                "id": key, "revision": page["revision"]}
     return operation(export)
 
 
@@ -785,3 +791,9 @@ def edit_note(mid: str, nid: int, body: NoteEdit):
         summarize.export_markdown(mid)
         return result
     return operation(update)
+
+
+from . import assets_api  # noqa: E402  Step 6 image assets share this router's guards.
+router.include_router(assets_api.router)
+from . import publish_api  # noqa: E402  Step 7 explicit Google Docs publish shares these guards.
+router.include_router(publish_api.router)

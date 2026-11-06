@@ -202,6 +202,8 @@ def validate_links(con, body, previous=None):
     for _, target, _ in links(body):
         if target not in retained and resolve(con, target)['availability'] == 'missing':
             raise ValueError('Internal link target not found: ' + target)
+    from . import assets
+    assets.validate_refs(con, body)  # Images may only reference stored assets.
 
 
 def replace_index(con, source_ref, body):

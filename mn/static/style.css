@@ -1,3 +1,23 @@
+/* Persistent chat is outside the route renderer; narrow layouts use an overlay drawer. */
+.chat-sidebar { position:fixed; right:0; top:78px; bottom:0; width:var(--chat-width,380px); z-index:5; display:flex; flex-direction:column; gap:8px; padding:16px; border-left:1px solid var(--line); background:var(--surface); box-shadow:var(--shadow-menu); min-width:0; overflow:hidden; }
+.chat-sidebar > * { min-width:0; flex-shrink:0; }
+.chat-sidebar .row { flex-wrap:wrap; }
+.chat-sidebar label { display:block; }
+.chat-sidebar select, #chatComposer { width:100%; }
+.chat-sidebar details { max-height:120px; overflow:auto; }
+.chat-sidebar ul { padding-left:20px; margin:4px 0; }
+.chat-context { padding:8px; background:var(--accent-soft); border-radius:var(--radius-sm); overflow-wrap:anywhere; max-height:80px; overflow:auto; }
+.chat-history { flex:1 1 auto; min-height:80px; overflow:auto; overscroll-behavior:contain; }
+.chat-message { border-bottom:1px solid var(--line); padding:12px 0; }
+.chat-message > a { display:block; font-size:12px; }
+.chat-text { white-space:pre-wrap; overflow-wrap:anywhere; margin:6px 0; }
+#chatStatus { margin:0; max-height:100px; overflow:auto; overflow-wrap:anywhere; }
+#chatComposer { resize:vertical; min-height:60px; max-height:180px; }
+.chat-resize { position:absolute; left:0; top:0; bottom:0; width:6px; cursor:col-resize; touch-action:none; }
+.chat-resize:focus-visible { outline:2px solid var(--focus-color); outline-offset:-2px; }
+@media (min-width:1001px) { body.chat-open #view { margin-right:calc(var(--chat-width,380px) + 16px); } body.chat-open .workspace-layout { grid-template-columns:minmax(0,1fr); } body.chat-open .workstream-tree { display:none; } }
+@media (max-width:1000px) { .chat-sidebar { top:0; width:min(100vw,460px); max-width:100vw; } .chat-resize { display:none; } }
+
 /* Shared light theme and controls. Component geometry stays local below. */
 :root {
   --bg:#f3f6fa;
@@ -188,6 +208,12 @@ form.graph-suggestion > h3, form.graph-suggestion > p, form.graph-suggestion > l
 .adhoc-card { align-items:stretch; }
 .adhoc-card input { flex:1 1 180px; width:auto; }
 .adhoc-card button { flex:0 1 auto; }
+.capture-card .capture-form { display:grid; gap:var(--space-2, 8px); margin:8px 0; }
+.capture-card summary { cursor:pointer; margin-top:6px; }
+.capture-row { display:flex; flex-wrap:wrap; align-items:baseline; gap:6px; padding:6px 0; border-top:1px solid var(--line); overflow-wrap:anywhere; }
+.capture-row.unread a, .workspace-entry.unread a { font-weight:700; }
+.unread-dot { display:inline-block; width:8px; height:8px; border-radius:50%; background:var(--accent, #2a7de1); margin-right:6px; flex:0 0 auto; vertical-align:middle; }
+.pill.capturing { background:var(--warning-bg); color:var(--warning); }
 #homeRest > h2 { margin-top:0; }
 .todo-see-more { display:none; }
 .todo-preview .todo-see-more { display:inline-block; margin-top:8px; }
@@ -503,3 +529,27 @@ button.linkish:not(:disabled) { background:none; color:var(--accent); }
   summary { min-height:40px; }
   .todo-preview .todo-item { grid-template-columns:40px 24px minmax(0,1fr); grid-template-areas:"toggle check title" ". . progress" ". . actions" ". . meta" ". . body"; }
 }
+
+/* Global chat authoring, agent edits, in-document endnotes, and Google Docs publish. */
+.chat-authoring, .chat-mutations { display:grid; gap:8px; max-height:40vh; overflow:auto; overscroll-behavior:contain; }
+.chat-authoring:empty, .chat-mutations:empty { display:none; }
+.chat-authoring { padding:10px; border:1px solid var(--line); border-radius:var(--radius-md); background:var(--surface-muted); }
+.chat-questions, .chat-proposed, .chat-sources, .chat-sources-consulted, .chat-endnote-list, .chat-activity { margin:4px 0; padding-left:20px; overflow-wrap:anywhere; }
+.chat-questions li, .chat-proposed li { margin:6px 0; }
+.chat-questions textarea, .chat-questions input { width:100%; }
+.chat-coverage, .chat-current { font-size:12px; color:var(--muted); overflow-wrap:anywhere; }
+.chat-mutation { padding:10px; border:1px solid var(--line); border-left:3px solid var(--accent); border-radius:var(--radius-sm); background:var(--surface); overflow-wrap:anywhere; }
+.chat-mutation .row { flex-wrap:wrap; gap:6px; margin-top:6px; }
+.chat-warning { margin:4px 0; padding:6px 8px; border:1px solid var(--warning-line); border-radius:var(--radius-sm); background:var(--warning-bg); color:var(--warning); overflow-wrap:anywhere; }
+.chat-endnotes { max-height:30vh; overflow:auto; }
+.document-endnotes { margin-top:24px; padding-top:12px; border-top:1px solid var(--line); font-size:13px; overflow-wrap:anywhere; }
+.document-endnotes h3 { font-size:14px; margin:12px 0 6px; }
+.document-endnotes ol, .document-endnotes ul { padding-left:22px; margin:4px 0; }
+.document-endnotes li { margin:4px 0; }
+.document-endnotes q { font-style:italic; }
+.publish-panel { margin-top:12px; display:grid; gap:8px; }
+.publish-panel:empty { display:none; }
+.publish-review { padding:12px; border:1px solid var(--line); border-radius:var(--radius-md); background:var(--surface-muted); display:grid; gap:6px; overflow-wrap:anywhere; }
+.publish-review .row { flex-wrap:wrap; gap:8px; }
+.publish-receipts { margin:0; padding-left:20px; font-size:13px; overflow-wrap:anywhere; }
+.publish-receipt a { font-weight:600; }

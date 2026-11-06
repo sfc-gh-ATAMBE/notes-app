@@ -111,6 +111,8 @@ MIGRATIONS = [
     "alter table todos add column source_requester text",
     "alter table todos add column source_url text",
     "alter table todos add column evidence_json text",
+    "alter table meetings add column captured integer not null default 0",
+    "alter table meetings add column unread integer not null default 0",
 ]
 
 
@@ -209,6 +211,8 @@ def init():
         knowledge.migrate(con)
         from . import resources
         resources.migrate(con)
+        from . import chat
+        chat.migrate(con)
         knowledge.initialize_local(con)
     DB_PATH.chmod(0o600)
 

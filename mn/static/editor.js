@@ -20,8 +20,17 @@ var MNEditor = (() => {
   // mn/editor.js
   var editor_exports = {};
   __export(editor_exports, {
+    BlockIdentity: () => BlockIdentity,
+    Citation: () => Citation,
     DraftSession: () => DraftSession,
+    IMAGE_TYPES: () => IMAGE_TYPES,
+    ImageNode: () => ImageNode,
+    MAX_IMAGE_BYTES: () => MAX_IMAGE_BYTES,
     TimestampExtension: () => TimestampExtension,
+    assetId: () => assetId,
+    assetSrc: () => assetSrc,
+    citationNumbers: () => citationNumbers,
+    claimLabel: () => claimLabel,
     clipboardHTML: () => clipboardHTML,
     clipboardText: () => clipboardText,
     detach: () => detach,
@@ -25976,6 +25985,70 @@ ${line}
     }
     return true;
   }
+  var IMAGE_TYPES = /* @__PURE__ */ new Set(["image/png", "image/jpeg", "image/webp"]);
+  var MAX_IMAGE_BYTES = 10 * 1024 * 1024;
+  var assetId = (value) => typeof value === "string" && /^[0-9a-f]{32}$/.test(value) ? value : null;
+  var assetSrc = (value) => assetId(value) ? "/api/assets/" + value : null;
+  var dimension = (value) => Number.isInteger(value) && value >= 1 && value <= 8192 ? value : null;
+  var boundedText = (value, limit) => typeof value === "string" ? value.slice(0, limit) : "";
+  var ImageNode = Node2.create({
+    name: "image",
+    group: "block",
+    atom: true,
+    draggable: true,
+    selectable: true,
+    addAttributes() {
+      return {
+        asset: { default: null, parseHTML: () => null },
+        alt: { default: "", parseHTML: () => "" },
+        caption: { default: null, parseHTML: () => null },
+        width: { default: null, parseHTML: () => null },
+        height: { default: null, parseHTML: () => null }
+      };
+    },
+    parseHTML() {
+      return [];
+    },
+    renderHTML({ node }) {
+      const { asset, alt, caption, width, height } = node.attrs;
+      const src = assetSrc(asset);
+      if (!src) return ["figure", { class: "rt-image rt-image-missing" }, ["figcaption", {}, "[Invalid image reference]"]];
+      const img = {
+        src,
+        alt: boundedText(alt, 500),
+        loading: "lazy",
+        draggable: "false",
+        referrerpolicy: "no-referrer",
+        style: "max-width:100%;height:auto",
+        ...dimension(width) ? { width: String(width) } : {},
+        ...dimension(height) ? { height: String(height) } : {}
+      };
+      return [
+        "figure",
+        { class: "rt-image", "data-asset-id": asset },
+        ["img", img],
+        ...caption ? [["figcaption", {}, boundedText(caption, 1e3)]] : []
+      ];
+    }
+  });
+  async function defaultUpload(file) {
+    const name = encodeURIComponent(boundedText(file.name || "", 200));
+    const response = await fetch("/api/assets" + (name ? "?filename=" + name : ""), {
+      method: "POST",
+      headers: { "content-type": file.type },
+      body: file,
+      credentials: "same-origin"
+    });
+    if (!response.ok) {
+      let detail = "Upload failed";
+      try {
+        detail = (await response.json()).detail || detail;
+      } catch {
+      }
+      throw new Error(typeof detail === "string" ? detail : "Upload failed");
+    }
+    return response.json();
+  }
   var SafeLink = src_default.extend({
     renderHTML({ HTMLAttributes }) {
       const attrs = mergeAttributes(this.options.HTMLAttributes, HTMLAttributes);
@@ -25993,6 +26066,117 @@ ${line}
     linkOnPaste: false,
     isAllowedUri: safeUrl,
     HTMLAttributes: { target: "_blank", rel: "noopener noreferrer nofollow" }
+  });
+  var citationIds = (value) => typeof value === "string" && /^[0-9a-f]{32}( [0-9a-f]{32}){0,7}$/.test(value) ? value.split(" ") : [];
+  var claimStatuses = /* @__PURE__ */ new Set(["cited", "assumption", "unverified"]);
+  function citationNumbers(body) {
+    const numbers = /* @__PURE__ */ new Map();
+    const visit = (node) => {
+      for (const mark of node?.marks || []) if (mark.type === "citation") {
+        for (const key2 of citationIds(mark.attrs?.ids)) if (!numbers.has(key2)) numbers.set(key2, numbers.size + 1);
+      }
+      for (const child of node?.content || []) visit(child);
+    };
+    visit(body);
+    return numbers;
+  }
+  function claimLabel(attrs, numbers) {
+    const status = claimStatuses.has(attrs?.status) ? attrs.status : "cited";
+    if (status !== "cited") return "[" + status + "]";
+    return citationIds(attrs?.ids).map((key2) => "[" + (numbers.get(key2) || "?") + "]").join("");
+  }
+  var citationKey = new PluginKey("citationNumbers");
+  var Citation = Mark2.create({
+    name: "citation",
+    inclusive: false,
+    excludes: "",
+    addAttributes() {
+      return {
+        ids: { default: "", parseHTML: (element) => element.getAttribute("data-citation-ids") || "" },
+        status: { default: "cited", parseHTML: (element) => claimStatuses.has(element.getAttribute("data-claim-status")) ? element.getAttribute("data-claim-status") : "cited" }
+      };
+    },
+    parseHTML() {
+      return [{ tag: "span[data-citation-ids]" }];
+    },
+    renderHTML({ HTMLAttributes }) {
+      return ["span", {
+        "data-citation-ids": HTMLAttributes.ids || "",
+        "data-claim-status": HTMLAttributes.status || "cited",
+        class: "citation-claim",
+        title: "Claim with evidence; see Endnotes. Citations are checked mechanically, not for entailment."
+      }, 0];
+    },
+    addProseMirrorPlugins() {
+      const type = this.type;
+      const decorate = (doc3) => {
+        const numbers = citationNumbers(doc3.toJSON()), widgets = [];
+        let previous = null, end = 0;
+        const flush2 = () => {
+          if (previous) {
+            const label = claimLabel(previous.attrs, numbers);
+            widgets.push(Decoration.widget(end, () => {
+              const sup = document.createElement("sup");
+              sup.className = "citation-number";
+              sup.textContent = label;
+              return sup;
+            }, { side: 1 }));
+          }
+        };
+        doc3.descendants((node, position) => {
+          if (!node.isText) {
+            if (!node.isInline) {
+              flush2();
+              previous = null;
+            }
+            return;
+          }
+          const mark = node.marks.find((value) => value.type === type);
+          if (previous && (!mark || !mark.eq(previous) || position !== end)) {
+            flush2();
+            previous = null;
+          }
+          if (mark) {
+            previous = mark;
+            end = position + node.nodeSize;
+          }
+        });
+        flush2();
+        return DecorationSet.create(doc3, widgets);
+      };
+      return [new Plugin({
+        key: citationKey,
+        state: { init: (_2, state) => decorate(state.doc), apply: (tr2, value) => tr2.docChanged ? decorate(tr2.doc) : value },
+        props: { decorations: (state) => citationKey.getState(state) }
+      })];
+    }
+  });
+  var identityKey = new PluginKey("pageBlockIdentity");
+  var BlockIdentity = Extension.create({
+    name: "pageBlockIdentity",
+    addGlobalAttributes() {
+      return [{ types: ["paragraph", "heading", "codeBlock"], attributes: {
+        blockId: { default: null, parseHTML: () => null, renderHTML: (attrs) => attrs.blockId ? { "data-block-id": attrs.blockId } : {} },
+        timing: { default: null, parseHTML: () => null, rendered: false },
+        provenance: { default: null, parseHTML: () => null, rendered: false }
+      } }];
+    },
+    addProseMirrorPlugins() {
+      return [new Plugin({ key: identityKey, appendTransaction(transactions, _old, state) {
+        if (!transactions.some((change) => change.docChanged)) return null;
+        const seen = /* @__PURE__ */ new Set(), tr2 = state.tr;
+        let changed = false;
+        state.doc.descendants((node, position) => {
+          if (!["paragraph", "heading", "codeBlock"].includes(node.type.name)) return;
+          const { blockId } = node.attrs;
+          if (blockId && seen.has(blockId) || !blockId && (node.attrs.timing || node.attrs.provenance)) {
+            tr2.setNodeMarkup(position, void 0, { ...node.attrs, blockId: null, timing: null, provenance: null });
+            changed = true;
+          } else if (blockId) seen.add(blockId);
+        });
+        return changed ? tr2.setMeta(identityKey, true) : null;
+      } })];
+    }
   });
   var draftOwners = /* @__PURE__ */ new WeakMap();
   var DraftSession = class {
@@ -26015,6 +26199,7 @@ ${line}
       this.conflict = null;
       this.error = null;
       this.disposed = false;
+      this.uploads = /* @__PURE__ */ new Set();
       try {
         this.lastDraft = storage.getItem(this.key);
         const draft = JSON.parse(this.lastDraft);
@@ -26031,6 +26216,20 @@ ${line}
     }
     get dirty() {
       return this.generation !== this.savedGeneration;
+    }
+    // In-flight uploads are part of the pending-save barrier: finish waits for them.
+    trackUpload(promise) {
+      const entry = Promise.resolve(promise).catch(() => {
+      }).finally(() => {
+        this.uploads.delete(entry);
+        this.changed();
+      });
+      this.uploads.add(entry);
+      this.changed();
+      return entry;
+    }
+    async settleUploads() {
+      while (this.uploads.size) await Promise.allSettled([...this.uploads]);
     }
     ownsDraft() {
       return draftOwners.get(this.storage)?.get(this.key) === this.owner && this.storage.getItem(this.key) === this.lastDraft;
@@ -26105,6 +26304,7 @@ ${line}
     async finish() {
       if (this.finishing) return this.finishing;
       this.finishing = (async () => {
+        await this.settleUploads();
         while (this.saving) await new Promise((resolve) => setTimeout(resolve, 20));
         if (this.conflict || this.dirty && !await this.save() || this.dirty) return false;
         const generation = this.generation;
@@ -26164,12 +26364,13 @@ ${line}
       sessions.delete(session);
     };
   }
-  var pending = () => [...sessions].some((session) => session.dirty || session.saving);
+  var pending = () => [...sessions].some((session) => session.dirty || session.saving || session.uploads?.size);
   async function flush() {
     await Promise.all([...sessions].filter((session) => session.autosave).map((session) => session.save()));
   }
   async function finishAll() {
-    return (await Promise.all([...sessions].map((session) => {
+    return (await Promise.all([...sessions].map(async (session) => {
+      await session.settleUploads?.();
       if (!session.autosave) {
         if (session.dirty) session.retain();
         return true;
@@ -26213,13 +26414,35 @@ ${line}
           link: false
         }),
         SafeLink,
+        Citation,
+        ImageNode,
         src_default3,
         src_default4.configure({ nested: true }),
-        ...options.meeting ? [TimestampExtension.configure({ context: options.timingContext, ...options.clock ? { clock: options.clock } : {} })] : []
+        ...options.meeting ? [TimestampExtension.configure({ context: options.timingContext, ...options.clock ? { clock: options.clock } : {} })] : [BlockIdentity]
       ],
       editorProps: {
         attributes: { role: "textbox", "aria-label": options.label || "Note body", "aria-multiline": "true" },
-        handlePaste: (_view, event) => pasteClipboard(editor, event),
+        handlePaste: (_view, event) => {
+          const files = imageFiles(event.clipboardData);
+          if (files.length) {
+            event.preventDefault();
+            for (const file of files) uploadImage(file);
+            return true;
+          }
+          return pasteClipboard(editor, event);
+        },
+        handleDrop: (view, event, _slice, moved) => {
+          if (moved || !event.dataTransfer?.files?.length) return false;
+          event.preventDefault();
+          const at = view.posAtCoords?.({ left: event.clientX, top: event.clientY })?.pos;
+          const files = imageFiles(event.dataTransfer);
+          if (!files.length) {
+            notify("Only PNG, JPEG or WebP image files can be dropped.");
+            return true;
+          }
+          for (const file of files) uploadImage(file, at);
+          return true;
+        },
         handleKeyDown: (_view, event) => {
           if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "s") {
             event.preventDefault();
@@ -26237,6 +26460,53 @@ ${line}
       },
       onUpdate: () => session.edit({ body: editor.getJSON() })
     });
+    let destroyed = false, notice = "";
+    const inflight = /* @__PURE__ */ new Set();
+    const notify = (message) => {
+      notice = message;
+      session.changed();
+    };
+    editor.on("transaction", ({ transaction }) => {
+      for (const slot of inflight) slot.pos = transaction.mapping.map(slot.pos);
+    });
+    function imageFiles(transfer) {
+      return [...transfer?.files || []].slice(0, 10).filter((file) => file && IMAGE_TYPES.has(file.type));
+    }
+    function uploadImage(file, at) {
+      if (!IMAGE_TYPES.has(file?.type)) {
+        notify("Only PNG, JPEG or WebP images are supported.");
+        return null;
+      }
+      if (file.size > MAX_IMAGE_BYTES) {
+        notify("Image exceeds 10 MB.");
+        return null;
+      }
+      const slot = { pos: Number.isInteger(at) ? at : editor.state.selection.to };
+      inflight.add(slot);
+      const task = (async () => {
+        try {
+          const meta = await (options.uploadImage || defaultUpload)(file);
+          if (destroyed || session.disposed || editor.isDestroyed) return;
+          const asset = assetId(meta?.id);
+          if (!asset || !IMAGE_TYPES.has(meta.mime)) throw new Error("Unexpected upload response");
+          const pos = Math.max(0, Math.min(slot.pos, editor.state.doc.content.size));
+          editor.chain().insertContentAt(pos, { type: "image", attrs: {
+            asset,
+            alt: "",
+            caption: null,
+            width: dimension(meta.width),
+            height: dimension(meta.height)
+          } }).run();
+          notice = 'Image added. Use "Image text" to set alt text and caption.';
+        } catch (error) {
+          if (!destroyed && !session.disposed) notice = "Image upload failed: " + boundedText(error.message || "error", 200);
+        } finally {
+          inflight.delete(slot);
+        }
+      })();
+      session.trackUpload(task);
+      return task;
+    }
     surface.addEventListener("click", (event) => {
       const anchor = event.target.closest?.("a");
       if (anchor && internalRef(anchor.getAttribute("href")) && (event.metaKey || event.ctrlKey)) {
@@ -26316,6 +26586,44 @@ ${line}
       editor.on("transaction", update);
       update();
     }
+    const picker = document.createElement("input");
+    picker.type = "file";
+    picker.hidden = true;
+    picker.accept = [...IMAGE_TYPES].join(",");
+    picker.multiple = true;
+    picker.onchange = () => {
+      for (const file of [...picker.files || []].slice(0, 10)) uploadImage(file);
+      picker.value = "";
+    };
+    const imageButton = document.createElement("button");
+    imageButton.type = "button";
+    imageButton.className = "rt-text";
+    imageButton.textContent = "Image";
+    imageButton.title = "Upload image (PNG, JPEG or WebP, up to 10 MB)";
+    imageButton.setAttribute("aria-label", "Upload image (PNG, JPEG or WebP)");
+    imageButton.onmousedown = (event) => event.preventDefault();
+    imageButton.onclick = () => picker.click();
+    const detailsButton = document.createElement("button");
+    detailsButton.type = "button";
+    detailsButton.className = "rt-text";
+    detailsButton.textContent = "Image text";
+    detailsButton.title = "Edit the selected image alt text and caption";
+    detailsButton.setAttribute("aria-label", "Edit image alt text and caption");
+    detailsButton.onmousedown = (event) => event.preventDefault();
+    detailsButton.onclick = () => {
+      if (!editor.isActive("image")) return;
+      const current = editor.getAttributes("image");
+      const alt = prompt("Alt text (describe the image)", current.alt || "");
+      if (alt === null) return;
+      const caption = prompt("Caption (optional)", current.caption || "");
+      if (caption === null) return;
+      editor.chain().focus().updateAttributes("image", { alt: boundedText(alt, 500), caption: boundedText(caption, 1e3).trim() || null }).run();
+    };
+    editor.on("transaction", () => {
+      detailsButton.disabled = !editor.isActive("image");
+    });
+    detailsButton.disabled = true;
+    toolbar.append(imageButton, detailsButton, picker);
     if (options.searchRefs) {
       const pickerButton = document.createElement("button");
       pickerButton.type = "button";
@@ -26392,7 +26700,8 @@ ${line}
     updateFormat();
     const externalChanged = options.changed;
     session.changed = () => {
-      status.textContent = session.conflict ? "Conflict: your draft is retained. Reload server or keep draft and retry." : session.error ? `Error: ${session.error}. Draft retained; retry Save.` : session.saving ? "Saving..." : session.dirty ? session.recovered ? "Recovered local draft - review and Save" : "Unsaved changes (local draft retained)" : "Saved";
+      status.textContent = session.conflict ? "Conflict: your draft is retained. Reload server or keep draft and retry." : session.error ? `Error: ${session.error}. Draft retained; retry Save.` : session.uploads.size ? "Uploading image..." : session.saving ? "Saving..." : session.dirty ? session.recovered ? "Recovered local draft - review and Save" : "Unsaved changes (local draft retained)" : "Saved";
+      if (notice && !session.uploads.size) status.textContent += " - " + notice;
       status.classList.toggle("err", !!session.error || !!session.conflict);
       save.disabled = session.saving || !!session.conflict || !session.dirty && !options.onFinish;
       reload.hidden = keep.hidden = !session.conflict;
@@ -26414,13 +26723,25 @@ ${line}
     };
     keep.onclick = () => session.keepDraft();
     session.changed();
-    return { editor, session, destroy: () => {
+    const adopt = (document2, { generation, revisionBefore }) => {
+      if (session.disposed || session.dirty || session.saving || session.conflict || session.recovered || session.generation !== generation || session.remote.revision !== revisionBefore || !document2 || !(document2.revision > revisionBefore)) return false;
+      clearTimeout(session.timer);
+      session.conflict = document2;
+      session.reload();
+      editor.commands.setContent(session.document.body, { emitUpdate: false });
+      options.onReload?.(session.document);
+      return true;
+    };
+    return { editor, session, adopt, uploadImage, destroy: () => {
+      destroyed = true;
+      inflight.clear();
       session.dispose();
       sessions.delete(session);
       editor.destroy();
     } };
   }
   function render2(documentBody) {
+    const numbers = citationNumbers(documentBody || empty2());
     const tags = {
       doc: "div",
       paragraph: "p",
@@ -26434,6 +26755,30 @@ ${line}
       hardBreak: "br"
     };
     function node(value) {
+      if (value.type === "image") {
+        const figure = document.createElement("figure");
+        figure.className = "rt-image";
+        const src = assetSrc(value.attrs?.asset);
+        if (src) {
+          const img = document.createElement("img");
+          img.src = src;
+          img.alt = boundedText(value.attrs.alt, 500);
+          img.loading = "lazy";
+          img.referrerPolicy = "no-referrer";
+          img.style.maxWidth = "100%";
+          img.style.height = "auto";
+          if (dimension(value.attrs.width)) img.width = value.attrs.width;
+          if (dimension(value.attrs.height)) img.height = value.attrs.height;
+          figure.append(img);
+        }
+        const text = src ? boundedText(value.attrs?.caption, 1e3) : "[Invalid image reference]";
+        if (text) {
+          const caption = document.createElement("figcaption");
+          caption.textContent = text;
+          figure.append(caption);
+        }
+        return figure;
+      }
       if (value.type === "text") {
         let element2 = document.createTextNode(value.text || "");
         for (const mark of value.marks || []) {
@@ -26449,6 +26794,16 @@ ${line}
           }
           wrapper.append(element2);
           element2 = wrapper;
+        }
+        const claim = (value.marks || []).find((mark) => mark.type === "citation");
+        if (claim) {
+          const span = document.createElement("span");
+          span.className = "citation-claim";
+          const sup = document.createElement("sup");
+          sup.className = "citation-number";
+          sup.textContent = claimLabel(claim.attrs, numbers);
+          span.append(element2, sup);
+          element2 = span;
         }
         return element2;
       }

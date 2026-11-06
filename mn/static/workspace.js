@@ -41,7 +41,45 @@ function renderNotesNavigation() {
   panel.onclick = () => setOpen(false);
   setOpen(false);
 }
-function disposeEditors() { clearTimeout(workspaceUI.overviewTimer); for (const editor of workspaceUI.editors) editor.destroy(); workspaceUI.editors = []; workspaceUI.noteEditors.clear(); }
+// A narrow chat bridge: finish acknowledges saves/projections, never reloads editor content.
+window.MNWorkspaceChat = {
+  target(ref, title) {
+    const owner = workspaceUI.chatEditor;
+    const controller = owner && (owner.ref === ref || (owner.meetingId && (ref.startsWith('transcript:' + owner.meetingId + ':') || ref.startsWith('summary:' + owner.meetingId + ':')))) ? owner.controller : null;
+    const session = controller?.session;
+    const metadata = async () => api('/api/chat/target?ref=' + encodeURIComponent(ref));
+    return { ref, title, metadata,
+      async prepare() {
+          const sessionGeneration = session?.generation;
+        const selection = controller && owner.ref === ref && controller.editor.state.selection;
+        const passage = selection && selection.from !== selection.to
+          ? controller.editor.state.doc.textBetween(selection.from, selection.to, '\n') : '';
+        if (session && (session.generation !== sessionGeneration || !await session.finish() || session.generation !== sessionGeneration || session.dirty || session.saving || session.conflict || session.disposed))
+          throw new Error('Save or resolve the editor draft first. Your chat text is retained; retry when saved.');
+        const generation = session?.generation || 0;
+        const value = await metadata();
+        if (session && (session.disposed || session.dirty || session.saving || session.conflict || session.generation !== generation
+            || (owner.ref === ref && value.revision !== session.remote.revision)))
+          throw new Error('Editor changed while preparing chat. Retry after saving.');
+        return { ref: value.ref, revision: value.revision, content_hash: value.content_hash,
+          editor_generation: generation, selection: passage };
+      }
+    };
+  },
+  // Step 5: reflect a server-applied agent revision in the mounted editor for the
+  // SAME ref only, via the editor's guarded adopt (never over local edits).
+  async applied({ ref, revisionBefore, revisionAfter, generation }) {
+    const owner = workspaceUI.chatEditor;
+    if (!owner || owner.ref !== ref || !owner.controller.adopt) return 'not-mounted';
+    if (owner.controller.session.remote.revision >= revisionAfter) return 'current';
+    const endpoint = ref.startsWith('page:') ? '/api/note-pages/' + encodeURIComponent(ref.slice(5))
+      : '/api/meetings/' + encodeURIComponent(ref.slice(9)) + '/document';
+    const latest = await api(endpoint);
+    if (workspaceUI.chatEditor !== owner) return 'not-mounted';
+    return owner.controller.adopt(latest, { generation, revisionBefore }) ? 'reloaded' : 'kept-local';
+  }
+};
+function disposeEditors() { workspaceUI.chatEditor = null; clearTimeout(workspaceUI.overviewTimer); for (const editor of workspaceUI.editors) editor.destroy(); workspaceUI.editors = []; workspaceUI.noteEditors.clear(); }
 function bindEditor(element, options) {
   const result = MNEditor.mount(element, { ...options,
     ...(/^(page:|meeting-document:)/.test(options.key) ? { searchRefs: q => api('/api/context-refs/search?q=' + encodeURIComponent(q)) } : {}) });
@@ -86,7 +124,7 @@ async function workspaceHome(key = null, archive = false) {
     <section class="card" id="deliverablesCard" hidden><h2>Deliverables</h2><div id="workspaceDeliverables"></div></section>
     <div id="workspaceTodos"></div>
     <section class="card"><h2>Linked resources</h2><div id="linkedResources" role="region" aria-label="Linked resources"></div></section>
-    <section class="card"><div class="row"><h2>Notes</h2><div class="actions"><button id="newPage">+ Note</button><button id="newMeeting">+ Meeting</button></div></div><div id="workspaceNotes"></div></section>
+    <section class="card"><div class="row"><h2>Notes</h2><div class="actions"><button id="newPage">+ Note</button><button id="newDocument">+ Document</button><button id="newMeeting">+ Meeting</button></div></div><div id="workspaceNotes"></div></section>
     </section></div>`;
   workstreamResources(key, $('#linkedResources'), epoch).catch(() => { if ($('#linkedResources')) $('#linkedResources').textContent = 'Resources unavailable. Reload to retry.'; });
   const statusBox = $('#overviewSave');
@@ -168,19 +206,35 @@ async function workspaceHome(key = null, archive = false) {
     try { const page = await api('/api/note-pages', { method: 'POST', body: { workstream_id: key, title: 'Untitled note', body: MNEditor.empty() } }); location.hash = `#/p/${page.id}`; }
     catch (error) { alertErr(error); }
   };
+  $('#newDocument').onclick = async () => {
+    const goal = prompt('What is this document trying to communicate?');
+    if (goal === null || !goal.trim()) return;
+    const button = $('#newDocument'); button.disabled = true;
+    try {
+      // Finish pending editor saves first so a failed save never leaves a stray empty Document.
+      if (!await MNEditor.finishAll()) throw new Error('Save or resolve your note draft before creating a Document.');
+      const title = goal.trim().replace(/\s+/g, ' ').slice(0, 80);
+      const page = await api('/api/note-pages', { method: 'POST', body: { workstream_id: key, title, body: MNEditor.empty(), deliverable: true } });
+      let started = null;
+      try { started = await api('/api/chat/authoring/start', { method: 'POST', body: { ref: 'page:' + page.id, request_id: crypto.randomUUID(), goal: goal.trim().slice(0, 2000) } }); }
+      catch (error) { alertErr(new Error('Document created, but the authoring agent did not start: ' + error.message + ' Start it from the chat panel.')); }
+      location.hash = `#/p/${page.id}`;
+      if (started) window.MNChat?.open();
+    } catch (error) { alertErr(error); } finally { button.disabled = false; }
+  };
   $('#newMeeting').onclick = async () => {
     const title = prompt('Meeting title (optional)'); if (title === null) return;
     const button = $('#newMeeting'); button.disabled = true;
     try { const result = await api('/api/meetings', { method: 'POST', body: { title, workstream_id: key, start_recording: true, join: false } }); await openNotes(result.id); }
     catch (error) { alertErr(error); } finally { button.disabled = false; }
   };
-  const pageRow = page => `<div class="workspace-entry"><a href="#/p/${esc(page.id)}">${esc(page.title)}</a><span class="muted">${page.deliverable ? 'Deliverable' : 'Note'} · ${esc(page.workstream_name)} · ${esc(lastUpdatedLabel(page.updated_at))}</span></div>`;
+  const pageRow = page => `<div class="workspace-entry"><a href="#/p/${esc(page.id)}">${esc(page.title)}</a><span class="muted">${page.deliverable ? 'Document' : 'Note'} · ${esc(page.workstream_name)} · ${esc(lastUpdatedLabel(page.updated_at))}</span></div>`;
   const deliverables = data.pages.filter(page => page.deliverable);
   $('#deliverablesCard').hidden = !deliverables.length;
   $('#workspaceDeliverables').innerHTML = deliverables.map(pageRow).join('');
   const entries = [...data.pages.filter(page => !page.pinned && !page.deliverable).map(page => ({ time: page.updated_at || page.created_at || 0, html: pageRow(page) })),
     ...data.meetings.map(meeting => ({ time: meeting.rec_started_at || meeting.start_ts || meeting.created_at || 0,
-      html: `<div class="workspace-entry"><a href="#/m/${esc(meeting.id)}">${esc(meeting.title)}</a><span class="muted">Meeting · ${esc(meeting.workstream_name)} · ${esc(meeting.status)} · ${esc(lastUpdatedLabel(meeting.notes_updated_at ?? meeting.rec_started_at ?? meeting.start_ts ?? meeting.created_at))}</span></div>` }))].sort((a, b) => b.time - a.time);
+      html: `<div class="workspace-entry${meeting.unread ? ' unread' : ''}"><a href="#/m/${esc(meeting.id)}">${meeting.unread ? '<span class="unread-dot" aria-label="Unread"></span>' : ''}${esc(meeting.title)}</a><span class="muted">Meeting · ${esc(meeting.workstream_name)} · ${esc(meeting.status)} · ${esc(lastUpdatedLabel(meeting.notes_updated_at ?? meeting.rec_started_at ?? meeting.start_ts ?? meeting.created_at))}</span></div>` }))].sort((a, b) => b.time - a.time);
   const pinned = data.pages.filter(page => page.pinned && !page.deliverable).map(pageRow).join('');
   $('#workspaceNotes').innerHTML = (pinned ? `<div class="pinned-notes"><h3>Pinned</h3>${pinned}</div>` : '') + (entries.map(entry => entry.html).join('') || (!pinned ? '<p class="muted">No notes yet.</p>' : ''));
   $('#workspaceTodos').append(todo.el); await todoLoad(); todoRenderItems(); todoRenderSuggested();
@@ -197,15 +251,25 @@ async function notePage(key) {
     <p id="pageUpdated" class="muted"></p>
     <label>Title <input id="pageTitle" class="text"></label><label>Pin order <input id="pinOrder" type="number" min="0" max="100000"></label>
     <label>Workstream <select id="pageAssignment">${streamOptions(document.workstream_id)}</select></label><div id="pageEditor"></div>
-    <button id="pageExport">Download Markdown</button><div id="pageReferences"></div></section>`;
+    <section id="documentEndnotes" class="document-endnotes" data-ref="page:${esc(key)}" aria-label="Endnotes and sources consulted" hidden></section>
+    <button id="pageExport">Download Markdown</button><button id="pagePublish">Publish to Google Docs</button><div id="pagePublishPanel" class="publish-panel" hidden></div><div id="pageReferences"></div></section>`;
   referencePanel($('#pageReferences'), 'page:' + key);
   const updatedLabel = $('#pageUpdated');
   const controller = bindEditor($('#pageEditor'), { key: `page:${key}`, document,
     save: (value, revision) => api(endpoint, { method: 'PUT', body: { base_revision: revision, fields: { title: value.title, body: value.body, workstream_id: value.workstream_id, pinned: !!value.pinned, deliverable: !!value.deliverable, pin_order: value.pin_order } } }),
     onFinish: value => api(endpoint + '/finish', { method: 'POST', body: { base_revision: value.revision } }),
     onReload: value => applyMetadata(value),
-    changed: session => { updatedLabel.textContent = lastUpdatedLabel(session.remote.updated_at); } });
+    changed: session => {
+      updatedLabel.textContent = lastUpdatedLabel(session.remote.updated_at);
+      // Unsaved typing holds a server lease so a chat agent apply is refused (Step 5).
+      if (session.dirty && !session.activityFlight && session.activityRevision !== session.remote.revision + ':' + Math.floor(Date.now() / 30000)) {
+        session.activityRevision = session.remote.revision + ':' + Math.floor(Date.now() / 30000);
+        session.activityFlight = api(`/api/chat/pages/${encodeURIComponent(key)}/activity`, { method: 'POST', body: { base_revision: session.remote.revision } })
+          .catch(() => {}).finally(() => { session.activityFlight = null; });
+      }
+    } });
   const session = controller.session;
+  workspaceUI.chatEditor = { ref: 'page:' + key, controller };
   // Drafts retained before this flag existed must not clear an existing classification.
   session.document.deliverable ??= document.deliverable;
   const applyMetadata = value => {
@@ -228,6 +292,8 @@ async function notePage(key) {
     event.preventDefault();
     if (await session.finish()) location.hash = `#/w/${session.document.workstream_id}`;
   };
+  // Step 7: explicit publish; flushes via the same DraftSession finish first.
+  if (window.MNPublish) MNPublish.attach({ document: documentGlobal(), button: $('#pagePublish'), panel: $('#pagePublishPanel'), ref: 'page:' + key, finish: () => session.finish(), request: api });
   $('#pageExport').onclick = async () => {
     if ((session.dirty || session.saving) && !await session.save()) return;
     try {
@@ -284,6 +350,7 @@ async function openContextRef(ref) {
     view.replaceChildren();
     const label = document.createElement('p'); label.textContent = 'Immutable historical block - revision ' + resource.historical_revision;
     view.append(label, MNEditor.render(resource.historical_body));
+    window.dispatchEvent(new CustomEvent('mn:route-success', { detail: { target: null } }));
     const link = document.createElement('a'); link.href = '#/m/' + encodeURIComponent(resource.ref.split(':')[1]); link.textContent = 'Open current document and history'; view.append(link); return;
   }
   if (!resource.navigation_url || resource.availability === 'missing') {
@@ -1015,8 +1082,13 @@ async function meetingEditors(mid, data) {
     onFinish: value => api(endpoint + '/finish', { method: 'POST', body: { base_revision: value.revision } }),
   });
   const references = document.createElement('div'); references.dataset.contextReferences = mid; $('#note').after(references);
+  // Endnotes then Sources consulted render at the bottom of the document, filled by the chat module.
+  const endnotes = document.createElement('section'); endnotes.id = 'documentEndnotes'; endnotes.className = 'document-endnotes';
+  endnotes.dataset.ref = 'document:' + mid; endnotes.setAttribute('aria-label', 'Endnotes and sources consulted'); endnotes.hidden = true;
+  $('#note').after(endnotes);
   referencePanel(references, 'meeting:' + mid);
   workspaceUI.meetingDocument = controller;
+  workspaceUI.chatEditor = { ref: 'document:' + mid, meetingId: mid, controller };
   recoveryPending = !!controller.session.document.recoveredLegacy;
   if (recovered.changed && !controller.session.recovered) {
     recoveryPending = true;
