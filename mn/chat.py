@@ -39,6 +39,35 @@ def identifier(value):
     return value
 
 
+def model_object(raw, *, object_pairs_hook=None):
+    """Return the single top-level JSON object in a model reply.
+
+    Real models wrap structured output in prose or Markdown fences. The first
+    '{' must begin one complete object and no other object may follow, so
+    prose cannot add or replace an action, and a truncated object never falls
+    through to an object nested inside it. Surrounding prose is discarded,
+    never interpreted. Callers still validate the object's schema; errors from
+    object_pairs_hook (e.g. duplicate keys) propagate.
+    """
+    decoder = json.JSONDecoder(object_pairs_hook=object_pairs_hook)
+    start = raw.find('{')
+    if start < 0:
+        raise ValueError('Model reply contains no JSON object')
+    try:
+        value, end = decoder.raw_decode(raw, start)
+    except json.JSONDecodeError as error:
+        raise ValueError('Model reply JSON object is incomplete or invalid') from error
+    index = end
+    while (index := raw.find('{', index)) >= 0:
+        try:
+            decoder.raw_decode(raw, index)
+        except json.JSONDecodeError:
+            index += 1
+            continue
+        raise ValueError('Model reply must contain exactly one JSON object')
+    return value
+
+
 def bounds(cursor, limit):
     if type(cursor) is not int or cursor < 0 or type(limit) is not int or not 1 <= limit <= 100:
         raise ValueError('Invalid pagination bounds')

@@ -102,6 +102,23 @@ class ChatTest(unittest.TestCase):
         finally:
             client.close()
 
+    def test_model_reply_with_prose_or_fence_yields_only_its_single_object(self):
+        # Shape observed from real Cortex output: a prose preamble before the action.
+        real = 'I\'ll read the document to find the answer.\n\n{"action":"read_active","offset":0}'
+        self.assertEqual(agent.validate_output(real), {'action': 'read_active', 'offset': 0})
+        fenced = 'Here you go:\n```json\n{"action":"answer","text":"Close went from {9} to 6 days."}\n```\nDone.'
+        self.assertEqual(agent.validate_output(fenced)['text'], 'Close went from {9} to 6 days.')
+        for bad in ('No JSON at all.',
+                    # Prose cannot append or replace an action.
+                    '{"action":"answer","text":"a"} {"action":"read_active","offset":0}',
+                    # A truncated outer object never falls through to a nested object.
+                    '{"action":"edit","operations":[{"action":"answer","text":"x"}',
+                    '{"action":"answer","text":"a","text":"b"}'):
+            with self.assertRaises(ValueError):
+                agent.validate_output(bad)
+        self.assertEqual(chat.model_object('Findings: {"questions":[],"contradictions":[],"missing":[]}'),
+                         {'questions': [], 'contradictions': [], 'missing': []})
+
     def test_step2_lifespan_recovers_before_start_and_reports_failed_join(self):
         import asyncio
         from types import SimpleNamespace

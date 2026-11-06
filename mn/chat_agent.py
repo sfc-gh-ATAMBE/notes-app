@@ -90,7 +90,7 @@ def validate_output(raw):
                 raise ValueError('Duplicate model key')
             result[key] = value
         return result
-    value = json.loads(raw, object_pairs_hook=unique)
+    value = chat.model_object(raw, object_pairs_hook=unique)
     if not isinstance(value, dict):
         raise ValueError('Model output must be an object')
     action = value.get('action')
@@ -169,7 +169,7 @@ def compact(turn_id, budget, model, deadline):
         if len(prompt.encode()) > budget.input_bytes:
             raise ValueError('Compaction prompt exceeds declared input budget')
         raw = infer(model, prompt, budget, deadline, output_tokens=min(budget.output_tokens, 2048))
-        value = chat.validate_checkpoint(json.loads(raw))
+        value = chat.validate_checkpoint(chat.model_object(raw))
     except Exception:
         value, mode = fallback(ticket), 'fallback'
     with db.connect() as con:

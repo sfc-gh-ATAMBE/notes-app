@@ -605,7 +605,7 @@ list of at most 3 short strings: {"questions":[...],"contradictions":[...],"miss
 
 
 def validate_findings(raw):
-    value = json.loads(chat.text(raw, 12000))
+    value = chat.model_object(chat.text(raw, 12000))
     if not isinstance(value, dict) or set(value) != {'questions', 'contradictions', 'missing'}:
         raise ValueError('Findings schema mismatch')
     for key, items in value.items():
