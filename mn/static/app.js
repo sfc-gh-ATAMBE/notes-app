@@ -57,6 +57,7 @@ function globalState() {
       document.title = active ? 'Recording - Meeting Notes' : 'Meeting Notes';
       $('#appFavicon').setAttribute('href', active ? '/static/recording.svg' : '/static/notes.svg');
       $('#recBadge').classList.toggle('hidden', !active);
+      if (active) $('#recBadge').setAttribute('href', '#/m/' + encodeURIComponent(active));
       if (view.dataset.meeting && workspaceUI.meetingTiming)
         workspaceUI.meetingTiming.recording = active === view.dataset.meeting;
     }
@@ -1154,9 +1155,9 @@ async function openNotes(mid, token) {
     window.dispatchEvent(new CustomEvent('mn:route-success', { detail: { target: window.MNWorkspaceChat.target('document:' + mid, mid) } }));
 }
 
-async function startNotes(mid, join) {
+async function startNotes(mid, join, resume = false) {
   const requestedFrom = location.hash;
-  const result = await api(`/api/meetings/${encodeURIComponent(mid)}/start`, { method: "POST", body: { join } });
+  const result = await api(`/api/meetings/${encodeURIComponent(mid)}/start`, { method: "POST", body: { join, resume } });
   if (location.hash !== requestedFrom) throw new Error("Notes navigation changed; meeting was not joined.");
   await openNotes(mid, result.join_token);
 }
@@ -1214,7 +1215,8 @@ async function meeting(mid) {
       <div class="actions meeting-controls">
         <span class="pill ${esc(m.status)}">${esc(m.status)}</span>
         ${d.recording ? `<span class="rec" id="clock">● ${fmtTs(elapsed)}</span> <span class="muted" id="silence"></span> <button class="danger stop-icon" id="stop" title="Stop and summarize" aria-label="Stop and summarize"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="1"/></svg></button>`
-          : m.status === "scheduled" ? `${d.recorder.meeting_id ? `<span class="muted">Stops the current recording →</span> ` : ""}<button id="start" class="${d.join_url ? "" : startCls(m.start_ts)}">Take notes</button>${d.join_url ? ` <button class="${startCls(m.start_ts)}" id="startJoin">Join &amp; take notes</button>` : ""}` : ""}
+          : m.status === "scheduled" ? `${d.recorder.meeting_id ? `<span class="muted">Stops the current recording →</span> ` : ""}<button id="start" class="${d.join_url ? "" : startCls(m.start_ts)}">Take notes</button>${d.join_url ? ` <button class="${startCls(m.start_ts)}" id="startJoin">Join &amp; take notes</button>` : ""}`
+        : ["done", "error"].includes(m.status) && d.audio_available ? `${d.recorder.meeting_id ? `<span class="muted">Stops the current recording →</span> ` : ""}<button id="resume" title="Continue recording; the transcript picks up where it left off">Resume recording</button>` : ""}
       </div>
     </div>
     <div id="meetingAssignment"></div>
@@ -1253,6 +1255,14 @@ async function meeting(mid) {
       finally { button.disabled = false; }
     };
   }
+  const resume = $("#resume");
+  if (resume) resume.onclick = async () => {
+    if (!confirm("Resume recording this meeting? New audio is added to the existing transcript. Your edited notes are kept; a regenerated summary will be offered for review.")) return;
+    resume.disabled = true;
+    try { await startNotes(mid, false, true); }
+    catch (err) { alertErr(err); }
+    finally { resume.disabled = false; }
+  };
   act("#stop", "stop"); act("#reprocess", "reprocess"); act("#zoom", "zoom");
   if (m.cal_uid) loadPrep(mid, 0, m.start_ts);
 

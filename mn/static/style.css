@@ -553,3 +553,4 @@ button.linkish:not(:disabled) { background:none; color:var(--accent); }
 .publish-review .row { flex-wrap:wrap; gap:8px; }
 .publish-receipts { margin:0; padding-left:20px; font-size:13px; overflow-wrap:anywhere; }
 .publish-receipt a { font-weight:600; }
+a.rec { text-decoration:none; } a.rec:hover { text-decoration:underline; }

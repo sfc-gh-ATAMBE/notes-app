@@ -13,7 +13,7 @@
     <nav id="tabs" aria-label="Main navigation"><a href="#/" data-tab="home">Home</a><div id="notesNavigation" class="notes-navigation"><a href="#/todos" data-tab="todos">Notes</a><button id="notesToggle" type="button" aria-label="Choose a parent workstream" aria-expanded="false" aria-controls="notesParents">&#9662;</button><div id="notesParents" class="notes-parents" hidden></div></div><a href="#/tasks" data-tab="tasks">TODO</a><a href="#/upcoming" data-tab="upcoming">Upcoming</a><a href="#/graph" data-tab="graph">Knowledge Graph</a></nav>
     <form id="searchForm"><input id="q" type="search" placeholder="Search all meetings…"></form>
     <button id="chatToggle" type="button" aria-controls="chatSidebar" aria-expanded="false">Chat</button>
-    <span id="recBadge" class="rec hidden">● Recording</span>
+    <a id="recBadge" class="rec hidden" href="#/" title="Open the meeting being recorded">● Recording</a>
   </header>
   <main id="view"></main>
   <aside id="chatSidebar" class="chat-sidebar" aria-label="Global conversation" hidden>

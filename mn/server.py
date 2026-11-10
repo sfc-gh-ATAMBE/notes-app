@@ -107,6 +107,7 @@ class NewMeeting(BaseModel):
 
 class StartOpts(BaseModel):
     join: bool = False
+    resume: bool = False  # explicit intent to continue a finished meeting's transcript
 
 
 class CaptureRequest(BaseModel):
@@ -314,8 +315,11 @@ def _start(mid, join=False):
 
 @app.post("/api/meetings/{mid}/start")
 def start(mid: str, opts: StartOpts | None = None):
-    _must(mid)
-    token = _start(mid, (opts or StartOpts()).join)
+    opts = opts or StartOpts()
+    m = _must(mid)
+    if (m or {}).get("status") in ("done", "error") and not opts.resume:
+        raise HTTPException(409, "This meeting has finished; use Resume recording to continue its transcript.")
+    token = _start(mid, opts.join)
     return {"ok": True, **({"join_token": token} if token else {})}
 
 
