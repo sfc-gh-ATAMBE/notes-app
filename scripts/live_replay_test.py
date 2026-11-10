@@ -40,7 +40,7 @@ ref = []
 for t, spk in (("mic", "Arjun"), ("system", "Others")):
     a = __import__("numpy").frombuffer(full[t], dtype="int16").astype("float32") / 32768
     import mlx_whisper
-    out = mlx_whisper.transcribe(a, path_or_hf_repo=config.load()["whisper_model"], condition_on_previous_text=False, no_speech_threshold=0.6, hallucination_silence_threshold=2.0)
+    out = mlx_whisper.transcribe(a, path_or_hf_repo=config.load()["whisper_model"], condition_on_previous_text=False, language="en", temperature=0.0, no_speech_threshold=0.6, hallucination_silence_threshold=2.0)
     ref += [{"start": s["start"], "end": s["end"], "speaker": spk, "text": s["text"].strip()} for s in out["segments"] if s["text"].strip() and s.get("no_speech_prob", 0) < 0.8]
 rtxt = " ".join(s["text"] for s in transcribe.finalize(ref, config.load()))
 import difflib

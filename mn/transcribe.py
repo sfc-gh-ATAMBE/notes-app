@@ -74,6 +74,49 @@ def stationary_noise(audio):
     return flatness > 0.9
 
 
+# Whisper's well-known outputs on silence/room noise (any language it may slip into).
+FILLER_PHRASES = {
+    "thank you", "thank you very much", "thank you so much", "thanks", "thank you for watching",
+    "thanks for watching", "please subscribe", "you", "bye", "bye bye", "okay", "so",
+    "ありがとう", "ありがとうございます", "ありがとうございました", "ご視聴ありがとうございました",
+    "gracias", "muchas gracias", "gracias por ver", "merci", "danke", "obrigado", "谢谢", "谢谢观看",
+    "감사합니다", "спасибо",
+}
+
+
+def _normalized(text):
+    return re.sub(r"[\s\W_]+", " ", text.lower()).strip()
+
+
+def is_filler(text):
+    """True when a segment consists only of (repeated) known hallucination phrases."""
+    text = _normalized(text)
+    if not text:
+        return True
+    if text in FILLER_PHRASES:
+        return True
+    rest = text
+    for phrase in sorted(FILLER_PHRASES, key=len, reverse=True):
+        rest = re.sub(r"(?:^|\s)" + re.escape(phrase) + r"(?=\s|$)", " ", rest)
+    return not rest.strip()
+
+
+def _frame_rms(audio):
+    frames = audio[:audio.size // 320 * 320].reshape(-1, 320)
+    return np.sqrt(np.mean(frames ** 2, axis=1)) if len(frames) else np.zeros(0)
+
+
+def near_noise_floor(audio, start, end, margin_db=6.0):
+    """Is the span's energy within margin_db of the clip's quiet (10th pct) frame level?"""
+    clip = _frame_rms(audio)
+    span = _frame_rms(audio[max(0, int(start * RATE)):max(0, int(end * RATE))])
+    if len(clip) < 5 or not len(span):
+        return False
+    floor = float(np.percentile(clip, 10)) + 1e-9
+    level = float(np.percentile(span, 90)) + 1e-9
+    return 20 * np.log10(level / floor) < margin_db
+
+
 def accepted_words(result, audio, offset=0.0):
     """Keep confidence until acceptance; missing scores are unknown, not zero confidence."""
     duration = audio.size / RATE
@@ -90,6 +133,18 @@ def accepted_words(result, audio, offset=0.0):
         low_logprob = logprob is not None and logprob < -1.0
         if ((no_speech is not None and no_speech > 0.6 and low_logprob)
                 or (compression is not None and compression > 2.4 and (low_logprob or weak_words))):
+            continue
+        seg_start, seg_end = _number(segment.get("start")), _number(segment.get("end"))
+        quiet = (seg_start is not None and seg_end is not None
+                 and near_noise_floor(audio, seg_start, seg_end))
+        text = segment.get("text")
+        if not isinstance(text, str):
+            text = "".join(w.get("word", "") for w in candidates if isinstance(w.get("word"), str))
+        # Phantom "Thank you" etc.: drop unless clearly, loudly, confidently spoken.
+        if is_filler(text) and (quiet or (no_speech is not None and no_speech > 0.3)
+                                or (logprob is not None and logprob < -0.5)):
+            continue
+        if quiet and no_speech is not None and no_speech > 0.8:
             continue
         for word, probability in zip(candidates, probabilities):
             start, end = _number(word.get("start")), _number(word.get("end"))
@@ -145,6 +200,7 @@ def decode_words(audio, model, offset=0.0):
             if stationary_noise(clip):
                 continue
             result = mlx_whisper.transcribe(clip, path_or_hf_repo=model, word_timestamps=True,
+                language=config.load().get("whisper_language") or None, temperature=0.0,
                 condition_on_previous_text=False, initial_prompt=None, no_speech_threshold=0.6,
                 logprob_threshold=-1.0, compression_ratio_threshold=2.4,
                 hallucination_silence_threshold=2.0)

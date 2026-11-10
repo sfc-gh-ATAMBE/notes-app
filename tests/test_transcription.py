@@ -48,8 +48,32 @@ class DecoderSafety(unittest.TestCase):
         self.assertEqual(words, [])
 
     def test_confident_speech_overrides_no_speech_score(self):
-        words, _ = self.decode(np.full(RATE, 0.01), [segment(no_speech_prob=0.9)])
+        words, _ = self.decode(self.speech_audio(), [segment(no_speech_prob=0.9)])
         self.assertTrue(words)
+
+    @staticmethod
+    def speech_audio():
+        audio = np.full(2 * RATE, 0.001, np.float32)
+        audio[int(0.2 * RATE):int(0.8 * RATE)] = 0.2 * np.sin(np.arange(int(0.6 * RATE)) / 3)
+        return audio
+
+    def test_phantom_thank_you_on_noise_dropped(self):
+        noise = (np.random.default_rng(1).standard_normal(2 * RATE) * 0.002).astype(np.float32)
+        for text in (" Thank you.", " ありがとうございました", " Gracias.", " Thank you. Thank you."):
+            words, _ = self.decode(noise, [segment(text, no_speech_prob=0.2)])
+            self.assertEqual(words, [], text)
+
+    def test_unsure_thank_you_dropped_even_when_loud(self):
+        words, _ = self.decode(self.speech_audio(), [segment(" Thank you.", no_speech_prob=0.5)])
+        self.assertEqual(words, [])
+
+    def test_clear_loud_thank_you_kept(self):
+        words, _ = self.decode(self.speech_audio(), [segment(" Thank you.")])
+        self.assertTrue(words)
+
+    def test_filler_detection(self):
+        self.assertTrue(transcribe.is_filler("Thanks for watching!"))
+        self.assertFalse(transcribe.is_filler("Thank you for the update on pricing"))
 
     def test_window_including_overlap_is_at_most_thirty_seconds(self):
         with tempfile.TemporaryDirectory() as root:
@@ -161,6 +185,8 @@ class DecoderSafety(unittest.TestCase):
             self.assertTrue(decoder.call_args.kwargs["word_timestamps"])
             self.assertEqual(decoder.call_args.kwargs["hallucination_silence_threshold"], 2.0)
             self.assertIsNone(decoder.call_args.kwargs["initial_prompt"])
+            self.assertEqual(decoder.call_args.kwargs["language"], "en")
+            self.assertEqual(decoder.call_args.kwargs["temperature"], 0.0)
 
     def test_batch_boundary_shift_and_repeated_speech(self):
         audio = np.full(60 * RATE, 0.01)

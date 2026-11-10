@@ -21,6 +21,7 @@ DEFAULTS = {
     "zoom_role": "ZOOM_READER",
     "llm_model": "claude-sonnet-4-5",
     "whisper_model": "mlx-community/whisper-large-v3-turbo",
+    "whisper_language": "en",  # forced; auto-detect hallucinates foreign "thank you"s on silence
     # Recording safeguards ("silence" = no obvious speech, not absolute silence)
     "chunk_seconds": 300,
     "audio_retention_days": 5,

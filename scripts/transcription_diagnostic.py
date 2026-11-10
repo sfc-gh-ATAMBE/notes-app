@@ -64,7 +64,7 @@ def main():
             for variant, prompt in variants:
                 with transcribe.MODEL_LOCK:
                     result = mlx_whisper.transcribe(audio, path_or_hf_repo=str(model),
-                        initial_prompt=prompt, condition_on_previous_text=False,
+                        initial_prompt=prompt, condition_on_previous_text=False, language="en", temperature=0.0,
                         word_timestamps=True, no_speech_threshold=0.6,
                         hallucination_silence_threshold=2.0)
                 print(json.dumps({"fixture": name, "variant": variant,
