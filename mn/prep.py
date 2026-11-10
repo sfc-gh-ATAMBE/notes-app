@@ -5,11 +5,14 @@ Item is ``{"source", "title", "text", "url", "weight", "when"}``; higher weight 
 (organizer > required attendees > optional). Add a source by appending to ``SOURCES`` -- e.g. a future
 workstream/TODO or personal-notes source -- and the writer and UI pick it up unchanged.
 
-Prep is keyed by calendar event uid, since it is built before any meeting record exists. All third-party
+Prep is keyed by calendar event uid, since it is built before any meeting record exists. The watcher keeps
+prep current for accepted meetings in the next 24 hours (catching up after sleep or restart) and rebuilds
+when the invite changes; the user's edited Background is never overwritten. All third-party
 calls are read-only (enforced in ``nova.Session.call``). The bullet writer only uses an already-open
 Snowflake session, so a background run never pops a browser; without one the status is
-``needs_signin`` and the UI offers "Sign in to prepare".
+``needs_signin``, the UI offers "Sign in to prepare", and the watcher retries once a session exists.
 """
+import hashlib
 import json
 import logging
 import re
@@ -22,7 +25,13 @@ from . import calendar_watch, config, db, nova, snow
 log = logging.getLogger("meeting-notes.prep")
 
 LOOKBACK_DAYS = 90
-LEAD_MIN, LEAD_MAX = 10 * 60, 20 * 60     # build prep when the meeting starts in 10-20 min
+# Prep is queued for every accepted meeting starting within HORIZON, so sleep or a restart near the start
+# time can't skip it. Rebuilds happen when the invite changes; stale prep is refreshed shortly before start.
+HORIZON = 24 * 3600
+GRACE = 10 * 60                           # still build for a meeting that started up to 10 min ago
+REFRESH_WITHIN, REFRESH_AGE = 60 * 60, 6 * 3600   # refresh prep older than 6h once the meeting is <1h away
+RETRY_AFTER = 15 * 60                     # retry errors / stuck builds after this long
+BUILDS_PER_TICK = 2                       # bound Slack/Drive/Cortex load per minute
 MAX_PEOPLE = 6                            # people to look up in Slack/Drive per meeting
 W_ORGANIZER, W_REQUIRED, W_OPTIONAL = 3.0, 2.0, 1.0
 
@@ -39,11 +48,17 @@ create table if not exists prep (
   updated_at real not null
 );
 """
+# Additive: the invite fingerprint the prep was built from, and the event id shared across reschedules.
+COLUMNS = (("fingerprint", "text"), ("event_id", "text"), ("built_at", "real"))
 
 
 def init():
     with db.connect() as con:
         con.executescript(SCHEMA)
+        have = {row[1] for row in con.execute("pragma table_info(prep)")}
+        for name, kind in COLUMNS:
+            if name not in have:
+                con.execute(f"alter table prep add column {name} {kind}")
 
 
 def get(cal_uid):
@@ -179,13 +194,15 @@ def src_drive(ev, ctx):
     s = nova.Session("drive")
     since = (datetime.now(timezone.utc) - timedelta(days=LOOKBACK_DAYS)).strftime("%Y-%m-%dT%H:%M:%S")
     words = [w for w in re.findall(r"[A-Za-z][A-Za-z0-9]{3,}", ev["title"])
-             if w.lower() not in {"meeting", "sync", "weekly", "daily", "standup", "with", "snowflake", "call", "chat"}]
-    # Name/owner filters come back empty through this connector; full-text search works.
+             if w.lower() not in {"meeting", "sync", "weekly", "daily", "standup", "with", "snowflake", "call", "chat",
+                                  "arjun", "tambe"}]
+    # The connector rejects fullText (content) search; name and owner filters are supported.
     queries = []
     if words:
-        queries.append((" and ".join(f"fullText contains '{_q(w)}'" for w in words[:2]), 2.5))
+        queries.append((" and ".join(f"name contains '{_q(w)}'" for w in words[:2]), 2.5))
+        queries += [(f"name contains '{_q(w)}'", 1.5) for w in words[:3]]
     for p in ctx["people"][:3]:
-        queries.append((f"fullText contains '{_q(guess_name(p))}'", p["weight"]))
+        queries.append((f"'{_q(p['email'])}' in owners", p["weight"]))
     items, seen = [], set()
     for q, w in queries:
         try:
@@ -256,6 +273,27 @@ _building = set()
 _build_lock = threading.Lock()
 
 
+def fingerprint(ev):
+    """What the prep depends on: rescheduling, title/agenda edits, or attendee/response changes alter it."""
+    people = sorted((p.get("email", ""), p.get("response", ""), bool(p.get("optional")), bool(p.get("organizer")))
+                    for p in ev.get("people") or [])
+    basis = [ev.get("title"), round(ev.get("start_ts") or 0), round(ev.get("end_ts") or 0),
+             ev.get("organizer_email") or "", ev.get("agenda") or "", people, ev.get("attendees") or ""]
+    return hashlib.sha256(json.dumps(basis, sort_keys=True, default=str).encode()).hexdigest()
+
+
+def _carry_edits(ev):
+    """A reschedule changes the uid (event id @ start); keep the user's edited Background for the same event."""
+    event_id = ev.get("event_id")
+    if not event_id or get(ev["uid"]):
+        return
+    with db.connect() as con:
+        row = con.execute("select bullets from prep where event_id=? and edited=1 and cal_uid!=? "
+                          "order by updated_at desc limit 1", (event_id, ev["uid"])).fetchone()
+    if row:
+        _save(ev["uid"], status="ready", bullets=row["bullets"], edited=1, event_id=event_id)
+
+
 def build(ev, interactive=False):
     """Gather context and write the Background for one event. interactive=True may open the SSO browser."""
     uid = ev["uid"]
@@ -264,8 +302,10 @@ def build(ev, interactive=False):
             return get(uid)
         _building.add(uid)
     try:
+        _carry_edits(ev)
         prev = get(uid)
-        _save(uid, status="building", error=None)
+        stamp = {"fingerprint": fingerprint(ev), "event_id": ev.get("event_id"), "built_at": time.time()}
+        _save(uid, status="building", error=None, event_id=ev.get("event_id"))
         ctx = {"people": people(ev)}
         items = []
         for src in SOURCES:
@@ -276,18 +316,19 @@ def build(ev, interactive=False):
             except Exception as e:
                 log.warning("prep source %s failed: %s", src.__name__, e)
         if not items:
-            _save(uid, status="empty", sources=[], bullets=prev["bullets"] if prev and prev["edited"] else "")
+            _save(uid, status="empty", sources=[], bullets=prev["bullets"] if prev and prev["edited"] else "", **stamp)
             return get(uid)
         if not interactive and not signed_in():
-            _save(uid, status="needs_signin", sources=items)
+            # The fingerprint is recorded so the watcher retries this as soon as a session exists.
+            _save(uid, status="needs_signin", sources=items, **stamp)
             return get(uid)
         bullets = _write(ev, ctx, items)
         if prev and prev["edited"]:
             bullets = prev["bullets"]  # never overwrite the user's edits
-        _save(uid, status="ready" if bullets else "empty", bullets=bullets, sources=items)
+        _save(uid, status="ready" if bullets else "empty", bullets=bullets, sources=items, **stamp)
     except Exception as e:
         log.exception("prep failed for %s", uid)
-        _save(uid, status="error", error=str(e)[:300])
+        _save(uid, status="error", error=str(e)[:300], built_at=time.time())
     finally:
         with _build_lock:
             _building.discard(uid)
@@ -301,17 +342,50 @@ def event(cal_uid):
     return None
 
 
+def due(ev, row, now, session):
+    """Why this event's prep should be (re)built now, or None. Pure, so the policy is testable."""
+    lead = ev["start_ts"] - now
+    if not -GRACE <= lead <= HORIZON or not calendar_watch._accepted(ev):
+        return None
+    if not row:
+        return "missing"
+    since = now - (row.get("built_at") or row.get("updated_at") or 0)
+    if row["status"] == "building":
+        return "stuck" if since > RETRY_AFTER else None
+    if row["status"] == "needs_signin":
+        return "signed_in" if session else None
+    if row["status"] == "error":
+        return "retry" if since > RETRY_AFTER else None
+    if row.get("fingerprint") != fingerprint(ev):
+        return "changed"
+    if lead <= REFRESH_WITHIN and since > REFRESH_AGE:
+        return "refresh"
+    return None
+
+
+def tick(now=None):
+    """Queue prep for upcoming meetings, soonest first; returns the (uid, reason) pairs built."""
+    now = now or time.time()
+    session = signed_in()
+    work = []
+    for ev in sorted(calendar_watch.upcoming(), key=lambda e: e["start_ts"]):
+        reason = due(ev, get(ev["uid"]), now, session)
+        if reason:
+            work.append((ev, reason))
+    done = []
+    for ev, reason in work[:BUILDS_PER_TICK]:
+        log.info("prep: building background for %s (%s)", ev["title"], reason)
+        build(ev)
+        done.append((ev["uid"], reason))
+    return done
+
+
 def watch():
-    """Build prep for accepted meetings starting in 10-20 minutes."""
+    """Keep prep current for accepted meetings in the next 24h; catches up right after sleep or restart."""
     init()
     while True:
         try:
-            now = time.time()
-            for ev in calendar_watch.upcoming():
-                lead = ev["start_ts"] - now
-                if LEAD_MIN <= lead <= LEAD_MAX and calendar_watch._accepted(ev) and not get(ev["uid"]):
-                    log.info("prep: building background for %s", ev["title"])
-                    build(ev)
+            tick()
         except Exception:
             log.exception("prep watcher error")
         time.sleep(60)

@@ -12,6 +12,7 @@ import time
 from datetime import datetime
 
 from . import config, db
+from .nova import UNTRUSTED
 
 log = logging.getLogger("mn")
 
@@ -26,7 +27,9 @@ def _ts(value):
 
 
 def _clean(s, n):
-    return " ".join(str(s or "").split())[:n]
+    # Snapshots from the CoCo automation keep the connector's untrusted-data wrappers verbatim;
+    # strip them as the Nova path does (the text itself stays untrusted).
+    return " ".join(UNTRUSTED.sub(" ", str(s or "")).split())[:n]
 
 
 def _people(raw):
