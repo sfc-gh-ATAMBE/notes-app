@@ -1329,13 +1329,24 @@ view.addEventListener("click", (e) => {
 });
 
 // ---------------------------------------------------------------- search
+const SEARCH_LABELS = { meeting: 'Meeting', page: 'Note', document: 'Document', resource: 'Resource', linked: 'Linked doc' };
+const SEARCH_KINDS = { notes: 'notes', transcript: 'transcript', page: '', document: '', resource: '', linked: '', title: '' };
 async function search(q) {
-  const rows = await api(`/api/search?q=${encodeURIComponent(q)}`);
-  view.innerHTML = `<h2>Results for “${esc(q)}”</h2>` + (rows.map((r) => `
-    <a href="#/m/${esc(r.meeting_id)}${r.kind === 'document' && r.ref ? '?block=' + encodeURIComponent(r.ref) : ''}" style="color:inherit;text-decoration:none"><div class="card">
-      <div class="row"><strong>${esc(r.title)}</strong><span class="muted">${esc(fmtDate(r.rec_started_at || r.start_ts))} · ${esc(r.kind)}${r.ref && r.kind !== "summary" ? " @ " + fmtTs(+r.ref) : ""}</span></div>
-      <div>${r.speaker ? `<strong>${esc(r.speaker)}:</strong> ` : ""}${esc(r.snippet).replace(/\[(.+?)\]/g, "<mark>$1</mark>")}</div>
-    </div></a>`).join("") || `<div class="muted">No matches.</div>`);
+  const data = await api(`/api/search?q=${encodeURIComponent(q)}`);
+  const rows = data.results || [];
+  const status = data.semantic === 'on'
+    ? (data.pending ? `Semantic ranking on · ${data.pending} items still being indexed` : 'Semantic ranking on')
+    : `Keyword ranking — sign in to Snowflake for semantic results${data.pending ? ` (${data.pending} items waiting to be indexed)` : ''}`;
+  view.innerHTML = `<h2>Results for “${esc(q)}”</h2><div class="muted" style="margin-bottom:8px">${esc(status)}</div>` + (rows.map((r) => {
+    const kind = SEARCH_KINDS[r.kind] ?? '';
+    const where = kind === 'transcript' && r.anchor ? `transcript @ ${fmtTs(+r.anchor)}` : kind;
+    const meta = [SEARCH_LABELS[r.scope] || r.scope, r.ts ? fmtDate(r.ts) : '', where].filter(Boolean).join(' · ');
+    const safeUrl = r.external ? (/^https:\/\//.test(r.url) ? r.url : '#') : r.url;
+    return `<a href="${esc(safeUrl)}"${r.external ? ' target="_blank" rel="noopener noreferrer"' : ''} style="color:inherit;text-decoration:none"><div class="card">
+      <div class="row"><strong>${esc(r.title || 'Untitled')}</strong><span class="muted">${esc(meta)}</span></div>
+      <div>${esc(r.snippet || '').replace(/\[(.+?)\]/g, "<mark>$1</mark>")}</div>
+    </div></a>`;
+  }).join("") || `<div class="muted">No matches.</div>`);
 }
 
 $("#searchForm").onsubmit = (e) => { e.preventDefault(); const q = $("#q").value.trim(); if (q) location.hash = `#/search/${encodeURIComponent(q)}`; };
@@ -1383,13 +1394,18 @@ function route() {
       }
     }).then(routeSuccess).catch(alertErr);
   }
-  else if ((m = h.match(/^#\/m\/([^?]+)(?:\?(?:join=([A-Za-z0-9_-]+)|block=([A-Za-z0-9-]+)))?$/))) {
+  else if ((m = h.match(/^#\/m\/([^?]+)(?:\?(?:join=([A-Za-z0-9_-]+)|block=([A-Za-z0-9-]+)|t=([0-9.]+)))?$/))) {
     const mid = decodeURIComponent(m[1]), token = m[2];
     // Remove the one-shot token before any refresh; only this navigation may consume it.
     if (token) history.replaceState(null, "", `#/m/${encodeURIComponent(mid)}`);
     renderedHash = location.hash;
-    const blockId = m[3];
+    const blockId = m[3], seekTs = m[4];
     renderNotesThenJoin(mid, token).then(() => {
+      if (seekTs) {
+        const segs = [...view.querySelectorAll('.seg')];
+        const target = segs.reduce((best, el) => (!best || Math.abs(+el.dataset.start - +seekTs) < Math.abs(+best.dataset.start - +seekTs) ? el : best), null);
+        if (target) { $('#transcript').open = true; target.scrollIntoView({ block: 'center' }); target.classList.add('flash'); setTimeout(() => target.classList.remove('flash'), 1500); }
+      }
       if (blockId) {
         const block = view.querySelector(`[data-block-id="${CSS.escape(blockId)}"]`);
         if (block) block.scrollIntoView({ block: 'center' });

@@ -9,7 +9,7 @@ from mn import server
 
 class ResumeGuard(unittest.TestCase):
     def call(self, status, opts):
-        with mock.patch.object(server, "_must", return_value={"status": status}), \
+        with mock.patch.object(server, "_must", return_value={"status": status, "audio_deleted_at": None}), \
                 mock.patch.object(server, "_start", return_value=None) as start:
             try:
                 return server.start("m1", opts), start

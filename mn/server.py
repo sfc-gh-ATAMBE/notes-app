@@ -317,7 +317,7 @@ def _start(mid, join=False):
 def start(mid: str, opts: StartOpts | None = None):
     opts = opts or StartOpts()
     m = _must(mid)
-    if (m or {}).get("status") in ("done", "error") and not opts.resume:
+    if m.get("status") in ("done", "error") and not opts.resume and m.get("audio_deleted_at") is None:
         raise HTTPException(409, "This meeting has finished; use Resume recording to continue its transcript.")
     token = _start(mid, opts.join)
     return {"ok": True, **({"join_token": token} if token else {})}
@@ -470,7 +470,8 @@ def transcript_capabilities():
 
 @app.get("/api/search")
 def search(q: str):
-    return db.search(q, 30)
+    from . import search_index
+    return search_index.query(q, 30)
 
 
 @app.get('/api/snowflake/session')
@@ -552,6 +553,8 @@ def main():
     threading.Thread(target=calendar_watch.watch, daemon=True).start()
     threading.Thread(target=calendar_nova.watch, daemon=True).start()
     threading.Thread(target=prep.watch, daemon=True).start()
+    from . import search_index
+    threading.Thread(target=search_index.watch, daemon=True).start()
     log.info("Meeting Notes on http://127.0.0.1:%s", cfg["port"])
     uvicorn.run(app, host="127.0.0.1", port=cfg["port"], log_level="warning")
     pipeline.recorder.shutdown()
