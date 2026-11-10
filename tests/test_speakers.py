@@ -60,10 +60,23 @@ class EvidenceTest(unittest.TestCase):
         for location in ('Alice 12345678901', 'https://zoom.us.evil/j/12345678901', 'https://user@zoom.us/j/12345678901', 'https://zoom.us:443/j/12345678901'):
             self.assertIsNone(speakers.zoom_id(location))
 
-    def test_no_self_from_display_or_mic(self):
+    def test_self_speech_is_channel_estimate_never_verified_identity(self):
         cfg = {'my_names': ['Alice'], 'my_label': 'Alice'}
-        for source in ('zoom', 'local'):
-            self.assertEqual(summarize.my_speech([{'speaker': 'Alice', 'text': 'I will do it'}], source, cfg)[0], 0)
+        # A participant named like the owner on system audio is not the owner.
+        self.assertEqual(summarize.my_speech([{'speaker': 'Others', 'text': 'Alice will do it'}], 'local', cfg)[0], 0)
+        # Local captures: the owner's microphone channel is likely-mine evidence (unverified).
+        mixed = [{'speaker': 'Alice', 'audio_channel': 'mic', 'text': 'I will send the deck'},
+                 {'speaker': 'Others', 'audio_channel': 'system', 'text': 'Great, thanks. ' * 4}]
+        words, total, in_person, mine = summarize.my_speech(mixed, 'local', cfg)
+        self.assertEqual((words, in_person, mine(mixed[0]), mine(mixed[1])), (5, False, True, False))
+        # A microphone carrying nearly all speech picked up the room: no line is attributed.
+        room = [{'speaker': 'Alice', 'audio_channel': 'mic', 'text': 'everyone talking here ' * 20}]
+        _, _, in_person, mine = summarize.my_speech(room, 'local', cfg)
+        self.assertTrue(in_person); self.assertFalse(mine(room[0]))
+        # Platform transcripts: provider-reported display name only.
+        self.assertGreater(summarize.my_speech([{'speaker': 'Alice', 'text': 'I will do it'}], 'zoom', cfg)[0], 0)
+        self.assertEqual(summarize.my_speech([{'speaker': 'Bob', 'text': 'I will do it'}], 'zoom', cfg)[0], 0)
+        # Transcript labels shown to models still never claim identity.
         self.assertIn('never', summarize.speaker_guidance([], 'zoom', cfg).lower())
         self.assertIn('identity unknown', summarize.transcript_text([{'start': 0, 'speaker': 'Alice', 'text': 'hello'}]))
 

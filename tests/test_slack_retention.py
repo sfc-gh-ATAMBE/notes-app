@@ -66,6 +66,17 @@ class Offline(unittest.TestCase):
         db.add_note(mid, "Keep note", 0)
         return mid, folder
 
+    def test_bot_message_without_user_author_does_not_block_the_page(self):
+        # Regression: a Slack security notice (no user ID) raised and aborted every poll, so the
+        # DM window never advanced and no Slack suggestions were created after Oct 30.
+        bot = ("### Result 1 of 2\nChannel: DM (ID: D123456789)\nFrom: Slackbot\nMessage_ts: 999.000001\n"
+               "Permalink: [link](https://example.slack.com/archives/D123456789/p999000001)\nText: \n\nSecurity update: x\n---\n")
+        user = json.loads(page(cursor="next"))["results"].replace("Result 1 of 1", "Result 2 of 2")
+        raw = json.dumps({"results": bot + user, "pagination_info": "cursor `next`"})
+        messages, cursor = slack_todos.search_page(raw)
+        self.assertEqual([m["user"] for m in messages], [OTHER])
+        self.assertEqual(cursor, "next")
+
     def test_profile_and_actual_text_parser(self):
         identity = slack_todos.profile(json.dumps({"result": f"User ID: {UID}\nReal Name: Test User\n"}))
         self.assertEqual(identity, {"id": UID, "name": "Test User"})

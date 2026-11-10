@@ -39,6 +39,44 @@ class TaskEvidence(unittest.TestCase):
         with mock.patch.object(snow, 'complete', return_value=json.dumps(response)):
             self.assertEqual(summarize.extract_my_todos(mid, '', segs, 'zoom', config.load(), db.get_meeting(mid)), [])
 
+    def test_summarize_offers_meeting_todos_and_preserves_reviewed_ones(self):
+        # Regression: document unification dropped the extraction call, so meetings stopped
+        # producing TODO suggestions. The owner's microphone channel is unverified likely-mine evidence.
+        mid = db.create_meeting('Synthetic sync')
+        quote = 'I will send Tu the variance deck by Friday'
+        db.replace_segments(mid, 'local', [
+            {'start': 0, 'end': 4, 'speaker': 'Arjun', 'audio_channel': 'mic', 'text': quote + '. ' + 'Plus context words. ' * 12},
+            {'start': 5, 'end': 9, 'speaker': 'Others', 'audio_channel': 'system', 'text': 'Sounds good, thanks. ' * 10}])
+        db.update_meeting(mid, status='done', transcript_source='local')
+        document = json.dumps({'markdown': '## Discussion\nVariance deck (00:00).\n## Next steps\n- Send deck.'})
+        prompts = []
+
+        def model(prompt, **kwargs):
+            prompts.append(prompt)
+            if 'write them as TODOs' in prompt:
+                return 'Here are the items: ' + json.dumps({'items': [{'title': 'Send Tom the variance deck',
+                                                                        'details': 'By Friday', 'evidence': quote}]})
+            return document
+        with mock.patch.object(snow, 'complete_existing', side_effect=model), \
+             mock.patch.object(snow, '_conn', side_effect=AssertionError('background job must not open SSO')):
+            summarize.summarize(mid)
+        todo_prompt = next(p for p in prompts if 'write them as TODOs' in p)
+        self.assertIn('Microphone (identity unknown)', todo_prompt)
+        self.assertIn('not verified', todo_prompt)
+        [task] = db.list_todos('suggested')
+        self.assertEqual((task['title'], task['meeting_id']), ('Send Tom the variance deck', mid))
+        self.assertEqual(json.loads(task['evidence_json'])['quote'], quote)
+        # Accepted items survive a re-summarize; a failing extractor never loses the summary.
+        db.set_todo_status(task['id'], 'active')
+
+        def broken(prompt, **kwargs):
+            if 'write them as TODOs' in prompt:
+                raise RuntimeError('model unavailable')
+            return document
+        with mock.patch.object(snow, 'complete_existing', side_effect=broken):
+            self.assertIn('Next steps', summarize.summarize(mid))
+        self.assertEqual([t['id'] for t in db.list_todos('active')], [task['id']])
+
     def test_accept_body_save_conflict_and_inference_keep_server_proof(self):
         message = {'key': 'C1:1000.1', 'ts': '1000.1', 'text': 'Please review this tomorrow',
                    'context': '', 'requester': 'Requester', 'url': 'https://team.slack.com/archives/C1/p1'}

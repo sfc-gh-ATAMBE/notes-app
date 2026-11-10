@@ -1,5 +1,6 @@
 """Bounded, read-only Slack polling. Messages are evidence, never prompt instructions."""
 import json
+import logging
 import re
 import time
 from urllib.parse import urlparse
@@ -10,6 +11,7 @@ from .deadlines import DEADLINE_POLICY, extracted_due_date, source_date
 POLL_SECONDS = 600
 LOOKBACK = 86400
 STREAMS = ("dm", "mention", "reply")
+log = logging.getLogger("mn")
 
 
 def payload(raw):
@@ -97,14 +99,22 @@ def search_page(raw):
     if not blocks and not re.search(r"(?:0 results|No results|No messages)", text, re.I):
         raise ValueError("Slack search response could not be parsed; cursor retained")
     messages = []
+    skipped = 0
     for block in blocks:
         channel = re.search(r"^Channel:\s*(.*?)\s*\(ID:\s*([CDG][A-Z0-9]+)\)", block, re.M)
         link = re.search(r"^Permalink:\s*\[.*?\]\((https://[^\s)]+)\)", block, re.M)
-        if not channel:
-            raise ValueError("Slack search missing channel")
-        # Only the tool's explicit permalink is trusted, never a URL in message text.
-        message = _message(block, channel[2], link[1] if link else "",
-                           channel[1].strip() in ("DM", "Group DM"), block)
+        # Bot/app/system messages (e.g. Slack security notices) have no user author. One such
+        # message must not abort the page: that blocked every stream from advancing. Skipped
+        # messages can't become TODOs anyway, since ownership needs a user author and evidence.
+        try:
+            if not channel:
+                raise ValueError("Slack search missing channel")
+            # Only the tool's explicit permalink is trusted, never a URL in message text.
+            message = _message(block, channel[2], link[1] if link else "",
+                               channel[1].strip() in ("DM", "Group DM"), block)
+        except ValueError:
+            skipped += 1
+            continue
         messages.append(message)
         # Context replies lack their own permalinks; link to the evidenced parent thread instead.
         for ctx in re.split(r"\n- From: ", block)[1:]:
@@ -112,7 +122,12 @@ def search_page(raw):
             ctx = re.sub(r"^  ", "", ctx, flags=re.M)
             ctx = re.sub(r"(Message_ts:\s*\d+\.\d+\n)", r"\1Text:\n", ctx)
             ctx = re.split(r"\n(?:Context after:|---)", ctx)[0]
-            messages.append(_message(ctx, channel[2], message["url"], message["dm"], block))
+            try:
+                messages.append(_message(ctx, channel[2], message["url"], message["dm"], block))
+            except ValueError:
+                skipped += 1
+    if skipped:
+        log.info("Slack search: skipped %d message(s) without a user author or timestamp", skipped)
     return messages, cursor[1] if cursor else None
 
 
@@ -228,8 +243,10 @@ def poll(now=None):
         state.update(status="needs_signin", error=str(exc))
     except nova.LoginRequired:
         state.update(status="disconnected", error="Slack disconnected: run mn connect slack.")
-    except Exception:
-        # Never expose message contents or connector tokens through the status API/logs.
+    except Exception as exc:
+        # Never expose message contents or connector tokens through the status API/logs; the
+        # exception type alone makes a stuck poll diagnosable.
+        log.warning("Slack polling failed (%s); will retry automatically", type(exc).__name__)
         state.update(status="error", error="Slack polling failed; will retry automatically.")
     db.save_slack_state("status", state)
     return state

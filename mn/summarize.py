@@ -112,8 +112,18 @@ def summarize(mid, source=None, cfg=None, progress=None, *, automatic=True):
     except documents.workspace.Conflict:
         pass
     db.save_summary(mid, source, md, cfg["llm_model"], expected_revision=snapshot['summary_revision'])
-    # Document synthesis never mutates existing tasks, completions or transcript rows.
+    # Document synthesis never mutates existing tasks, completions or transcript rows. TODOs are only
+    # offered as reviewable suggestions; accepted and dismissed items are preserved by suggest_todos.
+    try:
+        items = extract_my_todos(mid, md, segs, source, cfg, m)
+    except Exception as e:  # never lose the summary over TODO extraction
+        import logging
+        logging.getLogger("meeting-notes").warning("TODO extraction failed for %s (%s); using summary markers",
+                                                   mid, type(e).__name__)
+        items = my_action_items(md, m["title"])
+    db.suggest_todos(mid, items)
     return md
+
 
 
 DOCUMENT_PROMPT = '''Synthesize a single editable meeting document from the supplied original handwritten
@@ -431,12 +441,25 @@ Attendees: {attendees}
 
 
 def my_speech(segs, source, cfg):
-    """(my words, total words, in_person) for the transcript."""
-    # Neither a matching display name nor a microphone label proves self identity.
-    mine = lambda segment: False
-    my_w = 0
+    """(my words, total words, in_person, mine) for the transcript.
+
+    Likely-mine is evidence, never verified identity: on local captures it is the note owner's
+    microphone channel; on platform transcripts, a provider-reported display name in my_names.
+    If the microphone carries nearly everything, it picked up the room and lines can't be attributed.
+    """
+    names = {n.lower() for n in cfg["my_names"]}
+    local = source not in ('zoom', 'meet')
+
+    def mine(segment):
+        track = speakers.channel(segment) if local else 'platform'
+        if track == 'platform':
+            return (segment.get('speaker') or '').strip().lower() in names
+        return track == 'mic'
+    my_w = sum(len(s["text"].split()) for s in segs if mine(s))
     total = sum(len(s["text"].split()) for s in segs) or 1
-    in_person = False
+    in_person = local and (total - my_w) / total < 0.15
+    if in_person:
+        mine = lambda segment: False
     return my_w, total, in_person, mine
 
 
@@ -447,11 +470,13 @@ def extract_my_todos(mid, md, segs, source, cfg, m):
     mentioned = [s for s in segs if any(re.search(rf"\b{re.escape(n)}\b", s["text"], re.I) for n in cfg["my_names"])]
     if not in_person and (my_w < MIN_MY_WORDS or my_w / total < MIN_MY_SHARE) and not mentioned:
         return []  # barely spoke and nobody addressed me: nothing was assigned to me
-    speech = (f"{me} spoke {my_w} of {total} words. " +
-              ("The microphone picked up the room, so the \"" + first + "\" label is not reliably " + me + "; "
+    speech = (f"{me} spoke about {my_w} of {total} words (estimated from audio channels, not verified identity). " +
+              ("The microphone picked up the room, so microphone lines are not reliably " + me + "; "
                "rely on people addressing " + me + " by name or personal commitments/plans clearly spoken by them."
                if in_person else
-               "If " + me + " said little, it is very unlikely anything was assigned to them."))
+               "Lines labelled 'Microphone (identity unknown)' are most likely " + me + " speaking (their own "
+               "microphone) but are not verified; other labels are other participants. If " + me + " said little, "
+               "it is very unlikely anything was assigned to them."))
     keep = {id(s) for s in mentioned}
     lines = []
     for i, s in enumerate(segs):  # my lines, lines naming me, and the line right after a mention
@@ -466,7 +491,8 @@ def extract_my_todos(mid, md, segs, source, cfg, m):
         existing="\n".join(f"- {t['title']}" for t in existing if t.get("meeting_id") != mid)[:6000] or "(none)",
         actions=(sec.group(1).strip() if sec else "(none)")[:6000], notes=meeting_notes_text(mid)[:3000] or "(none)",
         lines="\n".join(lines)[-30000:] or "(none)")
-    out = snow.complete(prompt, max_tokens=2000)
+    # Background job: reuse the open session only; never open a sign-in browser.
+    out = snow.complete_existing(prompt, max_tokens=2000, timeout=60, slot_wait=SLOT_WAIT)
     data = json.loads(out[out.find("{"):out.rfind("}") + 1])
     items = []
     for it in data.get("items", [])[:8]:
