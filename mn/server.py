@@ -115,6 +115,11 @@ class CaptureRequest(BaseModel):
     passcode: str | None = Field(None, max_length=200)     # used once, never stored
     description: str | None = Field(None, max_length=5000)
     title: str | None = Field(None, max_length=300)
+    force: bool = False   # capture again even if this URL + target already has a meeting
+
+
+class CaptureRetry(BaseModel):
+    passcode: str | None = Field(None, max_length=200)
 
 
 class NotesReady(BaseModel):
@@ -161,7 +166,7 @@ class TodoDoc(BaseModel):
 
 def _must(mid):
     m = db.get_meeting(mid)
-    if not m:
+    if not m or m["status"] == "deleted":
         raise HTTPException(404, "meeting not found")
     return m
 
@@ -343,14 +348,54 @@ def mark_read(mid: str):
     return {"ok": True}
 
 
+@app.delete("/api/meetings/{mid}")
+def delete_meeting(mid: str):
+    """Remove a meeting from the app. Its folder (audio, exports) moves to the macOS Trash."""
+    with pipeline.recorder.lock:
+        m = _must(mid)
+        if m["status"] in ("recording", "processing", "capturing") or pipeline.recorder.active == mid:
+            raise HTTPException(409, "This meeting is recording or processing; stop it first.")
+        db.delete_meeting(mid)
+    trashed = _trash(config.meeting_dir(mid))
+    log.info("deleted meeting %s (folder trashed: %s)", mid, trashed)
+    return {"ok": True, "trashed": trashed}
+
+
+def _trash(path):
+    """Move a meeting folder to ~/.Trash (recoverable) instead of unlinking it."""
+    import shutil
+    if not path.exists():
+        return False
+    trash = Path.home() / ".Trash"
+    trash.mkdir(exist_ok=True)
+    dest = trash / f"MeetingNotes-{path.name}"
+    n = 1
+    while dest.exists():
+        n += 1
+        dest = trash / f"MeetingNotes-{path.name}-{n}"
+    shutil.move(str(path), str(dest))
+    return True
+
+
 @app.post("/api/capture-url")
 def capture_url(body: CaptureRequest):
     from . import url_capture
     try:
         return url_capture.submit(body.url, target=body.target, passcode=body.passcode,
-                                  description=body.description, title=body.title)
+                                  description=body.description, title=body.title, force=body.force)
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
+
+
+@app.post("/api/capture/{mid}/retry")
+def capture_retry(mid: str, body: CaptureRetry | None = None):
+    from . import url_capture
+    try:
+        return url_capture.retry(mid, passcode=body.passcode if body else None)
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
 
 
 @app.get("/api/capture")

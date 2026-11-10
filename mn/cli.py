@@ -8,6 +8,8 @@
   mn capture-url <url> [--target NAME] [--passcode P] [--description D] [--title T] [--wait]
                                 headlessly capture a recorded session from a web page into a new meeting
   mn capture-status [<job|id>]  progress of URL captures
+  mn capture-retry <id> [--passcode P]  re-run a failed capture in the same meeting
+  mn zoom-login [<url>]         one-time Zoom sign-in (needed for company Zoom recordings)
   mn serve                      run the local app
   mn install | uninstall        start the app at login (launchd) / remove that
 """
@@ -115,7 +117,15 @@ def main(argv=None):
     cu.add_argument("--description", help="context saved as the meeting's first note")
     cu.add_argument("--title", help="meeting title (default: target or page heading)")
     cu.add_argument("--wait", action="store_true", help="wait until transcribed and summarized")
+    cu.add_argument("--force", action="store_true", help="capture again even if this URL was already captured")
     cu.add_argument("--json", action="store_true")
+    cr = sub.add_parser("capture-retry", help="re-run a failed capture in the same meeting")
+    cr.add_argument("id")
+    cr.add_argument("--passcode")
+    cr.add_argument("--wait", action="store_true")
+    cr.add_argument("--json", action="store_true")
+    zl = sub.add_parser("zoom-login", help="one-time Zoom sign-in for capturing Zoom recordings")
+    zl.add_argument("url", nargs="?", help="a Zoom recording link to open after signing in")
     cs = sub.add_parser("capture-status", help="progress of URL captures")
     cs.add_argument("key", nargs="?", help="job id or meeting id (default: all captures this session)")
     cs.add_argument("--wait", action="store_true")
@@ -138,13 +148,24 @@ def main(argv=None):
     if a.cmd == "uninstall":
         return uninstall()
 
-    if a.cmd == "capture-url":
-        s = _api("POST", "/api/capture-url", {"url": a.url, "target": a.target, "passcode": a.passcode,
-                                             "description": a.description, "title": a.title})
+    if a.cmd == "zoom-login":
+        from . import url_capture
+        print("Sign into Zoom in the Chrome window that opens; it closes by itself when you're signed in.")
+        ok = url_capture.zoom_login(a.url)
+        print("Signed into Zoom." if ok else "Timed out before Zoom sign-in finished.")
+        return 0 if ok else 1
+    if a.cmd in ("capture-url", "capture-retry"):
+        if a.cmd == "capture-url":
+            s = _api("POST", "/api/capture-url", {"url": a.url, "target": a.target, "passcode": a.passcode,
+                                                 "description": a.description, "title": a.title,
+                                                 "force": a.force})
+        else:
+            s = _api("POST", f"/api/capture/{a.id}/retry", {"passcode": a.passcode})
         if not a.json:
-            print(f"queued capture {s['job']} -> meeting {s['meeting_id']}")
+            verb = "existing capture" if s.get("existing") else "queued capture"
+            print(f"{verb} -> meeting {s['meeting_id']} [{s['state']}] {s.get('title') or ''}")
         if a.wait:
-            s = _wait_capture(s["job"], a.json)
+            s = _wait_capture(s.get("job") or s["meeting_id"], a.json)
         if a.json:
             return print(json.dumps(s, indent=1))
         if s["state"] == "error":

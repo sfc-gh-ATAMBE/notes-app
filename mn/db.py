@@ -113,6 +113,8 @@ MIGRATIONS = [
     "alter table todos add column evidence_json text",
     "alter table meetings add column captured integer not null default 0",
     "alter table meetings add column unread integer not null default 0",
+    "alter table meetings add column deleted_at real",
+    "alter table meetings add column capture_target text",
 ]
 
 
@@ -268,7 +270,28 @@ def update_meeting(mid, **fields):
 def list_meetings(limit=200):
     with connect() as con:
         return [dict(r) for r in con.execute(
-            "select * from meetings order by coalesce(rec_started_at,start_ts,created_at) desc limit ?", (limit,))]
+            "select * from meetings where status != 'deleted' "
+            "order by coalesce(rec_started_at,start_ts,created_at) desc limit ?", (limit,))]
+
+
+def delete_meeting(mid):
+    """Soft-delete: hide the meeting everywhere and drop its transcript and search index.
+
+    Meeting document history (revisions, sources, candidates) is immutable by design, so the
+    meeting row stays as a tombstone with status='deleted'. Returns False if already deleted.
+    """
+    with connect() as con:
+        con.execute('begin immediate')
+        row = con.execute("select status from meetings where id=?", (mid,)).fetchone()
+        if not row or row["status"] == "deleted":
+            return False
+        con.execute("update meetings set status='deleted', deleted_at=?, unread=0, progress=null where id=?",
+                    (time.time(), mid))
+        con.execute("delete from segments where meeting_id=?", (mid,))
+        con.execute("delete from summaries where meeting_id=?", (mid,))
+        con.execute("delete from search_fts where meeting_id=?", (mid,))
+        con.execute("update todos set status='dismissed' where meeting_id=? and status='suggested'", (mid,))
+        return True
 
 
 def add_note(mid, text, offset_s):
@@ -393,7 +416,7 @@ def search(query, limit=20):
                       snippet(search_fts, 4, '[', ']', ' … ', 24) as snippet,
                       m.title, m.rec_started_at, m.start_ts
                from search_fts f join meetings m on m.id = f.meeting_id
-               where search_fts match ? order by bm25(search_fts) limit ?""",
+               where search_fts match ? and m.status != 'deleted' order by bm25(search_fts) limit ?""",
             (fts_q, limit))]
 
 

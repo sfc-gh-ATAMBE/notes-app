@@ -291,7 +291,7 @@ def search(con, query='', limit=20):
     pattern = '%' + query.replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_') + '%'
     rows = con.execute("""select ref from (
         select 'page:' || id ref,title,updated_at stamp from note_pages union all
-        select 'meeting:' || id,title,created_at from meetings union all
+        select 'meeting:' || id,title,created_at from meetings where status != 'deleted' union all
         select 'todo:' || id,title,updated_at from todos union all
         select 'resource:' || id,title,updated_at from local_resources union all
         select 'client:' || id,title,updated_at from local_clients union all

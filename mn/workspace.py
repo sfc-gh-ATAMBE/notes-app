@@ -248,7 +248,7 @@ def contents(stream_id):
         marks = ",".join("?" for _ in ids)
         stream = decode(con.execute("select * from workstreams where id=?", (stream_id,)).fetchone())
         pages = [decode(row) for row in con.execute(f"select p.*,w.name as workstream_name from note_pages p join workstreams w on w.id=p.workstream_id where p.workstream_id in ({marks}) order by pinned desc,pin_order,updated_at desc", ids)]
-        meetings = [dict(row) for row in con.execute(f"select m.*,w.name as workstream_name from meetings m join workstreams w on w.id=m.workstream_id where m.workstream_id in ({marks}) order by coalesce(m.rec_started_at,m.start_ts,m.created_at) desc", ids)]
+        meetings = [dict(row) for row in con.execute(f"select m.*,w.name as workstream_name from meetings m join workstreams w on w.id=m.workstream_id where m.workstream_id in ({marks}) and m.status != 'deleted' order by coalesce(m.rec_started_at,m.start_ts,m.created_at) desc", ids)]
         for meeting in meetings:
             # Revision-zero documents were materialized by migration, not authored then.
             stamps = [row[0] for row in con.execute('''select max(created_at,updated_at) from meeting_documents

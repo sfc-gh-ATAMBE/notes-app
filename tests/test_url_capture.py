@@ -212,6 +212,135 @@ class JobTest(unittest.TestCase):
         r = TestClient(server.app).post(f"/api/meetings/{mid}/reprocess", headers=HOST)
         self.assertEqual(r.status_code, 409)
 
+    def test_delete_hides_meeting_everywhere_and_trashes_folder(self):
+        from mn import server
+        client = TestClient(server.app)
+        mid = db.create_meeting("Duplicate capture", 100)
+        keep = db.create_meeting("Keeper", 200)
+        db.update_meeting(mid, status="error", rec_started_at=100)
+        db.replace_segments(mid, "local", [{"start": 0, "end": 1, "speaker": "Others", "text": "zebra quokka"}])
+        db.reindex(mid)
+        self.assertTrue(db.search("quokka"))
+        folder = config.meeting_dir(mid)
+        (folder / "rec_0").mkdir(parents=True, exist_ok=True)
+        (folder / "rec_0" / "system_000.m4a").write_bytes(b"x")
+        with patch.object(server.Path, "home", return_value=self.path):
+            (self.path / ".Trash").mkdir()
+            r = client.delete(f"/api/meetings/{mid}", headers=HOST)
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertTrue(r.json()["trashed"])
+        self.assertFalse(folder.exists())
+        self.assertTrue((self.path / ".Trash" / f"MeetingNotes-{mid}" / "rec_0" / "system_000.m4a").exists())
+        self.assertEqual([m["id"] for m in db.list_meetings()], [keep])
+        self.assertEqual(db.search("quokka"), [])
+        self.assertEqual(db.get_segments(mid), [])
+        self.assertEqual(db.get_meeting(mid)["status"], "deleted")  # tombstone keeps immutable history valid
+        self.assertEqual(client.get(f"/api/meetings/{mid}", headers=HOST).status_code, 404)
+        self.assertEqual(client.delete(f"/api/meetings/{mid}", headers=HOST).status_code, 404)
+        self.assertEqual(client.delete("/api/meetings/missing", headers=HOST).status_code, 404)
+        foreign = client.delete(f"/api/meetings/{keep}", headers={**HOST, "origin": "https://evil.example"})
+        self.assertEqual(foreign.status_code, 403)
+
+    def test_delete_refused_while_busy(self):
+        from mn import server
+        client = TestClient(server.app)
+        mid = url_capture.submit("https://events.example.com/a")["meeting_id"]  # status 'capturing'
+        self.assertEqual(client.delete(f"/api/meetings/{mid}", headers=HOST).status_code, 409)
+        db.update_meeting(mid, status="processing")
+        self.assertEqual(client.delete(f"/api/meetings/{mid}", headers=HOST).status_code, 409)
+        self.assertNotEqual(db.get_meeting(mid)["status"], "deleted")
+
+
+    def test_zoom_links_are_recognized(self):
+        self.assertTrue(url_capture.is_zoom("https://snowflake.zoom.us/rec/share/abc.def"))
+        self.assertTrue(url_capture.is_zoom("https://zoom.us/rec/play/xyz?continueMode=true"))
+        self.assertFalse(url_capture.is_zoom("https://snowflake.zoom.us/j/123456"))
+        self.assertFalse(url_capture.is_zoom("https://notzoom.us.evil.com/rec/share/x"))
+
+    def test_zoom_url_uses_zoom_fetcher_and_recording_time(self):
+        calls = []
+
+        def fake_zoom(url, out, *, passcode=None, progress=None):
+            calls.append(passcode)
+            out.write_bytes(b"\0" * 20000)
+            return {"heading": "Workshop", "start": 1792505157.0}
+        with patch.object(url_capture, "fetch_zoom", fake_zoom):
+            s = url_capture.submit("https://snowflake.zoom.us/rec/share/abc", passcode="7%E1")
+            self.assertTrue(url_capture.run(s["job"]))
+        m = db.get_meeting(s["meeting_id"])
+        self.assertEqual(calls, ["7%E1"])
+        self.assertEqual((m["title"], m["rec_started_at"], m["start_ts"]), ("Workshop", 1792505157.0, 1792505157.0))
+
+    def test_network_drop_is_retried_then_succeeds(self):
+        tries, sleeps = [], []
+
+        def flaky(url, out, **kw):
+            tries.append(1)
+            if len(tries) < 3:
+                raise RuntimeError("Page.goto: net::ERR_INTERNET_DISCONNECTED at https://x")
+            out.write_bytes(b"\0" * 20000)
+            return "Talk"
+        s = url_capture.submit("https://events.example.com/a", target="Talk")
+        self.assertTrue(url_capture.run(s["job"], fetch=flaky, sleep=sleeps.append))
+        self.assertEqual((len(tries), sleeps), (3, [30, 90]))
+        self.assertEqual(db.get_meeting(s["meeting_id"])["status"], "processing")
+
+    def test_non_network_failure_is_not_retried(self):
+        tries = []
+
+        def bad(url, out, **kw):
+            tries.append(1)
+            raise url_capture.CaptureError("Couldn't find the session")
+        s = url_capture.submit("https://events.example.com/a", target="Talk")
+        self.assertFalse(url_capture.run(s["job"], fetch=bad, sleep=lambda s: None))
+        self.assertEqual(len(tries), 1)
+
+    def test_resubmitting_a_failed_capture_reuses_its_meeting(self):
+        s = url_capture.submit("https://events.example.com/a", target="Talk")
+        url_capture.run(s["job"], fetch=lambda *a, **k: (_ for _ in ()).throw(url_capture.CaptureError("nope")))
+        again = url_capture.submit("https://events.example.com/a", target="Talk", passcode="p")
+        self.assertEqual(again["meeting_id"], s["meeting_id"])
+        self.assertNotEqual(again["job"], s["job"])
+        m = db.get_meeting(s["meeting_id"])
+        self.assertEqual((m["status"], m["error"]), ("capturing", None))
+        self.assertEqual(url_capture._jobs[again["job"]]["_passcode"], "p")
+        self.assertEqual(len([x for x in db.list_meetings(100) if x["captured"]]), 1)
+
+    def test_in_flight_or_done_capture_is_returned_not_duplicated(self):
+        s = url_capture.submit("https://events.example.com/a", target="Talk")
+        same = url_capture.submit("https://events.example.com/a", target="Talk")
+        self.assertEqual((same["meeting_id"], same["existing"]), (s["meeting_id"], True))
+        db.update_meeting(s["meeting_id"], status="done")
+        self.assertEqual(url_capture.submit("https://events.example.com/a", target="Talk")["meeting_id"], s["meeting_id"])
+        other = url_capture.submit("https://events.example.com/a", target="Another talk")
+        forced = url_capture.submit("https://events.example.com/a", target="Talk", force=True)
+        self.assertEqual(len({s["meeting_id"], other["meeting_id"], forced["meeting_id"]}), 3)
+
+    def test_retry_with_audio_already_captured_only_reprocesses(self):
+        s = url_capture.submit("https://events.example.com/a", target="Talk")
+
+        def ok(url, out, **kw):
+            out.write_bytes(b"\0" * 20000)
+            return "Talk"
+        url_capture.run(s["job"], fetch=ok)
+        pipeline.jobs.get_nowait()
+        url_capture._queue.get_nowait()  # the first job (run directly above)
+        db.update_meeting(s["meeting_id"], status="error", error="Summary failed")
+        r = url_capture.retry(s["meeting_id"])
+        self.assertEqual((r["meeting_status"], url_capture._queue.qsize()), ("processing", 0))
+        self.assertEqual(pipeline.jobs.get_nowait(), ("process", s["meeting_id"]))
+
+    def test_api_retry(self):
+        from mn import server
+        c = TestClient(server.app, base_url="http://127.0.0.1:8765")
+        s = url_capture.submit("https://events.example.com/a", target="Talk")
+        db.update_meeting(s["meeting_id"], status="done")
+        self.assertEqual(c.post(f"/api/capture/{s['meeting_id']}/retry", json={}).status_code, 409)
+        db.update_meeting(s["meeting_id"], status="error", error="x")
+        r = c.post(f"/api/capture/{s['meeting_id']}/retry", json={"passcode": "p"})
+        self.assertEqual((r.status_code, r.json()["meeting_id"]), (200, s["meeting_id"]))
+        self.assertEqual(c.post("/api/capture/nope/retry", json={}).status_code, 404)
+
 
 class CliTest(unittest.TestCase):
     def test_capture_url_posts_to_service_and_waits(self):
@@ -226,7 +355,8 @@ class CliTest(unittest.TestCase):
         with patch.object(cli, "_api", fake_api), patch.object(cli.time, "sleep"), patch("builtins.print"):
             cli.main(["capture-url", "https://e.example.com/a", "--target", "Talk", "--passcode", "pw", "--wait"])
         self.assertEqual(calls[0], ("POST", "/api/capture-url", {"url": "https://e.example.com/a", "target": "Talk",
-                                                                  "passcode": "pw", "description": None, "title": None}))
+                                                                  "passcode": "pw", "description": None, "title": None,
+                                                             "force": False}))
         self.assertEqual([c[1] for c in calls[1:]], ["/api/capture/j1", "/api/capture/j1"])
 
     def test_capture_failure_exits_nonzero(self):
