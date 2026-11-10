@@ -258,7 +258,7 @@ def refresh_linked(reader_factory=None, now=None):
     if reader_factory is None:
         if not nova.connected('drive'):
             return 0
-        reader_factory = lambda: task_sources.Reader(seconds=90, pages=40)
+        reader_factory = lambda: task_sources.Reader(seconds=240, pages=250)
     with _connect() as con:
         candidates = linked_candidates(con)
         state = {r['identity']: r for r in con.execute('select * from linked_docs')}
