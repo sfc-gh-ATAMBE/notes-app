@@ -73,6 +73,10 @@ def migrate(con):
         if name not in job_columns:
             con.execute(f'alter table knowledge_jobs add column {name} {definition}')
     con.execute('create index if not exists knowledge_jobs_due on knowledge_jobs(state,due_at)')
+    claim_columns = {row['name'] for row in con.execute('pragma table_info(knowledge_claims)')}
+    if 'candidate' not in claim_columns:
+        # Name-resolution suggestions keep the proposed identity until the user reviews it.
+        con.execute('alter table knowledge_claims add column candidate text')
     columns = {row['name'] for row in con.execute('pragma table_info(note_pages)')}
     if 'workstream_manual' not in columns:
         con.execute('alter table note_pages add column workstream_manual integer not null default 0')
@@ -861,7 +865,7 @@ def review(table, key, revision, decision, fields=None):
             current = context(con, row['entity_id'])
         except KeyError:
             current = None
-        if decision == 'accepted' and (not current or current['fingerprint'] != row['fingerprint']):
+        if decision == 'accepted' and row.get('relation') != 'mentioned_as' and (not current or current['fingerprint'] != row['fingerprint']):
             raise ValueError('Evidence changed; review the current source before accepting')
         if 'person_id' in fields and not con.execute('select 1 from people where id=?', (fields['person_id'],)).fetchone():
             raise ValueError('Unknown person')
@@ -873,11 +877,69 @@ def review(table, key, revision, decision, fields=None):
             if current['manual']:
                 raise ValueError('Manual assignment is authoritative')
             assign(con, current, row['workstream_id'], True)
+        if table == 'knowledge_claims' and decision == 'accepted' and row.get('relation') == 'mentioned_as':
+            fields['person_id'] = accept_mention(con, row, fields.get('person_id'))
         if table == 'knowledge_claims':
             fields['manual'] = 1
         fields.update(decision=decision, revision=revision + 1)
         con.execute(f'update {table} set ' + ','.join(field + '=?' for field in fields) + ' where id=?', (*fields.values(), key))
         return dict(con.execute(f'select * from {table} where id=?', (key,)).fetchone())
+
+
+def suggest_mentions(con, mid, results, date):
+    """Record name-resolution matches as pending review items; never edits people."""
+    try:
+        current = context(con, 'meeting:' + mid)
+    except (KeyError, ValueError, TypeError):
+        current = None
+    fingerprint = current['fingerprint'] if current else ''
+    created = []
+    for result in results:
+        if result['status'] not in ('resolved', 'ambiguous') or not result['candidates']:
+            continue
+        top = result['candidates'][0]
+        if top.get('person_id') and normalize_name(result['mention']) in map(normalize_name, top.get('names', [])):
+            continue  # Already a known spelling for this person.
+        candidate = {key: top.get(key, '') for key in ('person_id', 'name', 'email', 'slack_id', 'title', 'source')}
+        candidate['spoken'] = result['mention']
+        description = workspace.checked_text(
+            f'Transcribed as "{result["mention"]}"; likely {top["name"]}' + (f' <{top["email"]}>' if top.get('email') else '')
+            + ('' if result['status'] == 'resolved' else ' (ambiguous)'), 500, True)
+        key = digest(['mentioned_as', mid, normalize_name(result['mention']), top.get('email') or top['name']])
+        con.execute('''insert into knowledge_claims(id,entity_id,person_id,description,workstream_id,relation,kind,confidence,
+            source_id,source_url,source_date,quote,fingerprint,candidate) values(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            on conflict(id) do update set fingerprint=excluded.fingerprint where decision='pending' and manual=0''',
+            (key, 'meeting:' + mid, top.get('person_id') or None, description, None, 'mentioned_as', 'inferred',
+             float(top.get('score', 0)), 'transcript:' + mid, '', date, (result.get('context') or '')[:500],
+             fingerprint, json.dumps(candidate)))
+        created.append(key)
+    return created
+
+
+def normalize_name(value):
+    return ' '.join(re.findall(r'[a-z]+', (value or '').lower()))
+
+
+def accept_mention(con, row, override=None):
+    """On user approval: link the spoken spelling as an alias of the chosen person."""
+    candidate = json.loads(row['candidate'] or '{}')
+    key = override or row['person_id'] or candidate.get('person_id')
+    if not key and candidate.get('email'):
+        found = con.execute("select person_id from person_identifiers where kind='email' and value=?", (candidate['email'].lower(),)).fetchone()
+        key = found['person_id'] if found else None
+    if not key:
+        identifiers = [('email', '', candidate['email'])] if candidate.get('email') else []
+        key = person(con, candidate.get('name') or candidate.get('spoken'), 'user_review:' + row['id'], identifiers, verified=False)
+        con.execute('update people set manual=1 where id=?', (key,))
+    current = con.execute('select * from people where id=?', (key,)).fetchone()
+    if not current:
+        raise ValueError('Unknown person')
+    aliases = json.loads(current['aliases'])
+    spoken = candidate.get('spoken')
+    if spoken and spoken != current['name'] and spoken not in aliases:
+        aliases.append(spoken)
+        con.execute('update people set aliases=?,revision=revision+1 where id=?', (json.dumps(aliases), key))
+    return key
 
 
 def snapshot():

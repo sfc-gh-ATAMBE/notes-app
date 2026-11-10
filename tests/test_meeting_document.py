@@ -251,6 +251,23 @@ class SynthesisTest(DocumentTest):
         for name in ('document.md', 'notes.md', 'summary.md'):
             self.assertIn('Budget decision', (config.meeting_dir(self.mid) / name).read_text())
 
+    def test_wrong_final_section_is_retried_once_then_applied(self):
+        from mn import snow
+        self.ready()
+        replies = iter([json.dumps({'markdown': '## Panel themes\nFuture plans were discussed.'}),
+                        json.dumps({'markdown': '## Panel themes\nFuture plans were discussed.\n## Next steps\nNo next steps were stated.'})])
+        prompts = []
+
+        def model(prompt, **kwargs):
+            prompts.append(prompt)
+            return next(replies)
+        with patch.object(snow, 'complete_existing', side_effect=model):
+            summarize.summarize(self.mid)
+        prompts = [prompt for prompt in prompts if 'EVIDENCE JSON' in prompt]  # name extraction is separate
+        self.assertEqual(len(prompts), 2)
+        self.assertIn('REMINDER', prompts[1])
+        self.assertIn('No next steps were stated.', documents.markdown(documents.candidates(self.mid)[0]['body']))
+
     def test_invalid_model_no_apply_and_bounded_missing_blocks_retained(self):
         from mn import snow
         self.ready()

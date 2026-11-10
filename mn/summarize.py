@@ -112,6 +112,15 @@ def summarize(mid, source=None, cfg=None, progress=None, *, automatic=True):
     except documents.workspace.Conflict:
         pass
     db.save_summary(mid, source, md, cfg["llm_model"], expected_revision=snapshot['summary_revision'])
+    if snapshot.get('name_resolution'):
+        from . import knowledge
+        from datetime import datetime, timezone
+        try:
+            with db.connect() as con:
+                knowledge.suggest_mentions(con, mid, snapshot['name_resolution'],
+                    datetime.fromtimestamp(m['start_ts'] or time.time(), timezone.utc).date().isoformat())
+        except Exception:
+            pass  # Suggestions are advisory; the summary is already saved.
     # Document synthesis never mutates existing tasks, completions or transcript rows. TODOs are only
     # offered as reviewable suggestions; accepted and dismissed items are preserved by suggest_todos.
     try:
@@ -123,7 +132,6 @@ def summarize(mid, source=None, cfg=None, progress=None, *, automatic=True):
         items = my_action_items(md, m["title"])
     db.suggest_todos(mid, items)
     return md
-
 
 
 DOCUMENT_PROMPT = '''Synthesize a single editable meeting document from the supplied original handwritten
@@ -195,17 +203,36 @@ def synthesize_document(mid, snapshot, meeting, cfg):
     evidence['coverage'] = {'segments_total': len(snapshot['segments']), 'segments_represented': used_segments,
                             'bounded': True, 'condensed': bool(condensed)}
     snapshot['condensed_sections'] = condensed
-    raw = snow.complete_existing(DOCUMENT_PROMPT + json.dumps(evidence), max_tokens=8192, timeout=60, slot_wait=SLOT_WAIT)
-    with db.connect() as con:
-        documents.retain_source(con, mid, 'generated_response', {'generation': snapshot['document']['generation'],
-                                'source_hash': snapshot['source_hash'], 'response': raw})
-    result = knowledge.decode_response(raw)
-    if not isinstance(result, dict) or set(result) != {'markdown'}:
-        raise ValueError('Invalid meeting document response')
-    text = workspace_text(result['markdown'])
-    sections = list(re.finditer(r'^##\s+([^\n]+)', text, re.M))
-    if not sections or not re.fullmatch(r'(?:Next steps|Action items)(?:\s*/\s*(?:Next steps|Action items))?', sections[-1][1], re.I):
+    prompt = DOCUMENT_PROMPT + json.dumps(evidence)
+    for attempt in range(2):
+        raw = snow.complete_existing(prompt, max_tokens=8192, timeout=60, slot_wait=SLOT_WAIT)
+        with db.connect() as con:
+            documents.retain_source(con, mid, 'generated_response', {'generation': snapshot['document']['generation'],
+                                    'source_hash': snapshot['source_hash'], 'response': raw})
+        result = knowledge.decode_response(raw)
+        if not isinstance(result, dict) or set(result) != {'markdown'}:
+            raise ValueError('Invalid meeting document response')
+        text = workspace_text(result['markdown'])
+        sections = list(re.finditer(r'^##\s+([^\n]+)', text, re.M))
+        if sections and re.fullmatch(r'(?:Next steps|Action items)(?:\s*/\s*(?:Next steps|Action items))?', sections[-1][1], re.I):
+            break
+        # Talks and panels often have no actions and the model ends on a topic section. Ask once
+        # more, explicitly; the document is never applied without the required final section.
+        prompt = (DOCUMENT_PROMPT + json.dumps(evidence) + '\n\nREMINDER: the final section must be a '
+                  '"## Next steps" (or "## Action items") heading. If no next steps or action items were '
+                  'stated, write exactly "No next steps were stated." under it. Do not invent actions.')
+    else:
         raise ValueError('Meeting document must end with Next steps or Action items')
+    if cfg.get('resolve_names', True):
+        # Transcribed names are unreliable; overwrite single strong matches in generated
+        # prose only. Handwritten originals are protected and failures leave text unchanged.
+        from . import name_resolution
+        protected = [richdoc.to_markdown({'type': 'doc', 'content': [item['block']]}, plain=True) for item in originals]
+        text, snapshot['name_resolution'], notes = name_resolution.run(
+            meeting, text, transcript or evidence['transcript'], protected)
+        if notes:
+            with db.connect() as con:
+                documents.retain_source(con, mid, 'name_resolution_notes', {'generation': snapshot['document']['generation'], **notes})
     body = documents.annotate(richdoc.from_markdown(text), {'kind': 'generated', 'authoredAt': time.time(),
                  'sourceRefs': ['transcript:' + mid + ':' + snapshot['source']]})
     plain = richdoc.to_markdown(body, plain=True)
