@@ -503,7 +503,12 @@ def todos():
 
 def _export_todos():
     lines = ["# TODO", ""]
+    from . import workspace
+    with db.connect() as con:
+        hidden = workspace.archived_ids(con)
     for t in db.list_todos("active"):
+        if t.get("workstream_id") in hidden:
+            continue
         lines.append(f"- [{'x' if t['done'] else ' '}] {t['title']}"
                      + (" (in progress)" if t.get("in_progress") and not t["done"] else "")
                      + (f" (due {t['due_date']})" if t.get("due_date") else "")

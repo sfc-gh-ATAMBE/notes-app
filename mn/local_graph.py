@@ -153,7 +153,9 @@ def relationships(con, *, focus='', direction='both', query='', node_type='',
             continue
         if audience == 'agent' and ((pending and not include_pending) or (outdated and not include_outdated)):
             continue
-        if not include_archived and (original.get('archived') or nodes[source]['archived'] or nodes[target]['archived']):
+        # Items in archived workstreams are hidden from direct listings but stay one hop from a focus.
+        hidden = lambda node: node['archived'] and not (focus and node.get('workstream_archived'))
+        if not include_archived and (original.get('archived') or hidden(nodes[source]) or hidden(nodes[target])):
             continue
         neighbor = target if focused(source) else source
         if node_type and (nodes[neighbor]['kind'] != node_type if focus else

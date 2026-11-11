@@ -561,7 +561,12 @@ def todo_snapshot():
                 "select t.*,m.title as meeting_title,w.name as workstream_name from todos t "
                 "left join meetings m on m.id=t.meeting_id left join workstreams w on w.id=t.workstream_id "
                 "where t.status=? order by t.position,t.created_at", (status,))]
-        return {"items": rows("active"), "suggested": rows("suggested"), "version": _todo_version(con)}
+        from . import workspace
+        hidden = workspace.archived_ids(con)
+        mark = lambda items: [{**item, "workstream_archived": item.get("workstream_id") in hidden} for item in items]
+        return {"items": mark(rows("active")), "suggested": [item for item in mark(rows("suggested"))
+                                                              if not item["workstream_archived"]],
+                "version": _todo_version(con)}
 
 
 def set_todo_status(tid, status):

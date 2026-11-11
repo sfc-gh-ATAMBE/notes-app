@@ -1340,7 +1340,7 @@ async function search(q) {
   view.innerHTML = `<h2>Results for “${esc(q)}”</h2><div class="muted" style="margin-bottom:8px">${esc(status)}</div>` + (rows.map((r) => {
     const kind = SEARCH_KINDS[r.kind] ?? '';
     const where = kind === 'transcript' && r.anchor ? `transcript @ ${fmtTs(+r.anchor)}` : kind;
-    const meta = [SEARCH_LABELS[r.scope] || r.scope, r.ts ? fmtDate(r.ts) : '', where].filter(Boolean).join(' · ');
+    const meta = [SEARCH_LABELS[r.scope] || r.scope, r.ts ? fmtDate(r.ts) : '', where, r.archived ? 'archived workstream' : ''].filter(Boolean).join(' · ');
     const safeUrl = r.external ? (/^https:\/\//.test(r.url) ? r.url : '#') : r.url;
     return `<a href="${esc(safeUrl)}"${r.external ? ' target="_blank" rel="noopener noreferrer"' : ''} style="color:inherit;text-decoration:none"><div class="card">
       <div class="row"><strong>${esc(r.title || 'Untitled')}</strong><span class="muted">${esc(meta)}</span></div>

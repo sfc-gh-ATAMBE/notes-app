@@ -68,8 +68,11 @@ def resolve(con, ref):
         row = con.execute(f'select * from {table} where id=?', (key,)).fetchone()
         if row:
             values = dict(row)
+            from . import workspace
+            archived = bool(values.get('archived', False)) or (kind == 'workstream' and key in workspace.archived_ids(con))
             result.update(title=values['name'], availability='metadata_only',
-                          revision=values['revision'], archived=bool(values.get('archived', False)),
+                          revision=values['revision'], archived=archived,
+                          workstream_archived=archived and kind == 'workstream',
                           content_hash=fingerprint(values), coverage='current local entity metadata',
                           navigation_url='#/w/' + key if kind == 'workstream' else None)
         return result
@@ -77,12 +80,18 @@ def resolve(con, ref):
         row = con.execute('select p.*,w.archived from note_pages p left join workstreams w on w.id=p.workstream_id where p.id=?', (key,)).fetchone()
         if row:
             payload = json.loads(row['body_json'])
-            result.update(navigation_url='#/p/' + key, archived=bool(row['archived']), deliverable=bool(row['deliverable']))
+            from . import workspace
+            hidden = bool(row['archived']) or row['workstream_id'] in workspace.archived_ids(con)
+            result.update(navigation_url='#/p/' + key, deliverable=bool(row['deliverable']),
+                          archived=hidden, workstream_archived=hidden)
     elif kind == 'todo':
         row = con.execute('select * from todos where id=?', (key,)).fetchone()
         if row:
             payload = {field: row[field] for field in ('title', 'body', 'meeting_id', 'source_message_key', 'evidence_json')}
-            result.update(navigation_url='#/tasks', archived=bool(row['done'] or row['status'] == 'dismissed'))
+            from . import workspace
+            hidden = row['workstream_id'] in workspace.archived_ids(con)
+            result.update(navigation_url='#/tasks', archived=bool(row['done'] or row['status'] == 'dismissed' or hidden),
+                          workstream_archived=hidden)
     elif kind == 'slack':
         rows = con.execute("select * from todos where source='slack' and source_message_key=? order by id", (':'.join(parts[1:]),)).fetchall()
         if rows:
@@ -104,7 +113,9 @@ def resolve(con, ref):
         meeting = con.execute('select m.*,w.archived from meetings m left join workstreams w on w.id=m.workstream_id where m.id=?', (key,)).fetchone()
         if not meeting:
             return result
-        result.update(title=meeting['title'], archived=bool(meeting['archived']))
+        from . import workspace
+        hidden = bool(meeting['archived']) or meeting['workstream_id'] in workspace.archived_ids(con)
+        result.update(title=meeting['title'], archived=hidden, workstream_archived=hidden)
         url = '#/m/' + key
         if kind == 'meeting':
             row, payload = meeting, dict(meeting)

@@ -77,6 +77,13 @@ def descendants(con, stream_id):
         ) select id from branch""", (stream_id,))]
 
 
+def archived_ids(con):
+    """Archived workstreams plus every descendant; archiving a parent hides its branch."""
+    return {row[0] for row in con.execute("""with recursive branch(id) as (
+        select id from workstreams where archived=1 union
+        select w.id from workstreams w join branch b on w.parent_id=b.id) select id from branch""")}
+
+
 def decode(row):
     if row is None:
         raise KeyError("Document not found")
@@ -88,7 +95,9 @@ def decode(row):
 
 def stream_list():
     with db.connect() as con:
-        return [dict(row) for row in con.execute("select * from workstreams order by created_at,id")]
+        hidden = archived_ids(con)
+        return [{**dict(row), "archived_effective": row["id"] in hidden}
+                for row in con.execute("select * from workstreams order by created_at,id")]
 
 
 def create_stream(name, parent_id=None):

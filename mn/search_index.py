@@ -32,6 +32,7 @@ LINKED_RETRY = 3600
 SEM_FLOOR, SEM_SPAN = 0.30, 0.25   # arctic-l cosine: unrelated ~0.32, related ~0.4+
 SEM_ONLY_MIN = 0.40                # a unit with no keyword hit needs at least this cosine
 SEM_ONLY_BAND = 0.06               # ...and must be close to the best semantic match
+ARCHIVED_FACTOR = 0.15             # items in archived workstreams stay findable but rank much lower
 WEIGHTS = {'title_phrase': 3.0, 'title_terms': 1.0, 'bm25': 1.5, 'coverage': 1.0,
            'frequency': 0.5, 'semantic': 2.0}
 
@@ -461,6 +462,16 @@ def query(q, limit=30, embed=None):
         sem_chunks = {r['id']: r for r in con.execute(
             f"select id, kind, anchor, text from si_chunks where id in ({','.join('?' * len(sem))})",
             [cid for _, cid in sem.values()])} if sem else {}
+        from . import workspace
+        hidden = workspace.archived_ids(con)
+        archived = set()
+        if hidden:
+            for table, prefix in (('meetings', 'meeting:'), ('note_pages', 'page:')):
+                ids = [u[len(prefix):] for u in candidates if u.startswith(prefix)]
+                if ids:
+                    archived |= {prefix + r[0] for r in con.execute(
+                        f"select id, workstream_id from {table} where id in ({','.join('?' * len(ids))})", ids)
+                        if r[1] in hidden}
     results = []
     for uid in candidates:
         m = meta.get(uid)
@@ -482,7 +493,7 @@ def query(q, limit=30, embed=None):
         cos, sem_cid = sem.get(uid, (None, None))
         if cos is not None:
             signals['semantic'] = max(0.0, min(1.0, (cos - SEM_FLOOR) / SEM_SPAN))
-        score = sum(WEIGHTS[k] * v for k, v in signals.items())
+        score = sum(WEIGHTS[k] * v for k, v in signals.items()) * (ARCHIVED_FACTOR if uid in archived else 1.0)
         if u['chunks']:
             best = max(u['chunks'], key=lambda c: (sum(_count(c['text'].lower(), t) for t in terms), -c['score']))
         else:
@@ -496,6 +507,7 @@ def query(q, limit=30, embed=None):
             'external': m['scope'] == 'linked', 'ts': m['ts'], 'kind': best['kind'] if best else m['scope'],
             'anchor': best['anchor'] if best else '', 'snippet': _snippet(snippet_text, terms) if snippet_text else '',
             'score': round(score, 3),
+            'archived': uid in archived,
             'reasons': [k for k, v in signals.items() if v >= 0.5 or (k == 'semantic' and v > 0.2)],
         })
     results.sort(key=lambda r: (-r['score'], -(r['ts'] or 0)))

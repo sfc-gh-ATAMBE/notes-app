@@ -13,7 +13,13 @@ function streamOptions(selected, inherit = false) {
   return (inherit ? `<option value="" ${selected == null ? 'selected' : ''}>Inherit meeting workstream</option>` : '')
     + workspaceUI.streams.map(stream => `<option value="${esc(stream.id)}" ${stream.id === selected ? 'selected' : ''}>${esc(stream.name)}${stream.archived ? ' (archived)' : ''}</option>`).join('');
 }
-function taskInScope(task) { return !workspaceUI.scope || workspaceUI.scope.has(task.workstream_id || 'other'); }
+function streamArchived(id) { return !!workspaceUI.streams.find(stream => stream.id === id)?.archived_effective; }
+// TODOs in archived workstreams are hidden everywhere except that workstream's own (archived) page.
+function taskInScope(task) {
+  if (!workspaceUI.scope) return !task.workstream_archived;
+  if (!workspaceUI.scope.has(task.workstream_id || 'other')) return false;
+  return !task.workstream_archived || streamArchived(workspaceUI.key);
+}
 async function loadStreams() { workspaceUI.streams = await api('/api/workstreams'); renderNotesNavigation(); }
 function renderNotesNavigation() {
   const container = document.getElementById('notesNavigation');
@@ -86,10 +92,19 @@ function bindEditor(element, options) {
   workspaceUI.editors.push(result); return result;
 }
 function workspaceTree(selected) {
-  const branch = parent => workspaceUI.streams.filter(stream => stream.parent_id === parent).map(stream =>
-    `<li><a href="#/w/${esc(stream.id)}" ${stream.id === selected ? 'aria-current="page"' : ''}>${esc(stream.name)}${stream.archived ? ' (archived)' : ''}</a>
-    <ul>${branch(stream.id)}</ul></li>`).join('');
-  return `<aside class="workstream-tree card"><h2>Workstreams</h2><ul>${branch(null)}</ul><button id="createStream">+ Workstream</button></aside>`;
+  const link = stream => `<a href="#/w/${esc(stream.id)}" ${stream.id === selected ? 'aria-current="page"' : ''}>${esc(stream.name)}</a>`;
+  const branch = (parent, archived) => workspaceUI.streams.filter(stream => stream.parent_id === parent && !!stream.archived_effective === archived).map(stream =>
+    `<li>${link(stream)}<ul>${branch(stream.id, archived)}</ul></li>`).join('');
+  // Archived workstreams (and their children) move to a collapsed section with Restore.
+  const roots = workspaceUI.streams.filter(stream => stream.archived);
+  const archivedList = roots.map(stream => `<li>${link(stream)} <button class="restore-stream" data-id="${esc(stream.id)}">Restore</button><ul>${branch(stream.id, true)}</ul></li>`).join('');
+  return `<aside class="workstream-tree card"><h2>Workstreams</h2><ul>${branch(null, false)}</ul><button id="createStream">+ Workstream</button>`
+    + (roots.length ? `<details class="archived-streams" ${streamArchived(selected) ? 'open' : ''}><summary>Archived (${roots.length})</summary><ul>${archivedList}</ul></details>` : '')
+    + `</aside>`;
+}
+async function restoreStream(id) {
+  const latest = (await api(`/api/workstreams/${encodeURIComponent(id)}`)).workstream;
+  await api(`/api/workstreams/${encodeURIComponent(id)}`, { method: 'PUT', body: { base_revision: latest.revision, fields: { archived: false } } });
 }
 async function createStream(parent = null) {
   const name = prompt('Workstream name'); if (!name?.trim()) return;
@@ -99,7 +114,7 @@ async function createStream(parent = null) {
 async function workspaceHome(key = null, archive = false) {
   const epoch = ++workspaceUI.epoch;
   disposeEditors(); await loadStreams(); if (epoch !== workspaceUI.epoch) return;
-  key ||= workspaceUI.streams.find(stream => !stream.archived)?.id || 'other';
+  key ||= workspaceUI.streams.find(stream => !stream.archived_effective)?.id || 'other';
   const data = await api(`/api/workstreams/${encodeURIComponent(key)}`); if (epoch !== workspaceUI.epoch) return;
   document.querySelectorAll('#tabs a').forEach(anchor => anchor.classList.toggle('active', anchor.dataset.tab === 'todos'));
   const stream = data.workstream;
@@ -198,6 +213,8 @@ async function workspaceHome(key = null, archive = false) {
     await workspaceHome(key);
   };
   $('#createStream').onclick = () => createStream().catch(alertErr);
+  view.querySelectorAll('.restore-stream').forEach(button => button.onclick = () =>
+    restoreStream(button.dataset.id).then(() => workspaceHome(key)).catch(alertErr));
   $('#childStream').onclick = () => createStream(key).catch(alertErr);
   if ($('#renameStream')) $('#renameStream').onclick = () => { const name = prompt('New name', stream.name); if (name) mutate({ name }).catch(alertErr); };
   if ($('#archiveStream')) $('#archiveStream').onclick = () => mutate({ archived: !stream.archived }).catch(alertErr);
