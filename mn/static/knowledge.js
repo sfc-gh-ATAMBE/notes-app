@@ -25,6 +25,9 @@ async function knowledgeGraph() {
     <div class="actions"><button id="addResource">Add resource</button><button id="addClient">Add client</button><button id="addConcept">Add concept</button><button id="linkNodes">Link nodes</button><button id="graphSignin">Sign in to Snowflake</button></div>
     <p id="graphHealth" class="muted" role="status"></p><details><summary>Analysis queue</summary><div id="graphQueue"></div></details>
     <div id="graphForm"></div>
+    <div class="graph-focus-picker"><label>Focus on <input id="graphFocusSearch" list="graphFocusOptions" placeholder="Type a workstream, person, customer, resource…"></label><datalist id="graphFocusOptions"></datalist></div>
+    <div id="graphView"></div>
+    <details class="graph-inventory" id="graphAdvanced"><summary>Lists, filters and review</summary>
     <div class="graph-filters"><label>Node type <select id="graphType"><option value="">All types</option></select></label><label>Relationship <select id="graphRelation"><option value="">All relationships</option></select></label><label>Provenance <select id="graphProvenance"><option value="">All provenance</option></select></label><label><input id="graphArchived" type="checkbox"> Include archived nodes</label></div>
     <div class="graph-filters"><label>Search <input id="graphSearch" type="search" placeholder="Person, action or evidence"></label>
     <label>Person <select id="graphPerson"><option value="">All people</option></select></label>
@@ -35,7 +38,7 @@ async function knowledgeGraph() {
     <h2>Category suggestions</h2><div id="graphAssignments"></div>
     <details><summary>People and identity evidence</summary><div id="graphPeople"></div></details>
     <details><summary>Invited participants and requesters (not owners)</summary><div id="graphParticipants"></div></details>
-    <div id="graphCorrection"></div></section>`;
+    <div id="graphCorrection"></div></details></section>`;
   const pending = data.jobs.filter(job => job.state !== 'ready');
   const waiting = pending.some(job => job.state === 'waiting_signin');
   document.getElementById('graphHealth').textContent = waiting || !data.signed_in
@@ -60,11 +63,33 @@ async function knowledgeGraph() {
   for (const id of ['graphSearch', 'graphPerson', 'graphStream', 'graphDecision']) document.getElementById(id).oninput = () => {
     knowledgeUI.page = 0;
     const value = document.getElementById(id).value;
-    if (value && ['graphPerson', 'graphStream'].includes(id)) exploreConnection((id === 'graphPerson' ? 'person:' : 'workstream:') + value);
+    if (value && ['graphPerson', 'graphStream'].includes(id)) {
+      const ref = (id === 'graphPerson' ? 'person:' : 'workstream:') + value;
+      knowledgeUI.view?.focus(ref); exploreConnection(ref);
+    }
     else renderKnowledge();
   };
   renderKnowledge();
+  mountGraphView(data);
   if (data.nodes) pollGraphHealth(epoch);
+}
+function graphDefaultFocus(data) {
+  const live = (data.nodes || []).filter(node => !node.archived);
+  return (live.find(node => node.kind === 'workstream' && node.ref !== 'workstream:other') || live.find(node => node.kind === 'workstream') || live[0])?.ref;
+}
+function mountGraphView(data, focus = null) {
+  const host = document.getElementById('graphView');
+  if (!host || !window.MNGraphView || !data.nodes) return;
+  knowledgeUI.view = window.MNGraphView.mount(host, data, focus || knowledgeUI.focus || graphDefaultFocus(data),
+    { open: graphNodeUrl, onFocus: ref => { knowledgeUI.focus = ref; } });
+  const options = document.getElementById('graphFocusOptions'), input = document.getElementById('graphFocusSearch');
+  const byLabel = new Map();
+  for (const node of data.nodes.filter(node => !node.archived && !['transcript', 'summary'].includes(node.kind))) {
+    const label = `${node.title} (${graphWords(node.kind)})`;
+    if (byLabel.has(label)) continue;
+    byLabel.set(label, node.ref); const option = document.createElement('option'); option.value = label; options.append(option);
+  }
+  input.onchange = () => { const ref = byLabel.get(input.value); if (ref) { knowledgeUI.view.focus(ref); input.value = ''; } };
 }
 function renderKnowledge() {
   const data = knowledgeUI.data; if (!data || !document.getElementById('graphClaims')) return;
@@ -600,6 +625,8 @@ function pollGraphHealthLater(epoch) {
 async function workstreamResources(key, host, epoch) {
   const data = await api('/api/knowledge'); if (!host.isConnected || epoch !== workspaceUI.epoch) return;
   const nodes = new Map(data.nodes.map(node => [node.ref, node])), ref = 'workstream:' + key;
+  const graphHost = document.getElementById('workstreamGraph');
+  if (graphHost && window.MNGraphView) window.MNGraphView.mount(graphHost, data, ref, { open: graphNodeUrl });
   const rows = data.edges.filter(edge => !edge.archived && edge.decision !== 'rejected' && [edge.source_ref, edge.target_ref].includes(ref) && (nodes.get(edge.source_ref)?.kind === 'resource' || nodes.get(edge.target_ref)?.kind === 'resource') && !nodes.get(edge.source_ref)?.archived && !nodes.get(edge.target_ref)?.archived);
   host.replaceChildren(); const formHost = graphElement('div');
   host.append(graphButton('Add resource', () => { knowledgeUI.data = data; graphRecordForm('resource', null, { target_ref: ref }, formHost); }), graphButton('Link existing resource', () => { knowledgeUI.data = data; graphEdgeForm({ target_ref: ref, relation: 'supports' }, null, formHost); }));

@@ -138,6 +138,7 @@ async function workspaceHome(key = null, archive = false) {
     <div id="overviewSave" class="compact-save"></div><div class="row"><span id="overviewState" class="muted" role="status"></span><button id="updateStatus">Refresh status</button><button id="updateOverview">Refresh summary</button></div><div id="overviewSources" class="muted"></div></section>
     <section class="card" id="deliverablesCard" hidden><h2>Deliverables</h2><div id="workspaceDeliverables"></div></section>
     <div id="workspaceTodos"></div>
+    <section class="card"><h2>Connections</h2><p class="muted">Hover to highlight; click a node to centre it, or a bubble to see everything in it.</p><div id="workstreamGraph"></div></section>
     <section class="card"><h2>Linked resources</h2><div id="linkedResources" role="region" aria-label="Linked resources"></div></section>
     <section class="card"><div class="row"><h2>Notes</h2><div class="actions"><button id="newPage">+ Note</button><button id="newDocument">+ Document</button><button id="newMeeting">+ Meeting</button></div></div><div id="workspaceNotes"></div></section>
     </section></div>`;

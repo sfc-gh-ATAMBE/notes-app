@@ -554,3 +554,29 @@ button.linkish:not(:disabled) { background:none; color:var(--accent); }
 .publish-receipts { margin:0; padding-left:20px; font-size:13px; overflow-wrap:anywhere; }
 .publish-receipt a { font-weight:600; }
 a.rec { text-decoration:none; } a.rec:hover { text-decoration:underline; }
+
+/* Focus-centred knowledge graph */
+.graph-focus-picker { margin:12px 0; } .graph-focus-picker input { width:min(460px, 100%); padding:6px; }
+.graph-view { border:1px solid var(--line); border-radius:var(--radius-md); background:var(--surface); }
+.graph-view-bar { display:flex; gap:12px; align-items:center; padding:8px 12px; border-bottom:1px solid var(--line); flex-wrap:wrap; }
+.graph-view-crumb { flex:1; color:var(--muted); font-size:13px; min-width:0; overflow-wrap:anywhere; }
+.graph-view-svg { display:block; width:100%; height:auto; max-height:78vh; }
+.gv-edge { stroke:var(--line); stroke-width:1.5; transition:stroke .12s, stroke-width .12s; }
+.gv-edge-bubble { stroke-width:3; }
+.gv-edge.gv-hover { stroke:var(--accent); stroke-width:3; }
+.gv-node { cursor:pointer; }
+.gv-node:focus-visible circle { stroke:var(--accent); stroke-width:4; }
+.gv-node circle { fill:var(--surface-muted); stroke:var(--control-line); stroke-width:1.5; transition:transform .12s, stroke-width .12s; }
+.gv-node text { text-anchor:middle; font-size:13px; fill:var(--fg); pointer-events:none; }
+.gv-node.gv-hover circle { stroke:var(--accent); stroke-width:4; transform:scale(1.12); }
+.gv-node.gv-hover text { font-weight:600; }
+.gv-bubble .gv-count { font-size:22px; font-weight:700; }
+.gv-bubble .gv-bubble-label { font-size:13px; font-weight:600; }
+.gv-focus { cursor:default; } .gv-focus circle { fill:var(--accent); stroke:var(--accent-pressed); stroke-width:3; }
+.gv-focus text { fill:#fff; } .gv-focus .gv-focus-label { font-weight:700; font-size:14px; } .gv-focus .gv-focus-kind { font-size:11px; }
+.gv-cat-resources circle { fill:#e3f1e6; stroke:#3f8f55; } .gv-cat-people circle { fill:#fdeedd; stroke:#c27a2c; }
+.gv-cat-meetings circle { fill:#e8eff9; stroke:#2357b8; } .gv-cat-todos circle { fill:#f3e8f8; stroke:#8a4fb0; }
+.gv-cat-workstreams circle { fill:#e6f4f6; stroke:#2d8a99; } .gv-cat-clients circle { fill:#fbe7e9; stroke:#b8434f; }
+.gv-focus.gv-node circle { fill:var(--accent); stroke:var(--accent-pressed); }
+.gv-archived { opacity:.55; }
+.gv-empty { text-anchor:middle; fill:var(--muted); font-size:14px; }
