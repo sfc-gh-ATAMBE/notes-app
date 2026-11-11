@@ -633,3 +633,26 @@ a.rec { text-decoration:none; } a.rec:hover { text-decoration:underline; }
 .page-select { flex:none; }
 .bulk-bar { position:sticky; top:84px; z-index:3; display:flex; align-items:center; gap:12px; flex-wrap:wrap; border-color:var(--accent); }
 .bulk-bar label { display:flex; gap:6px; align-items:center; }
+
+/* Google Slides deck panel */
+.deck { border:1px solid var(--line); border-radius:var(--radius-md); padding:12px; margin:12px 0; background:var(--surface); }
+.deck-head { display:flex; align-items:center; gap:6px; }
+.deck-head strong { flex:1; min-width:0; overflow-wrap:anywhere; }
+.deck-status.err { color:var(--red); }
+.deck-slides { list-style:none; padding:0; margin:8px 0 0; display:grid; gap:12px; }
+.deck-slide { display:grid; grid-template-columns:minmax(160px, 240px) 1fr; gap:12px; padding:10px; border:1px solid var(--line); border-radius:var(--radius-md); }
+.deck-thumb { aspect-ratio:16 / 9; background:#F2F8FC; border:1px solid var(--line); border-radius:6px; display:flex; align-items:center; justify-content:center; overflow:hidden; }
+.deck-thumb img { width:100%; height:100%; object-fit:cover; }
+.deck-fields { display:flex; flex-direction:column; gap:6px; min-width:0; }
+.deck-title { font-weight:600; padding:6px; }
+.deck-body { padding:6px; resize:vertical; }
+.deck-other { margin:0; font-size:12px; }
+@media (max-width: 640px) { .deck-slide { grid-template-columns:1fr; } }
+
+/* Approximate Snowflake palette for in-app slides (matches the Google Slides template). */
+.slide-frame { border-top:10px solid #29B5E8; }
+.slide-frame h1, .slide-frame h2, .slide-frame h3 { color:#11567F; }
+.slide-frame { color:#1E1E1E; }
+.slide-frame li::marker { color:#29B5E8; }
+.slide-title-page { background:#29B5E8; color:#fff; border-top-color:#11567F; }
+.slide-title-page h1, .slide-title-page h2, .slide-title-page h3 { color:#fff; }

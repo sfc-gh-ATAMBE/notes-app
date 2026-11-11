@@ -235,6 +235,8 @@ def linked_candidates(con):
     found = {}
     for r in con.execute('select title, url from local_resources where archived=0 and private_access_required=0'):
         found.setdefault(r['url'], r['title'])
+    for r in con.execute("select title, slides_url from note_pages where slides_url is not null"):
+        found.setdefault(r['slides_url'], r['title'])
     for table in ('note_pages', 'meeting_documents'):
         for r in con.execute(f'select body_json from {table}'):
             for url in DRIVE_URL.findall(r['body_json'] or ''):

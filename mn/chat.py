@@ -143,6 +143,8 @@ def migrate(con):
     assets.migrate(con)
     from . import publish  # Additive Step 7 explicit Google Docs publish journal.
     publish.migrate(con)
+    from . import gslides  # Google Slides deck links and write journal.
+    gslides.migrate(con)
 
 
 def conversation(con, key):
@@ -341,6 +343,8 @@ def recover(con):
     chat_authoring.recover(con)
     from . import publish  # Dispatched creates become unknown; never replayed.
     publish.recover(con)
+    from . import gslides  # Dispatched deck writes become unknown; never replayed.
+    gslides.recover(con)
 
 
 def source(con, source_id):

@@ -312,7 +312,7 @@ async function notePage(key) {
     <div class="actions"><label><input id="pageDeliverable" type="checkbox"> Deliverable</label><label title="Shown as landscape slides; each heading starts a new slide"><input id="pagePresentation" type="checkbox"> Presentation</label><button id="pagePresent" class="primary" hidden>Present</button><label><input id="pagePinned" type="checkbox"> Pinned</label></div></div>
     <p id="pageUpdated" class="muted"></p>
     <label>Title <input id="pageTitle" class="text"></label><label>Pin order <input id="pinOrder" type="number" min="0" max="100000"></label>
-    <label>Workstream <select id="pageAssignment">${streamOptions(document.workstream_id)}</select></label><div id="pageEditor"></div>
+    <label>Workstream <select id="pageAssignment">${streamOptions(document.workstream_id)}</select></label><section id="pageDeck" class="deck" aria-label="Google Slides deck" hidden></section><div id="pageEditor"></div>
     <section id="documentEndnotes" class="document-endnotes" data-ref="page:${esc(key)}" aria-label="Endnotes and sources consulted" hidden></section>
     <button id="pageExport">Download Markdown</button><button id="pagePublish">Publish to Google Docs</button><div id="pagePublishPanel" class="publish-panel" hidden></div><div id="pageReferences"></div></section>`;
   referencePanel($('#pageReferences'), 'page:' + key);
@@ -355,6 +355,16 @@ async function notePage(key) {
     session.edit(event.target.checked ? { presentation: true, deliverable: true } : { presentation: false });
     $('#pagePresent').hidden = !event.target.checked; if (event.target.checked) $('#pageDeliverable').checked = true;
   };
+  // Presentations: the Google Slides deck is the master copy once linked; the outline seeds it.
+  let deckPanel = null;
+  const showDeck = on => {
+    $('#pageDeck').hidden = !on;
+    if (on && !deckPanel && window.MNDeck) deckPanel = window.MNDeck.mount($('#pageDeck'), key, api, esc, linked => {
+      $('#pageEditor').hidden = linked; $('#pagePresent').hidden = linked || !$('#pagePresentation').checked;
+    });
+  };
+  showDeck(!!document.presentation);
+  $('#pagePresentation').addEventListener('change', event => showDeck(event.target.checked));
   $('#pagePresent').onclick = () => window.MNSlides.open(session.document.body, session.document.title || 'Presentation', MNEditor.render);
   $('#pagePinned').onchange = event => session.edit({ pinned: event.target.checked });
   $('#pinOrder').onchange = event => { if (event.target.validity.valid) session.edit({ pin_order: Number(event.target.value) }); };

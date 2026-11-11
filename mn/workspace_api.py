@@ -799,3 +799,5 @@ from . import assets_api  # noqa: E402  Step 6 image assets share this router's 
 router.include_router(assets_api.router)
 from . import publish_api  # noqa: E402  Step 7 explicit Google Docs publish shares these guards.
 router.include_router(publish_api.router)
+from . import gslides_api  # noqa: E402  Google Slides decks for presentation pages.
+router.include_router(gslides_api.router)

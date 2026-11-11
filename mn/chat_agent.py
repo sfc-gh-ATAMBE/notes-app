@@ -48,12 +48,24 @@ context.workspace (workstreams, recent meetings, open TODOs, documents), say whe
 overview is not enough, and suggest opening the relevant meeting or page.'''
 
 
+DECK_POLICY = '''This presentation's master copy is a Google Slides deck; context.deck is its live
+content read just now (slide ids, title, body lines). Changes made in Google Slides are
+already reflected there. When the user asks for changes, return
+{"action":"slides","summary":"...","operations":[OP]} with OP one of
+{"op":"set_text","slide":"<id>","title":"..."|omit,"body":["line", ...]|omit}
+{"op":"add_slide","after":"<id>"|null,"title":"...","body":["line", ...]}
+{"op":"delete_slide","slide":"<id>"}
+One idea per slide, at most 5 short bullet lines. Only use slide ids from context.deck.'''
+
 SLIDES_POLICY = '''This page is a presentation: every SECTION is one landscape slide and its heading
 is the slide title. Open with a title slide, then one idea per slide: a heading plus at most
 5 short bullets (or one short paragraph). Never put a heading inside a slide's blocks.'''
 
 
 def policy(assembled):
+    if assembled.get('deck'):
+        return POLICY + '\n' + DECK_POLICY + ('' if assembled.get('deck_writes') else
+                                              '\nThis turn is a question: do not return a slides action.')
     if not assembled.get('source_id'):
         return POLICY + '\n' + NO_PAGE_POLICY
     editing = assembled.get('editing', {}).get('allowed')
@@ -148,6 +160,11 @@ def validate_output(raw):
     elif action == 'draft_section' and set(value) == {'action', 'index', 'final', 'section'}:
         if type(value['index']) is not int or value['index'] < 0 or type(value['final']) is not bool or not isinstance(value['section'], dict):
             raise ValueError('Invalid draft section')
+    elif action == 'slides' and set(value) <= {'action', 'summary', 'operations'} and 'operations' in value:
+        chat.text(value.get('summary', ''), 500, empty=True)
+        if not isinstance(value['operations'], list) or not 1 <= len(value['operations']) <= 40 \
+                or not all(isinstance(op, dict) for op in value['operations']):
+            raise ValueError('Invalid slide operations')
     elif action == 'edit' and set(value) <= {'action', 'summary', 'operations'} and 'operations' in value:
         chat.text(value.get('summary', ''), 500, empty=True)
         if not isinstance(value['operations'], list):
@@ -225,7 +242,7 @@ def compact(turn_id, budget, model, deadline):
             'disclosure': 'Incomplete deterministic excerpts; originals remain available' if mode == 'fallback' else 'Semantic checkpoint; originals remain available'})
 
 
-def context(con, turn_id, budget):
+def context(con, turn_id, budget, deck=None):
     current = chat.turn(con, turn_id)
     user = con.execute("select * from chat_messages where turn_id=? and role='user'", (turn_id,)).fetchone()
     rows = con.execute('select sequence,role,text,target_json from chat_messages where conversation_id=? and sequence<=? order by sequence desc limit ?',
@@ -260,7 +277,13 @@ def context(con, turn_id, budget):
                               'providers': False}}
     if editing['allowed']:
         result['editing'] = editing  # Q&A turns carry no write affordance at all.
-    if not current['source_id']:
+    if deck is not None:
+        result['deck'] = deck if 'error' in deck else {
+            'url': deck['url'], 'title': deck['title'],
+            'slides': [{'id': s['id'], 'number': s['index'] + 1, 'title': s['title'], 'body': s['body'],
+                        'other_text': s['other_text']} for s in deck['slides']]}
+        result['deck_writes'] = 'error' not in deck and bool(chat_apply.edit_intent(user['text']) or chat_apply.draft_intent(user['text']))
+    elif not current['source_id']:
         result['workspace'] = workspace_overview(con)
     ref = current['target'].get('ref', '') if isinstance(current['target'], dict) else ''
     if ref.startswith('page:'):
@@ -350,6 +373,36 @@ def infer(model, prompt, budget, deadline, *, output_tokens=None):
                  timeout=min(math.ceil(remaining), budget.seconds), slot_wait=min(1, remaining))
 
 
+def live_deck(turn_id):
+    """Fresh read of the linked Google Slides deck for a presentation page target."""
+    with db.connect() as con:
+        target = chat.turn(con, turn_id)['target'] or {}
+        ref = target.get('ref', '') if isinstance(target, dict) else ''
+        row = con.execute('select id, slides_id from note_pages where id=? and presentation=1',
+                          (ref.split(':', 1)[1],)).fetchone() if ref.startswith('page:') else None
+    if not row or not row['slides_id']:
+        return None, None
+    from . import gslides
+    try:
+        return gslides.read(row['slides_id']), row['id']
+    except Exception as exc:  # noqa: BLE001 - surfaced to the model as an availability note only
+        return {'error': 'Google Slides deck unavailable (' + type(exc).__name__ + '); answer without it'}, row['id']
+
+
+def apply_slides(output, assembled, deck, page_id, turn_id):
+    from . import gslides
+    if not deck or 'error' in deck or not assembled.get('deck_writes'):
+        return 'I did not change the deck: this turn was a question, or the deck is unavailable.'
+    try:
+        requests = gslides.operations(deck, output['operations'])
+        gslides.apply_requests(page_id, deck['presentation_id'], requests, deck['fingerprint'], kind='chat')
+    except (ValueError, PermissionError) as exc:
+        chat.transaction(chat.event, turn_id, 'edit_refused', {'reason': str(exc)[:300]})
+        return 'Not applied: ' + str(exc) + '. Nothing was written to Google Slides.'
+    chat.transaction(chat.event, turn_id, 'slides_applied', {'operations': len(output['operations'])})
+    return (output.get('summary') or 'Updated the deck.') + ' Applied to Google Slides (undo via File → Version history there).'
+
+
 def run(turn_id, *, model=None, budget=None):
     model = model or snow.complete_existing
     budget = budget or Budget.configured()
@@ -361,9 +414,10 @@ def run(turn_id, *, model=None, budget=None):
         con.execute('update chat_turns set started_at=? where id=?', (time.time(), turn_id))
     try:
         compact(turn_id, budget, model, deadline)
+        deck, deck_page = live_deck(turn_id)
         with db.connect() as con:
             con.execute('begin')
-            assembled = context(con, turn_id, budget)
+            assembled = context(con, turn_id, budget, deck)
         if assembled.get('omissions'):
             chat.transaction(chat.event, turn_id, 'context_limited', {'omissions': assembled['omissions'], 'originals_available': True})
         tools, used, offsets = [], 0, set()
@@ -382,7 +436,10 @@ def run(turn_id, *, model=None, budget=None):
             output = validate_output(infer(model, prompt, budget, deadline))
             if time.monotonic() >= deadline:
                 raise TimeoutError('Inference deadline exceeded')
-            if output['action'] == 'draft_section':
+            if output['action'] == 'slides':
+                steps += 1
+                output = {'action': 'answer', 'text': apply_slides(output, assembled, deck, deck_page, turn_id)}
+            elif output['action'] == 'draft_section':
                 # Bounded section-wise drafting: sections arrive in order and are
                 # assembled/validated as one body only when final; nothing is
                 # written before then, and an interrupted run applies nothing.
