@@ -229,7 +229,8 @@ def synthesize_document(mid, snapshot, meeting, cfg):
         from . import name_resolution
         protected = [richdoc.to_markdown({'type': 'doc', 'content': [item['block']]}, plain=True) for item in originals]
         text, snapshot['name_resolution'], notes = name_resolution.run(
-            meeting, text, transcript or evidence['transcript'], protected)
+            meeting, text, transcript or evidence['transcript'], protected,
+            owner_names=cfg.get('my_names') or [])
         if notes:
             with db.connect() as con:
                 documents.retain_source(con, mid, 'name_resolution_notes', {'generation': snapshot['document']['generation'], **notes})

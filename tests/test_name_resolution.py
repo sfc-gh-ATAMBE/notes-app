@@ -121,6 +121,15 @@ class NameResolutionTest(unittest.TestCase):
         self.assertIn('Ask Nolan Vebber about SPCS', out)
         self.assertIn('Nolan Webber (likely nolan.webber@) agreed.', out)
 
+    def test_owner_fragments_and_partials_of_resolved_people_not_flagged(self):
+        lookup, _ = self.slack()
+        md = '## A\nNolan Vebber joined; Nolan agreed. Arjun and Oh spoke.\n## Next steps\n- x'
+        out, results, _ = nr.run({'attendees': ''}, md, [], owner_names=['Arjun', 'Arjun Tambe'], slack=lookup,
+                                 complete=mentions(('Nolan Vebber', 'architect'), ('Nolan', ''), ('Arjun', ''), ('Oh', '')))
+        self.assertEqual([r['mention'] for r in results], ['Nolan Vebber'])
+        self.assertNotIn('## People mentioned', out)
+        self.assertIn('Nolan agreed', out)
+
     def test_suggestions_are_pending_idempotent_and_accept_adds_alias(self):
         mid = db.create_meeting('Latency review', start_ts=time.time())
         lookup, _ = self.slack()

@@ -220,15 +220,22 @@ def score(mention, candidate):
     return round(min(best, 1.0), 3)
 
 
-def resolve(mentions, local, slack):
+def resolve(mentions, local, slack, owner_names=()):
     results = []
     seen = set()
+    owners = {normalize(name) for name in owner_names if name}
+    owner_tokens = {token for name in owners for token in name.split()}
     for mention in mentions[:MAX_MENTIONS]:
         spoken = mention['mention'].strip()
         key = normalize(spoken)
         if not key or key in seen:
             continue
         seen.add(key)
+        tokens = key.split()
+        if key in owners or (len(tokens) == 1 and tokens[0] in owner_tokens):
+            continue  # The note owner is not someone to resolve.
+        if len(tokens) == 1 and len(tokens[0]) < 3:
+            continue  # Fragments like "Oh" are transcription debris, not names.
         pool = list(local)
         if len(key.split()) >= 1:
             for found in slack.search(key):
@@ -253,7 +260,23 @@ def resolve(mentions, local, slack):
         status = 'resolved' if decisive and (multi_token or top[1]['attendee']) else 'ambiguous'
         results.append({**mention, 'mention': spoken, 'status': status,
                         'candidates': [{**c, 'score': s} for s, c in ranked]})
-    return results
+    return collapse_partials(results)
+
+
+def collapse_partials(results):
+    """A bare first or last name that matches a person resolved elsewhere in the same
+    meeting refers to that person; it needs neither review nor rewriting."""
+    resolved = [r['candidates'][0] for r in results if r['status'] == 'resolved']
+    out = []
+    for result in results:
+        tokens = normalize(result['mention']).split()
+        if result['status'] != 'resolved' and len(tokens) == 1:
+            match = next((c for c in resolved if tokens[0] in normalize(c['name']).split()
+                          or any(tokens[0] in normalize(n).split() for n in c['names'])), None)
+            if match:
+                continue
+        out.append(result)
+    return out
 
 
 def label(candidate):
@@ -323,7 +346,7 @@ def extract_mentions(transcript, complete=None):
     return mentions
 
 
-def run(meeting, markdown, transcript, protected=(), *, complete=None, slack=None, con=None):
+def run(meeting, markdown, transcript, protected=(), *, complete=None, slack=None, con=None, owner_names=()):
     """Return (markdown, results, notes). Any failure leaves the markdown unchanged."""
     notes = {}
     try:
@@ -337,7 +360,7 @@ def run(meeting, markdown, transcript, protected=(), *, complete=None, slack=Non
         else:
             local = graph_candidates(con, meeting)
         slack = slack or SlackLookup()
-        results = resolve(mentions, local, slack)
+        results = resolve(mentions, local, slack, owner_names)
         if slack.error:
             notes['slack'] = slack.error
         out = substitute(markdown, results, protected)
