@@ -278,6 +278,8 @@ const input = (element, value, type = 'input') => { element.value = value; eleme
   win.prompt = () => 'Renamed'; doc.querySelector('#renameStream').click(); await flush();
   assert.equal(streams[0].name, 'Renamed');
   assert.match(doc.querySelector('#notesParents').textContent, /Renamed/);
+  win.confirm = () => false; doc.querySelector('#archiveStream').click(); await flush(); assert.equal(streams[0].archived, false);
+  win.confirm = () => true;
   doc.querySelector('#archiveStream').click(); await flush(); assert.equal(streams[0].archived, true);
   assert.doesNotMatch(doc.querySelector('#notesParents').textContent, /Renamed/);
   doc.querySelector('#archiveStream').click(); await flush(); assert.equal(streams[0].archived, false);

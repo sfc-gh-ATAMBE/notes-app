@@ -217,7 +217,10 @@ async function workspaceHome(key = null, archive = false) {
     restoreStream(button.dataset.id).then(() => workspaceHome(key)).catch(alertErr));
   $('#childStream').onclick = () => createStream(key).catch(alertErr);
   if ($('#renameStream')) $('#renameStream').onclick = () => { const name = prompt('New name', stream.name); if (name) mutate({ name }).catch(alertErr); };
-  if ($('#archiveStream')) $('#archiveStream').onclick = () => mutate({ archived: !stream.archived }).catch(alertErr);
+  if ($('#archiveStream')) $('#archiveStream').onclick = () => {
+    if (!stream.archived && !confirm(`Archive “${stream.name}”${data.descendant_ids.length > 1 ? ' and its child workstreams' : ''}? Its TODOs will be hidden and it moves to the Archived section. You can restore it any time.`)) return;
+    mutate({ archived: !stream.archived }).catch(alertErr);
+  };
   if ($('#streamParent')) $('#streamParent').onchange = event => mutate({ parent_id: event.target.value || null }).catch(alertErr);
   $('#newPage').onclick = async () => {
     try { const page = await api('/api/note-pages', { method: 'POST', body: { workstream_id: key, title: 'Untitled note', body: MNEditor.empty() } }); location.hash = `#/p/${page.id}`; }
