@@ -42,8 +42,39 @@ SPAN={"text":"..."} for framing text only. Every empirical claim MUST be its own
 checked verbatim against the pinned source. Indices refer to editing.blocks (-1 = start).'''
 
 
+# Chat opened outside a page (e.g. Home): no pinned source, answer from the workspace overview.
+NO_PAGE_POLICY = '''No page is open for this turn, so read_active is unavailable. Answer from
+context.workspace (workstreams, recent meetings, open TODOs, documents), say when the
+overview is not enough, and suggest opening the relevant meeting or page.'''
+
+
 def policy(assembled):
+    if not assembled.get('source_id'):
+        return POLICY + '\n' + NO_PAGE_POLICY
     return POLICY + ('\n' + EDIT_POLICY if assembled.get('editing', {}).get('allowed') else '')
+
+
+def workspace_overview(con, limit=15):
+    """Bounded metadata only (titles, dates, statuses); no note or transcript bodies."""
+    from . import workspace
+    hidden = workspace.archived_ids(con)
+    streams = [{'id': r['id'], 'name': r['name'], 'status': r['status'], 'parent_id': r['parent_id']}
+               for r in con.execute('select * from workstreams order by name') if r['id'] not in hidden]
+    meetings = [{'ref': 'meeting:' + r['id'], 'title': r['title'], 'workstream_id': r['workstream_id'],
+                 'date': time.strftime('%Y-%m-%d', time.localtime(r['ts'])) if r['ts'] else None}
+                for r in con.execute("""select id, title, workstream_id, coalesce(rec_started_at, start_ts) ts
+                    from meetings where status in ('done','recording','processing') order by ts desc limit ?""", (limit,))
+                if r['workstream_id'] not in hidden]
+    todos = [{'title': r['title'], 'workstream_id': r['workstream_id'], 'due_date': r['due_date']}
+             for r in con.execute("""select title, workstream_id, due_date from todos
+                 where status='active' and done=0 order by position limit ?""", (limit * 2,))
+             if r['workstream_id'] not in hidden]
+    pages = [{'ref': 'page:' + r['id'], 'title': r['title'], 'document': bool(r['deliverable']),
+              'workstream_id': r['workstream_id']}
+             for r in con.execute('select id, title, deliverable, workstream_id from note_pages order by updated_at desc limit ?', (limit,))
+             if r['workstream_id'] not in hidden]
+    return {'workstreams': streams, 'recent_meetings': meetings, 'open_todos': todos, 'recent_pages': pages,
+            'coverage': 'Titles and statuses only; open a meeting or page for its content'}
 
 
 @dataclass(frozen=True)
@@ -222,6 +253,8 @@ def context(con, turn_id, budget):
                               'providers': False}}
     if editing['allowed']:
         result['editing'] = editing  # Q&A turns carry no write affordance at all.
+    if not current['source_id']:
+        result['workspace'] = workspace_overview(con)
     # Drop entire optional context records, never silently slice user messages.
     omitted = []
     while True:
@@ -233,6 +266,11 @@ def context(con, turn_id, budget):
             break
         if result['relevant_older']:
             omitted.append(result['relevant_older'].pop()['sequence'])
+        elif any(result.get('workspace', {}).get(key) for key in ('open_todos', 'recent_meetings', 'recent_pages')):
+            for key in ('open_todos', 'recent_meetings', 'recent_pages'):
+                if result['workspace'][key]:
+                    result['workspace'][key] = result['workspace'][key][:len(result['workspace'][key]) // 2]
+            result['workspace']['truncated'] = True
         elif len(result['recent']) > 1:
             omitted.append(result['recent'].pop(0)['sequence'])
         elif result['checkpoint'] is not None:
@@ -355,7 +393,9 @@ def run(turn_id, *, model=None, budget=None):
                     if output['action'] == 'read_active':
                         source_id = current['source_id']
                         if not source_id:
-                            raise ValueError('Source unavailable')
+                            # No page open: tell the model instead of failing the turn.
+                            tools.append({'source_id': None, 'error': 'No page is open; answer from context.workspace'})
+                            continue
                         serialized = chat.encode(chat.source(con, source_id))
                     else:
                         source_id = output['source_id']

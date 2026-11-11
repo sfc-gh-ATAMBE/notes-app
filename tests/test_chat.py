@@ -56,6 +56,20 @@ class ChatTest(unittest.TestCase):
     def answer(prompt, **kwargs):
         return json.dumps({'action': 'answer', 'text': 'Saved answer'})
 
+    def test_home_chat_without_page_answers_from_workspace_overview(self):
+        turn = self.submit(message='What am I working on?')
+        prompts = []
+        def model(prompt, **kwargs):
+            prompts.append(prompt)
+            # A model that first tries to read the (absent) page must not fail the turn.
+            if len(prompts) == 1:
+                return json.dumps({'action': 'read_active', 'offset': 0})
+            return json.dumps({'action': 'answer', 'text': 'From your workstreams'})
+        agent.run(turn['id'], model=model)
+        self.assertEqual(self.status(turn['id'])['state'], 'completed')
+        self.assertIn('"workspace"', prompts[0])
+        self.assertIn('No page is open', prompts[1])
+
     def test_step2_target_endpoint_canonical_after_save_without_body(self):
         endpoint = '/api/chat/target?ref=page:' + self.page['id']
         before = self.client.get(endpoint)
