@@ -136,11 +136,13 @@ async function workspaceHome(key = null, archive = false) {
     <div class="overview-fields"><label class="overview-status">Current status<textarea id="overviewStatus" rows="1" maxlength="400"></textarea></label>
     <label>Summary<textarea id="overviewSummary" rows="3"></textarea></label></div>
     <div id="overviewSave" class="compact-save"></div><div class="row"><span id="overviewState" class="muted" role="status"></span><button id="updateStatus">Refresh status</button><button id="updateOverview">Refresh summary</button></div><div id="overviewSources" class="muted"></div></section>
+    <div id="pageBulk" class="bulk-bar card" role="region" aria-label="Selected notes and documents" hidden><span id="pageBulkCount"></span>
+      <label>Move to <select id="pageBulkStream">${streamOptions(null)}</select></label><button id="pageBulkMove" class="primary">Move</button><button id="pageBulkClear" class="linkish">Clear selection</button></div>
     <section class="card" id="deliverablesCard" hidden><h2>Deliverables</h2><div id="workspaceDeliverables"></div></section>
     <div id="workspaceTodos"></div>
     <section class="card"><h2>Connections</h2><p class="muted">Hover to highlight; click a node to centre it, or a bubble to see everything in it.</p><div id="workstreamGraph"></div></section>
     <section class="card"><h2>Linked resources</h2><div id="linkedResources" role="region" aria-label="Linked resources"></div></section>
-    <section class="card"><div class="row"><h2>Notes</h2><div class="actions"><button id="newPage">+ Note</button><button id="newDocument">+ Document</button><button id="newMeeting">+ Meeting</button></div></div><div id="workspaceNotes"></div></section>
+    <section class="card"><div class="row"><h2>Notes</h2><div class="actions"><button id="newPage">+ Note</button><button id="newDocument">+ Document</button><button id="newPresentation">+ Presentation</button><button id="newMeeting">+ Meeting</button></div></div><div id="workspaceNotes"></div></section>
     </section></div>`;
   workstreamResources(key, $('#linkedResources'), epoch).catch(() => { if ($('#linkedResources')) $('#linkedResources').textContent = 'Resources unavailable. Reload to retry.'; });
   const statusBox = $('#overviewSave');
@@ -227,15 +229,15 @@ async function workspaceHome(key = null, archive = false) {
     try { const page = await api('/api/note-pages', { method: 'POST', body: { workstream_id: key, title: 'Untitled note', body: MNEditor.empty() } }); location.hash = `#/p/${page.id}`; }
     catch (error) { alertErr(error); }
   };
-  $('#newDocument').onclick = async () => {
-    const goal = prompt('What is this document trying to communicate?');
+  const createDocument = async presentation => {
+    const goal = prompt(presentation ? 'What should this presentation get across?' : 'What is this document trying to communicate?');
     if (goal === null || !goal.trim()) return;
-    const button = $('#newDocument'); button.disabled = true;
+    const button = $(presentation ? '#newPresentation' : '#newDocument'); button.disabled = true;
     try {
       // Finish pending editor saves first so a failed save never leaves a stray empty Document.
       if (!await MNEditor.finishAll()) throw new Error('Save or resolve your note draft before creating a Document.');
       const title = goal.trim().replace(/\s+/g, ' ').slice(0, 80);
-      const page = await api('/api/note-pages', { method: 'POST', body: { workstream_id: key, title, body: MNEditor.empty(), deliverable: true } });
+      const page = await api('/api/note-pages', { method: 'POST', body: { workstream_id: key, title, body: MNEditor.empty(), deliverable: true, presentation } });
       let started = null;
       try { started = await api('/api/chat/authoring/start', { method: 'POST', body: { ref: 'page:' + page.id, request_id: crypto.randomUUID(), goal: goal.trim().slice(0, 2000) } }); }
       catch (error) { alertErr(new Error('Document created, but the authoring agent did not start: ' + error.message + ' Start it from the chat panel.')); }
@@ -243,13 +245,15 @@ async function workspaceHome(key = null, archive = false) {
       if (started) window.MNChat?.open();
     } catch (error) { alertErr(error); } finally { button.disabled = false; }
   };
+  $('#newDocument').onclick = () => createDocument(false);
+  $('#newPresentation').onclick = () => createDocument(true);
   $('#newMeeting').onclick = async () => {
     const title = prompt('Meeting title (optional)'); if (title === null) return;
     const button = $('#newMeeting'); button.disabled = true;
     try { const result = await api('/api/meetings', { method: 'POST', body: { title, workstream_id: key, start_recording: true, join: false } }); await openNotes(result.id); }
     catch (error) { alertErr(error); } finally { button.disabled = false; }
   };
-  const pageRow = page => `<div class="workspace-entry"><a href="#/p/${esc(page.id)}">${esc(page.title)}</a><span class="muted">${page.deliverable ? 'Document' : 'Note'} · ${esc(page.workstream_name)} · ${esc(lastUpdatedLabel(page.updated_at))}</span></div>`;
+  const pageRow = page => `<div class="workspace-entry selectable"><input type="checkbox" class="page-select" data-id="${esc(page.id)}" aria-label="Select ${esc(page.title)}"><a href="#/p/${esc(page.id)}">${esc(page.title)}</a><span class="muted">${page.presentation ? 'Presentation' : page.deliverable ? 'Document' : 'Note'} · ${esc(page.workstream_name)} · ${esc(lastUpdatedLabel(page.updated_at))}</span></div>`;
   const deliverables = data.pages.filter(page => page.deliverable);
   $('#deliverablesCard').hidden = !deliverables.length;
   $('#workspaceDeliverables').innerHTML = deliverables.map(pageRow).join('');
@@ -258,7 +262,44 @@ async function workspaceHome(key = null, archive = false) {
       html: `<div class="workspace-entry${meeting.unread ? ' unread' : ''}"><a href="#/m/${esc(meeting.id)}">${meeting.unread ? '<span class="unread-dot" aria-label="Unread"></span>' : ''}${esc(meeting.title)}</a><span class="muted">Meeting · ${esc(meeting.workstream_name)} · ${esc(meeting.status)} · ${esc(lastUpdatedLabel(meeting.notes_updated_at ?? meeting.rec_started_at ?? meeting.start_ts ?? meeting.created_at))}</span></div>` }))].sort((a, b) => b.time - a.time);
   const pinned = data.pages.filter(page => page.pinned && !page.deliverable).map(pageRow).join('');
   $('#workspaceNotes').innerHTML = (pinned ? `<div class="pinned-notes"><h3>Pinned</h3>${pinned}</div>` : '') + (entries.map(entry => entry.html).join('') || (!pinned ? '<p class="muted">No notes yet.</p>' : ''));
+  bindPageBulk(data, key);
   $('#workspaceTodos').append(todo.el); await todoLoad(); todoRenderItems(); todoRenderSuggested();
+}
+// Multi-select Notes/Documents and move them to another workstream (one revisioned PUT each).
+function bindPageBulk(data, key) {
+  const bar = $('#pageBulk'); if (!bar) return;
+  const boxes = () => [...view.querySelectorAll('.page-select')];
+  const selected = () => [...new Set(boxes().filter(box => box.checked).map(box => box.dataset.id))];
+  const refresh = () => {
+    const ids = selected(); bar.hidden = !ids.length;
+    $('#pageBulkCount').textContent = `${ids.length} selected`;
+    for (const box of boxes()) box.checked = ids.includes(box.dataset.id);
+  };
+  bar.parentElement.addEventListener('change', event => {
+    if (!event.target.classList?.contains('page-select')) return;
+    for (const box of boxes()) if (box.dataset.id === event.target.dataset.id) box.checked = event.target.checked;
+    refresh();
+  });
+  $('#pageBulkStream').value = key;
+  $('#pageBulkClear').onclick = () => { for (const box of boxes()) box.checked = false; refresh(); };
+  $('#pageBulkMove').onclick = async () => {
+    const target = $('#pageBulkStream').value, ids = selected();
+    const button = $('#pageBulkMove'); button.disabled = true;
+    const failed = [];
+    for (const id of ids) {
+      const endpoint = `/api/note-pages/${encodeURIComponent(id)}`;
+      try {
+        if (!await MNEditor.finishAll()) throw new Error('Unsaved edits');
+        const latest = await api(endpoint);
+        if (latest.workstream_id !== target)
+          await api(endpoint, { method: 'PUT', body: { base_revision: latest.revision, fields: { workstream_id: target } } });
+      } catch (error) { failed.push((data.pages.find(page => page.id === id)?.title || id) + ': ' + error.message); }
+    }
+    button.disabled = false;
+    if (failed.length) alertErr(new Error(`Moved ${ids.length - failed.length} of ${ids.length}. Not moved: ${failed.join('; ')}`));
+    await workspaceHome(key);
+  };
+  refresh();
 }
 
 async function notePage(key) {
@@ -268,7 +309,7 @@ async function notePage(key) {
   workspaceUI.scope = null;
   view.dataset.tab = 'note-page';
   view.innerHTML = `<section class="card"><div class="row"><a id="noteBack" href="#/w/${esc(document.workstream_id)}">Workstream</a>
-    <div class="actions"><label><input id="pageDeliverable" type="checkbox"> Deliverable</label><label><input id="pagePinned" type="checkbox"> Pinned</label></div></div>
+    <div class="actions"><label><input id="pageDeliverable" type="checkbox"> Deliverable</label><label title="Shown as landscape slides; each heading starts a new slide"><input id="pagePresentation" type="checkbox"> Presentation</label><button id="pagePresent" class="primary" hidden>Present</button><label><input id="pagePinned" type="checkbox"> Pinned</label></div></div>
     <p id="pageUpdated" class="muted"></p>
     <label>Title <input id="pageTitle" class="text"></label><label>Pin order <input id="pinOrder" type="number" min="0" max="100000"></label>
     <label>Workstream <select id="pageAssignment">${streamOptions(document.workstream_id)}</select></label><div id="pageEditor"></div>
@@ -277,7 +318,7 @@ async function notePage(key) {
   referencePanel($('#pageReferences'), 'page:' + key);
   const updatedLabel = $('#pageUpdated');
   const controller = bindEditor($('#pageEditor'), { key: `page:${key}`, document,
-    save: (value, revision) => api(endpoint, { method: 'PUT', body: { base_revision: revision, fields: { title: value.title, body: value.body, workstream_id: value.workstream_id, pinned: !!value.pinned, deliverable: !!value.deliverable, pin_order: value.pin_order } } }),
+    save: (value, revision) => api(endpoint, { method: 'PUT', body: { base_revision: revision, fields: { title: value.title, body: value.body, workstream_id: value.workstream_id, pinned: !!value.pinned, deliverable: !!value.deliverable, presentation: !!value.presentation, pin_order: value.pin_order } } }),
     onFinish: value => api(endpoint + '/finish', { method: 'POST', body: { base_revision: value.revision } }),
     onReload: value => applyMetadata(value),
     changed: session => {
@@ -293,9 +334,12 @@ async function notePage(key) {
   workspaceUI.chatEditor = { ref: 'page:' + key, controller };
   // Drafts retained before this flag existed must not clear an existing classification.
   session.document.deliverable ??= document.deliverable;
+  session.document.presentation ??= document.presentation;
   const applyMetadata = value => {
     $('#pageAssignment').value = value.workstream_id;
     $('#pageDeliverable').checked = !!value.deliverable;
+    $('#pagePresentation').checked = !!value.presentation;
+    $('#pagePresent').hidden = !value.presentation;
     $('#pageTitle').value = value.title; $('#pagePinned').checked = !!value.pinned; $('#pinOrder').value = value.pin_order;
   };
   applyMetadata(session.document);
@@ -307,6 +351,11 @@ async function notePage(key) {
   $('#pageAssignment').onchange = event => session.edit({ workstream_id: event.target.value });
   $('#pageTitle').oninput = event => session.edit({ title: event.target.value });
   $('#pageDeliverable').onchange = event => session.edit({ deliverable: event.target.checked });
+  $('#pagePresentation').onchange = event => {
+    session.edit(event.target.checked ? { presentation: true, deliverable: true } : { presentation: false });
+    $('#pagePresent').hidden = !event.target.checked; if (event.target.checked) $('#pageDeliverable').checked = true;
+  };
+  $('#pagePresent').onclick = () => window.MNSlides.open(session.document.body, session.document.title || 'Presentation', MNEditor.render);
   $('#pagePinned').onchange = event => session.edit({ pinned: event.target.checked });
   $('#pinOrder').onchange = event => { if (event.target.validity.valid) session.edit({ pin_order: Number(event.target.value) }); };
   $('#noteBack').onclick = async event => {

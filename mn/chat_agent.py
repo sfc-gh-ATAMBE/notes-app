@@ -48,10 +48,17 @@ context.workspace (workstreams, recent meetings, open TODOs, documents), say whe
 overview is not enough, and suggest opening the relevant meeting or page.'''
 
 
+SLIDES_POLICY = '''This page is a presentation: every SECTION is one landscape slide and its heading
+is the slide title. Open with a title slide, then one idea per slide: a heading plus at most
+5 short bullets (or one short paragraph). Never put a heading inside a slide's blocks.'''
+
+
 def policy(assembled):
     if not assembled.get('source_id'):
         return POLICY + '\n' + NO_PAGE_POLICY
-    return POLICY + ('\n' + EDIT_POLICY if assembled.get('editing', {}).get('allowed') else '')
+    editing = assembled.get('editing', {}).get('allowed')
+    return (POLICY + ('\n' + EDIT_POLICY if editing else '')
+            + ('\n' + SLIDES_POLICY if editing and assembled.get('format') == 'presentation' else ''))
 
 
 def workspace_overview(con, limit=15):
@@ -255,6 +262,11 @@ def context(con, turn_id, budget):
         result['editing'] = editing  # Q&A turns carry no write affordance at all.
     if not current['source_id']:
         result['workspace'] = workspace_overview(con)
+    ref = current['target'].get('ref', '') if isinstance(current['target'], dict) else ''
+    if ref.startswith('page:'):
+        row = con.execute('select presentation from note_pages where id=?', (ref.split(':', 1)[1],)).fetchone()
+        if row and row['presentation']:
+            result['format'] = 'presentation'
     # Drop entire optional context records, never silently slice user messages.
     omitted = []
     while True:

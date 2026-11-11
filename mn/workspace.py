@@ -38,7 +38,9 @@ def migrate(con):
         pin_order integer not null default 0, revision integer not null default 0,
         created_at real not null, updated_at real not null)""")
     for table, columns in {
-        "note_pages": {"deliverable": "integer not null default 0"},
+        "note_pages": {"deliverable": "integer not null default 0",
+                       # A presentation is a Document shown as landscape slides (one per heading).
+                       "presentation": "integer not null default 0"},
         "meetings": {"workstream_id": "text", "workstream_manual": "integer not null default 0", "revision": "integer not null default 0"},
         "todos": {"workstream_id": "text", "workstream_manual": "integer not null default 0"},
         "notes": {"workstream_id": "text", "body_json": "text", "body_version": "integer not null default 1",
@@ -160,11 +162,12 @@ def read_page(key):
         return decode(con.execute("select * from note_pages where id=?", (key,)).fetchone())
 
 
-def create_page(title, stream_id, body, deliverable=False):
+def create_page(title, stream_id, body, deliverable=False, presentation=False):
     title = checked_text(title, 500, True)
     # A Document is a deliverable Note page; classification is set atomically at creation.
-    if not isinstance(deliverable, bool):
+    if not isinstance(deliverable, bool) or not isinstance(presentation, bool):
         raise ValueError('Deliverable must be a boolean')
+    deliverable = deliverable or presentation
     richdoc.validate(body)
     key, now = uuid.uuid4().hex, time.time()
     with db.connect() as con:
@@ -172,22 +175,22 @@ def create_page(title, stream_id, body, deliverable=False):
         require_stream(con, stream_id)
         from . import context_refs
         context_refs.validate_links(con, body)
-        con.execute("insert into note_pages(id,title,body_json,workstream_id,deliverable,created_at,updated_at) values(?,?,?,?,?,?,?)",
-                    (key, title, json.dumps(body), stream_id, int(deliverable), now, now))
+        con.execute("insert into note_pages(id,title,body_json,workstream_id,deliverable,presentation,created_at,updated_at) values(?,?,?,?,?,?,?,?)",
+                    (key, title, json.dumps(body), stream_id, int(deliverable), int(presentation), now, now))
         con.execute('update note_pages set workstream_manual=? where id=?', (int(stream_id != 'other'), key))
         context_refs.replace_index(con, 'page:' + key, body)
         return decode(con.execute("select * from note_pages where id=?", (key,)).fetchone())
 
 
 def update_page(key, revision, fields):
-    if set(fields) - {"title", "body", "workstream_id", "pinned", "pin_order", "deliverable"}:
+    if set(fields) - {"title", "body", "workstream_id", "pinned", "pin_order", "deliverable", "presentation"}:
         raise ValueError("Unsupported page fields")
     if "body" in fields:
         richdoc.validate(fields["body"])
         fields["body_json"] = json.dumps(fields.pop("body"))
     if "title" in fields:
         fields["title"] = checked_text(fields["title"], 500, True)
-    for field in ("pinned", "deliverable"):
+    for field in ("pinned", "deliverable", "presentation"):
         if field in fields and type(fields[field]) is not bool:
             raise ValueError(f"Invalid {field} state")
     if "pin_order" in fields and (type(fields["pin_order"]) is not int or not 0 <= fields["pin_order"] <= 100000):

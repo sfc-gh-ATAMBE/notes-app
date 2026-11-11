@@ -49,6 +49,7 @@ class PageCreate(StrictBody):
     workstream_id: str = "other"
     body: dict = Field(default_factory=lambda: richdoc.from_markdown(""))
     deliverable: StrictBool = False
+    presentation: StrictBool = False
 
 
 class NoteEdit(StrictBody):
@@ -715,7 +716,8 @@ def edit_stream(key: str, body: RevisionEdit):
 @router.post("/api/note-pages")
 def create_page(body: PageCreate):
     def create():
-        page = workspace.create_page(body.title, body.workstream_id, body.body, deliverable=body.deliverable)
+        page = workspace.create_page(body.title, body.workstream_id, body.body, deliverable=body.deliverable,
+                                     presentation=body.presentation)
         workspace.export_page(page)
         return page
     return operation(create)

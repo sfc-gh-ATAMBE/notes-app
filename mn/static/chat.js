@@ -65,7 +65,11 @@
     }
     function turnStatus() {
       const turn = state.turn;
-      status.textContent = turn ? turn.state.replaceAll('_', ' ') + (turn.target ? ' - target ' + turn.target.ref + ' / revision ' + (turn.target.revision ?? 'saved hash') : ' - no page target') + (turn.error ? ': ' + turn.error : '') : 'Ask about a saved Note, Document or transcript. Questions never edit; explicit edit requests apply only to an unchanged page, with Undo.';
+      const words = { queued: 'Waiting…', running: 'Thinking…', completed: '', failed: 'Failed', cancelled: 'Cancelled', waiting_signin: 'Waiting for Snowflake sign-in' };
+      // Mention the pinned target only when it is not the page currently open.
+      const elsewhere = turn?.target && turn.target.ref !== state.target?.ref ? ' (target ' + turn.target.ref + ')' : '';
+      status.textContent = turn ? (words[turn.state] ?? turn.state.replaceAll('_', ' ')) + elsewhere + (turn.error ? ': ' + turn.error : '')
+        : state.target ? 'Questions never edit; ask explicitly for a change and it applies with Undo.' : 'Ask about your workstreams, meetings and TODOs.';
       controls();
     }
     async function poll() {
@@ -95,13 +99,14 @@
     async function navigate(target) {
       const navigation = ++state.navigation;
       state.target = target; state.ready = !target; state.routing = false;
-      find('chatContext').textContent = target ? target.title || target.ref : 'No active page';
+      find('chatContext').textContent = target ? target.title || target.ref : 'Home — no page open';
+      find('chatComposer').placeholder = target ? 'Ask about this page…' : 'Ask about your work…';
       controls();
       try {
         const metadata = target ? await target.metadata() : null;
         if (navigation !== state.navigation) return;
         state.ready = true;
-        find('chatContext').replaceChildren(metadata ? targetLink(metadata, (metadata.title || target.title || target.ref) + ' / revision ' + (metadata.revision ?? 'saved hash')) : node('span', 'No active page'));
+        find('chatContext').replaceChildren(metadata ? targetLink(metadata, (metadata.title || target.title || target.ref)) : node('span', 'Home — no page open'));
         if (metadata) find('chatContext').title = metadata.ref + '\nSaved hash: ' + metadata.content_hash;
         loadAuthoring(metadata?.ref).catch(error => { authoring.error = 'Authoring unavailable. ' + error.message; renderAuthoring(); });
         loadEndnotes(metadata?.ref).catch(() => {});
