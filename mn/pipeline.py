@@ -298,11 +298,76 @@ def process(mid):
             log.exception("zoom lookup failed for %s (local transcript kept)", mid)
     except Exception as e:  # keep the error visible in the UI
         log.exception("processing %s failed", mid)
-        db.update_meeting(mid, status="error", error=str(e)[:2000], progress=None)
+        if isinstance(e, snow.SessionRequired) and db.get_segments(mid):
+            # The transcript is saved; only the model steps need a session. Re-run them
+            # automatically after sign-in instead of leaving the meeting failed.
+            db.update_meeting(mid, status="error", error=AWAITING_SIGNIN, progress=None)
+        else:
+            db.update_meeting(mid, status="error", error=str(e)[:2000], progress=None)
     finally:
         db.reindex(mid)
         summarize.export_markdown(mid, cfg)
         overview.meeting_finished(mid)
+
+
+AWAITING_SIGNIN = "Waiting for Snowflake sign-in; the summary will be generated automatically after you sign in."
+# Earlier builds stored the raw exception text; treat those meetings the same way.
+SIGNIN_ERRORS = (AWAITING_SIGNIN, "Sign in to Snowflake")
+_pending_documents: set = set()  # regenerations that hit a signed-out session
+
+
+def awaiting_signin(m):
+    return m["status"] == "error" and (m["error"] or "").startswith(SIGNIN_ERRORS)
+
+
+def resume(mid):
+    """Finish a meeting whose transcript was saved but whose summary needed sign-in."""
+    cfg = config.load()
+    with recorder.lock:
+        m = db.get_meeting(mid)
+        if not m or not awaiting_signin(m) or recorder.active == mid:
+            return False
+        db.update_meeting(mid, status="processing", error=None, progress="Writing summary")
+    stage = lambda s: db.update_meeting(mid, progress=s)
+    try:
+        summarize.summarize(mid, m["transcript_source"] or "local", cfg, progress=stage)
+        if db.get_meeting(mid)["title_is_placeholder"]:
+            stage("Generating title")
+            summarize.generate_title(mid, cfg)
+        done = {"status": "done", "progress": None}
+        if db.get_meeting(mid).get("captured"):
+            done["unread"] = 1
+        db.update_meeting(mid, **done)
+        log.info("resumed %s after sign-in", mid)
+        try:
+            try_zoom(mid)
+        except Exception:
+            log.exception("zoom lookup failed for %s (local transcript kept)", mid)
+    except Exception as e:
+        log.exception("resuming %s failed", mid)
+        signed_out = isinstance(e, snow.SessionRequired)
+        db.update_meeting(mid, status="error", progress=None,
+                          error=AWAITING_SIGNIN if signed_out else str(e)[:2000])
+    finally:
+        db.reindex(mid)
+        summarize.export_markdown(mid, cfg)
+        overview.meeting_finished(mid)
+    return True
+
+
+def resume_after_signin():
+    """Queue every job that stopped only because Snowflake was signed out."""
+    waiting = [m["id"] for m in db.list_meetings(1000) if awaiting_signin(m)]
+    if not (waiting or _pending_documents) or not snow.has_session():
+        return 0
+    for mid in waiting:
+        jobs.put(("resume", mid))
+    for mid in sorted(_pending_documents):
+        jobs.put(("document", mid))
+    count = len(waiting) + len(_pending_documents)
+    _pending_documents.clear()
+    log.info("signed in: re-running %d job(s) that needed a Snowflake session", count)
+    return count
 
 
 def _transcript(mid, m, cfg, stage):
@@ -425,8 +490,15 @@ def worker():
                 process(mid)
             elif kind == "zoom":
                 try_zoom(mid)
+            elif kind == "resume":
+                resume(mid)
             elif kind == 'document':
-                summarize.summarize(mid)
+                try:
+                    summarize.summarize(mid)
+                except snow.SessionRequired:
+                    _pending_documents.add(mid)
+                    log.info("regeneration of %s waits for Snowflake sign-in", mid)
+                    continue
                 db.reindex(mid)
                 summarize.export_markdown(mid)
                 overview.meeting_finished(mid)
@@ -435,6 +507,10 @@ def worker():
         except Exception:
             log.exception("job failed")
         now = time.time()
+        try:
+            resume_after_signin()
+        except Exception:
+            log.exception("sign-in resume check failed")
         try:
             overview.tick(now)
         except Exception:
