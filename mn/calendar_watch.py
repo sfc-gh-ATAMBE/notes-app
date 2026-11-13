@@ -198,11 +198,16 @@ def _prompt(ev):
         log.exception("opening calendar notes failed")
 
 
+# Blocks the scheduler automation creates; they're never meetings worth notes.
+NO_REMINDER_TITLES = {"commute to work"}
+
+
 def _accepted(ev):
     """Popups only for invites I accepted. Events without an attendee list (my own blocks) count;
     tentative and not-yet-answered invites don't. Events from the legacy ICS feed have no response
     field and keep the old behavior."""
     return (ev.get("my_response", "accepted").lower() in ("accepted", "")
+            and ev.get("title", "").strip().lower() not in NO_REMINDER_TITLES
             and ev.get("event_type") not in ("workingLocation", "outOfOffice", "focusTime")
             and ev.get("transparency", "").lower() not in ("transparent", "free"))
 
