@@ -8,7 +8,7 @@ import subprocess
 import threading
 import time
 
-from . import audio_retention, config, db, live, overview, slack_todos, snow, summarize, transcribe
+from . import attribution, audio_retention, config, db, live, overview, slack_todos, snow, summarize, transcribe
 
 log = logging.getLogger("mn")
 CAPTURE_BIN = config.PROJECT_DIR / "bin" / "mn-capture"
@@ -279,6 +279,8 @@ def process(mid):
             raise RuntimeError("Recording audio expired or is missing; existing transcript preserved.")
         db.replace_segments(mid, "local", segs)
         db.replace_segments(mid, "live", [])
+        stage("Identifying speakers")
+        attribution.run(mid, cfg)
         for f in config.meeting_dir(mid).glob("rec_*/*.live.pcm"):
             f.unlink(missing_ok=True)  # the .m4a chunks stay as the durable audio
         if not m["transcript_source"]:
@@ -450,9 +452,11 @@ def try_zoom(mid):
             return False
         expected = {key: m.get(key) for key in ('status', 'rec_started_at', 'rec_stopped_at', 'start_ts',
                     'end_ts', 'location', 'zoom_meeting_id', 'zoom_recording_start')}
-        db.replace_segments(mid, "zoom", transcribe.mark_mentions(segs, cfg["my_names"]),
+        db.replace_segments(mid, "zoom", segs,
             expected_meeting=expected, meeting_fields={'zoom_meeting_id': zid, 'zoom_recording_start': anchor,
                 'transcript_source': 'zoom', 'transcript_import_status': 'imported_candidate_pending'})
+    attribution.map_platform(mid)
+    attribution.relabel(mid, cfg)
     try:
         summarize.summarize(mid, "zoom", cfg, automatic=False)
     except Exception:
@@ -492,6 +496,13 @@ def worker():
                 try_zoom(mid)
             elif kind == "resume":
                 resume(mid)
+            elif kind in ("speakers", "speakers_split"):  # rename / mic override, then re-summarize
+                if kind == "speakers_split" and audio_retention.audio_available(db.get_meeting(mid)):
+                    attribution.run(mid)
+                else:
+                    attribution.relabel(mid)
+                db.reindex(mid)
+                jobs.put(("document", mid))
             elif kind == 'document':
                 try:
                     summarize.summarize(mid)

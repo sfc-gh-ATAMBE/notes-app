@@ -188,7 +188,7 @@ class LiveSession:
             others = [s for s in db.get_segments(self.mid, "live") if speakers.channel(s) == 'system']
             others = [{"start": o["start_s"], "end": o["end_s"], "text": o["text"]} for o in others[-40:]]
             segs = transcribe._drop_echo(segs, others)
-        db.append_segments(self.mid, "live", transcribe.mark_mentions(segs, self.names))
+        db.append_segments(self.mid, "live", segs)
 
     def provisional(self):
         out = []

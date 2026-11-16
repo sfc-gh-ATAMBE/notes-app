@@ -333,18 +333,6 @@ def _drop_echo(mic, system):
     return kept
 
 
-def mention_regex(names):
-    alts = sorted((re.escape(n) for n in names), key=len, reverse=True)
-    return re.compile(r"\b(" + "|".join(alts) + r")\b", re.IGNORECASE)
-
-
-def mark_mentions(segs, names):
-    rx = mention_regex(names)
-    for s in segs:
-        s["mentions_me"] = bool(rx.search(s["text"]))
-    return segs
-
-
 def audio_parts(meeting_dir: Path, rec_started_at: float | None):
     """List (track, file, offset_seconds) for every recorded chunk, in time order.
 
@@ -383,9 +371,9 @@ def transcribe_meeting(meeting_dir: Path, cfg=None, rec_started_at=None, progres
 
 
 def finalize(segs, cfg):
-    """Echo removal across tracks, mention flags, time order."""
+    """Echo removal across tracks, time order."""
     system = [s for s in segs if speakers.channel(s) == 'system']
     mic = [s for s in segs if speakers.channel(s) == 'mic']
     other = [s for s in segs if speakers.channel(s) not in ('mic', 'system')]
     segs = sorted(_drop_echo(mic, system) + system + other, key=lambda s: s["start"])
-    return mark_mentions(segs, cfg["my_names"])
+    return segs

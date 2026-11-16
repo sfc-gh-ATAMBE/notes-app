@@ -1163,11 +1163,56 @@ async function startNotes(mid, join, resume = false) {
 }
 
 const speakerLabel = (s) => {
+  if (['context_inferred', 'diarized', 'user_named', 'platform_mapped'].includes(s.speaker_provenance)) return s.speaker || 'Unknown';
   const channel = s.audio_channel || (['zoom', 'meet'].includes(s.source) ? 'platform' : s.speaker === 'Others' ? 'system' : 'mic');
   return channel === 'mic' ? 'Microphone (identity unknown)' : channel === 'system' ? 'System audio (identity unknown)' : s.speaker || 'Unknown';
 };
-const speakerEvidence = (s) => s.speaker_provenance === 'platform_display_name' ? 'Platform-reported display name; account identity and confidence unverified.' : 'Capture channel is not a recognized speaker identity.';
-const segHtml = (s) => `<div class="seg ${s.mentions_me ? "me-mention" : ""}" data-start="${s.start_s}"><span class="ts" data-ts="${fmtTs(s.start_s)}">${fmtTs(s.start_s)}</span><span class="spk" title="${esc(speakerEvidence(s))}">${esc(speakerLabel(s))}:</span>${esc(s.text)}</div>`;
+const SPEAKER_EVIDENCE = {
+  platform_display_name: 'Platform-reported display name; account identity and confidence unverified.',
+  context_inferred: 'Microphone attributed to you from calendar context; change it under Speakers.',
+  diarized: 'One distinct voice; name it under Speakers.',
+  user_named: 'Named by you.',
+  platform_mapped: 'Zoom display name matched to this voice by timing.',
+};
+const speakerEvidence = (s) => SPEAKER_EVIDENCE[s.speaker_provenance] || 'Capture channel is not a recognized speaker identity.';
+
+// Speakers panel: who the mic is, and a name for each distinct voice (suggestions need a click).
+async function speakerPanel(mid, editable) {
+  const box = $("#speakerPanel");
+  if (!box) return;
+  const d = await api(`/api/meetings/${encodeURIComponent(mid)}/speakers`).catch(() => null);
+  if (!d || !Array.isArray(d.speakers) || (!d.mic_owner && !d.speakers.length)) { box.innerHTML = ""; return; }
+  const micText = { me: "you", room: "the room (several people)", unsure: "unsure" }[d.mic_owner] || "unknown";
+  const opt = (v, label) => `<option value="${v}" ${(d.mic_override || "auto") === v ? "selected" : ""}>${label}</option>`;
+  box.innerHTML = `<div class="card compact"><div class="row"><strong>Speakers</strong>
+      <span class="muted">Mic is ${esc(micText)}${d.mic_reason ? ` · ${esc(d.mic_reason)}` : ""}</span>
+      ${editable ? `<select id="micOwner" aria-label="Who is the microphone">${opt("auto", "Mic: automatic")}${opt("me", "Mic is me")}${opt("room", "Mic is the room")}</select>` : ""}</div>
+    ${d.speakers.map((s) => `<div class="row speaker-row" data-cluster="${esc(s.cluster)}">
+      <span>${esc(s.cluster.startsWith("mic") ? "Room" : "Remote")} speaker ${esc(s.cluster.split(":S")[1])} <span class="muted">(${Math.round(s.seconds)}s)</span></span>
+      ${editable ? `<input class="speaker-name" value="${esc(s.name || "")}" placeholder="Name" maxlength="120" list="speakerSuggestions">
+      ${s.suggestion && !s.name ? `<button class="speaker-accept" data-name="${esc(s.suggestion)}">Likely ${esc(s.suggestion)} (${esc(s.suggestion_score)}) — use</button>` : ""}
+      ${s.name_source === "zoom" ? `<span class="muted">from Zoom</span>` : ""}` : esc(s.name || "")}</div>`).join("")}
+    <details><summary class="muted">Remembered voices</summary><div id="voiceList" class="muted">Loading…</div></details>
+    <datalist id="speakerSuggestions">${(d.name_hints || []).map((n) => `<option value="${esc(n)}">`).join("")}</datalist></div>`;
+  const post = (path, body) => api(`/api/meetings/${encodeURIComponent(mid)}/${path}`, { method: "POST", body })
+    .then(() => setTimeout(() => meeting(mid), 1500)).catch(alertErr);
+  api("/api/voices").then(({ voices }) => {
+    const list = $("#voiceList");
+    if (!list) return;
+    list.innerHTML = voices.length ? voices.map((v) => `<div class="row"><span>${esc(v.name)} · ${esc(v.seconds)}s of speech</span><button data-forget="${esc(v.name)}">Forget</button></div>`).join("")
+      : "None yet. Naming a speaker with 20s+ of speech remembers their voice for suggestions.";
+    for (const b of list.querySelectorAll("[data-forget]"))
+      b.onclick = () => api(`/api/voices/${encodeURIComponent(b.dataset.forget)}`, { method: "DELETE" }).then(() => speakerPanel(mid, editable)).catch(alertErr);
+  }).catch(() => {});
+  const mic = $("#micOwner");
+  if (mic) mic.onchange = () => post("mic", { owner: mic.value });
+  for (const row of box.querySelectorAll(".speaker-row")) {
+    const input = row.querySelector(".speaker-name"), accept = row.querySelector(".speaker-accept");
+    if (input) input.onchange = () => post("speakers", { cluster: row.dataset.cluster, name: input.value });
+    if (accept) accept.onclick = () => post("speakers", { cluster: row.dataset.cluster, name: accept.dataset.name });
+  }
+}
+const segHtml = (s) => `<div class="seg" data-start="${s.start_s}"><span class="ts" data-ts="${fmtTs(s.start_s)}">${fmtTs(s.start_s)}</span><span class="spk" title="${esc(speakerEvidence(s))}">${esc(speakerLabel(s))}:</span>${esc(s.text)}</div>`;
 
 // Live transcript while recording: committed segments are appended, the provisional tail
 // (still being re-transcribed) is shown greyed out. Auto-scrolls unless you've scrolled up.
@@ -1236,14 +1281,16 @@ async function meeting(mid) {
           <details class="meeting-actions"><summary aria-label="More meeting actions">…</summary><div>${m.status !== "recording" && m.status !== "scheduled" ? `${d.audio_available && m.status !== "processing" ? `<button id="reprocess">Re-transcribe</button> ` : `<span>${m.audio_deleted_at ? "Audio expired; transcript and notes are preserved." : "Audio unavailable or processing."}</span> `}<button id="zoom">Check Zoom transcript</button>` : ""}</div></details></div>
       </div>
       <details class="card transcript" id="transcript" ${transcriptOpen ? 'open' : ''}>
-        <summary><strong>Transcript — show / hide</strong><span class="muted">${d.live ? "live" : esc(m.transcript_source || "")}${d.segments.some((s) => s.mentions_me) ? " · highlighted = mentions you" : ""}</span></summary>
-        <details><summary>Speaker evidence / provider access</summary><p class="muted">Local tracks are capture channels, not people. Platform names are reported labels, not verified identities. Guests and duplicate names remain unresolved.</p><p class="muted">${esc(m.transcript_import_status || 'No post-meeting import checked.')}</p>${Object.values(d.transcript_capabilities || {}).map((item) => `<p class="muted">${esc(item.status)}: ${esc(item.reason)}</p>`).join('')}</details>
+        <summary><strong>Transcript — show / hide</strong><span class="muted">${d.live ? "live" : esc(m.transcript_source || "")}</span></summary>
+        <details><summary>Speaker evidence / provider access</summary><p class="muted">The microphone is attributed to you only when calendar context says you're alone; distinct voices are separated after the meeting and stay unnamed until you or Zoom names them. Remembered voices are only suggestions.</p><p class="muted">${esc(m.transcript_import_status || 'No post-meeting import checked.')}</p>${Object.values(d.transcript_capabilities || {}).map((item) => `<p class="muted">${esc(item.status)}: ${esc(item.reason)}</p>`).join('')}</details>
+        <div id="speakerPanel"></div>
         <div id="segs">${d.segments.map(segHtml).join("") || `<div class="muted" id="noSegs">${d.live ? "Listening… text appears a few seconds after people speak." : "No transcript yet."}</div>`}</div>
         <div id="prov"></div>
       </details>
     </div>`;
 
   meetingDocumentControls(mid);
+  if (!d.live) speakerPanel(mid, m.status === "done");
 
   const act = (id, path, body) => { const b = $(id); if (b) b.onclick = () => api(`/api/meetings/${encodeURIComponent(mid)}/${path}`, { method: "POST", body }).then(() => meeting(mid)).catch(alertErr); };
   for (const [selector, join] of [["#start", false], ["#startJoin", true]]) {

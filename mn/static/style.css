@@ -291,7 +291,6 @@ form.graph-suggestion > h3, form.graph-suggestion > p, form.graph-suggestion > l
 .notes li, .seg { margin:4px 0; }
 .ts { font-size:12px; color:var(--accent); cursor:pointer; margin-right:6px; }
 .seg .spk { font-weight:600; margin-right:4px; }
-.seg.me-mention { background:var(--hl); border-radius:var(--radius-sm); }
 .seg.flash { outline:2px solid var(--accent); }
 .seg.provisional { color:var(--muted); font-style:italic; }
 .transcript { max-height:70vh; overflow:auto; }

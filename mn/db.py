@@ -184,6 +184,8 @@ def init():
     from . import workspace
     with connect() as con:
         workspace.migrate(con)
+        from . import attribution
+        attribution.migrate(con)
         todo_evidence.migrate(con)
     with connect() as con:
         columns = {row['name'] for row in con.execute('pragma table_info(summaries)')}

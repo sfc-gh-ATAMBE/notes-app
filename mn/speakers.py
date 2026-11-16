@@ -5,6 +5,11 @@ import re
 from urllib.parse import urlsplit
 
 
+# Local speech named from context (mic = me), a diarized cluster, a user rename, or a Zoom
+# display name matched by time overlap. Each is shown as-is with its provenance.
+NAMED = ('context_inferred', 'diarized', 'user_named', 'platform_mapped')
+
+
 def channel(segment):
     value = segment.get('audio_channel')
     if value in ('mic', 'system', 'platform', 'unknown'):
@@ -31,7 +36,7 @@ def storage(segment, source):
                                    or not math.isfinite(confidence) or not 0 <= confidence <= 1):
         raise ValueError('Invalid speaker confidence')
     provenance = segment.get('speaker_provenance') or ('platform_display_name' if track == 'platform' else 'audio_channel')
-    if provenance not in ('audio_channel', 'platform_display_name', 'platform_participant', 'unknown'):
+    if provenance not in ('audio_channel', 'platform_display_name', 'platform_participant', 'unknown') + NAMED:
         raise ValueError('Invalid speaker provenance')
     evidence = segment.get('speaker_evidence', {})
     if isinstance(evidence, str):
@@ -64,6 +69,8 @@ def zoom_id(location):
 
 
 def label(segment):
+    if segment.get('speaker_provenance') in NAMED:
+        return segment.get('speaker') or 'Unknown'
     if channel(segment) in ('mic', 'system'):
         return 'Microphone (identity unknown)' if channel(segment) == 'mic' else 'System audio (identity unknown)'
     return segment.get('speaker') or 'Unknown'
@@ -71,6 +78,8 @@ def label(segment):
 
 def guidance():
     return ('Audio channels are not speaker identities. Microphone audio may include anyone in the room; '
+            'labels marked context_inferred (mic owner from calendar context), user_named, platform_mapped '
+            'or diarized (Remote/Room speaker N = one distinct voice) are the attributed speaker; '
             'system audio may include multiple participants or media. Platform display names are provider-reported '
             'labels, not verified account identities; duplicate names and guests remain ambiguous. '
             'Never infer a speaker, task owner, or the note owner from invites, a name match, ordering, '

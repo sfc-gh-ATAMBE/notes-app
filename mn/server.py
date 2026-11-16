@@ -447,6 +447,70 @@ def reprocess(mid: str):
     return {"ok": True}
 
 
+class SpeakerName(BaseModel):
+    cluster: str = Field(max_length=40)
+    name: str = Field(default="", max_length=120)
+
+
+class MicOwner(BaseModel):
+    owner: str = Field(pattern="^(me|room|auto)$")
+
+
+def _idle_done(mid):
+    m = _must(mid)
+    if m["status"] != "done" or pipeline.recorder.active == mid:
+        raise HTTPException(409, "Speakers can be changed once the meeting has finished processing.")
+    return m
+
+
+@app.get("/api/meetings/{mid}/speakers")
+def meeting_speakers(mid: str):
+    m = _must(mid)
+    from . import attribution
+    return {"mic_owner": m.get("mic_override") or m.get("mic_owner"), "mic_reason": m.get("mic_reason"),
+            "mic_override": m.get("mic_override"), "speakers": attribution.speakers_for(mid),
+            # Invitees and remembered voices are autocomplete hints only, never auto-assigned.
+            "name_hints": sorted({n.strip() for n in (m.get("attendees") or "").split(",") if n.strip() and "@" not in n}
+                                 | {v["name"] for v in attribution.voices()})[:80]}
+
+
+@app.post("/api/meetings/{mid}/speakers")
+def rename_speaker(mid: str, body: SpeakerName):
+    _idle_done(mid)
+    from . import attribution
+    try:
+        attribution.name_speaker(mid, body.cluster, body.name)
+    except KeyError:
+        raise HTTPException(404, "Unknown speaker")
+    pipeline.jobs.put(("speakers", mid))
+    return {"ok": True}
+
+
+@app.post("/api/meetings/{mid}/mic")
+def mic_owner(mid: str, body: MicOwner):
+    m = _idle_done(mid)
+    override = None if body.owner == "auto" else body.owner
+    db.update_meeting(mid, mic_override=override)
+    # Going to "room" needs the mic track split into voices; "me" only relabels.
+    before = m.get("mic_override") or m.get("mic_owner")
+    after = override or m.get("mic_owner")
+    pipeline.jobs.put(("speakers_split" if before != after else "speakers", mid))
+    return {"ok": True}
+
+
+@app.get("/api/voices")
+def list_voices():
+    from . import attribution
+    return {"voices": attribution.voices()}
+
+
+@app.delete("/api/voices/{name}")
+def delete_voice(name: str):
+    from . import attribution
+    attribution.forget_voice(name)
+    return {"ok": True}
+
+
 @app.post("/api/meetings/{mid}/zoom")
 def zoom(mid: str):
     m = _must(mid)

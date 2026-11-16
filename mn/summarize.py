@@ -398,8 +398,7 @@ def export_markdown(mid, cfg=None):
     (d / "summary.md").write_text(header + "\n" + canonical + "\n")
     lines = []
     for s in db.get_segments(mid):
-        mark = " **[mentions you]**" if s["mentions_me"] else ""
-        lines.append(f"- `[{fmt_ts(s['start_s'])}]` **{speakers.label(s)}:** {s['text']}{mark}")
+        lines.append(f"- `[{fmt_ts(s['start_s'])}]` **{speakers.label(s)}:** {s['text']}")
     (d / "transcript.md").write_text(header + "\n## Transcript\n\n" + "\n".join(lines) + "\n")
     from . import meeting_document
     document = db.get_meeting_document(mid)
