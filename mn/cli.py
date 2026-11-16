@@ -10,6 +10,8 @@
   mn capture-status [<job|id>]  progress of URL captures
   mn capture-retry <id> [--passcode P]  re-run a failed capture in the same meeting
   mn zoom-login [<url>]         one-time Zoom sign-in (needed for company Zoom recordings)
+  mn graph <list|show|workstreams|find-url|add-resource|add-client|add-concept|link|archive>
+                                view or edit the local knowledge graph via the running app
   mn serve                      run the local app
   mn install | uninstall        start the app at login (launchd) / remove that
 """
@@ -132,7 +134,11 @@ def main(argv=None):
     cs.add_argument("--json", action="store_true")
     pv = sub.add_parser("publish-verify-images", help="create a synthetic 2x2 PNG test Google Doc to verify image publishing")
     pv.add_argument("--confirm", action="store_true", help="required: really create the test Doc")
+    from . import graph_cli
+    graph_cli.add_parser(sub)
     a = p.parse_args(argv)
+    if a.cmd == "graph":
+        return graph_cli.run(a)
     if a.cmd == "publish-verify-images":
         if not a.confirm:
             print("Refusing: this creates a test Google Doc in your Drive. Re-run with --confirm.")
