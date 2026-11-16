@@ -71,6 +71,12 @@ def create(collection, fields):
     return call('POST', f'/api/local-graph/{collection}', {'fields': fields})
 
 
+def edit(collection, key, fields):
+    current = call('GET', f'/api/local-graph/{collection}/{key}')
+    return call('PUT', f'/api/local-graph/{collection}/{key}',
+                {'base_revision': current['revision'], 'fields': fields})
+
+
 def archive(collection, key):
     current = call('GET', f'/api/local-graph/{collection}/{key}')
     if current.get('archived'):
@@ -102,6 +108,9 @@ def add_parser(sub):
     lk.add_argument('source'); lk.add_argument('target'); lk.add_argument('--relation', required=True, choices=RELATIONS)
     lk.add_argument('--description')
     ac = gs.add_parser('archive'); ac.add_argument('collection', choices=COLLECTIONS); ac.add_argument('id')
+    ed = gs.add_parser('edit', help='change the title or description of a node or link')
+    ed.add_argument('collection', choices=COLLECTIONS); ed.add_argument('id')
+    ed.add_argument('--title'); ed.add_argument('--description')
     for p in gs.choices.values():
         p.add_argument('--json', action='store_true')
 
@@ -153,4 +162,9 @@ def _run(a):
                                 'description': a.description or 'User-supplied association; no independently verified evidence.'})
     if c == 'archive':
         return archive(a.collection, a.id)
+    if c == 'edit':
+        fields = {k: v for k, v in (('title', a.title), ('description', a.description)) if v is not None}
+        if not fields or (a.collection == 'edges' and 'title' in fields):
+            raise GraphError('give --description (and --title for non-edges)')
+        return edit(a.collection, a.id, fields)
     raise GraphError('unknown graph command')

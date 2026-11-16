@@ -89,6 +89,14 @@ class GraphCliTest(unittest.TestCase):
                 self.mn('list', 'resources')
         self.assertIn("isn't running", str(caught.exception))
 
+    def test_edit_description_uses_revision(self):
+        rec = self.mn('add-resource', '--title', 'Repo', '--kind', 'repository', '--url', URL)['record']
+        edited = self.mn('edit', 'resources', rec['id'], '--description', 'Demo for MS, not the internal app')
+        self.assertEqual(edited['description'], 'Demo for MS, not the internal app')
+        self.assertEqual(edited['revision'], rec['revision'] + 1)
+        with self.assertRaises(SystemExit):
+            self.mn('edit', 'resources', rec['id'])
+
     def test_never_calls_credential_access(self):
         rid = self.mn('add-resource', '--title', 'Repo', '--kind', 'repository', '--url', URL)['record']['id']
         self.mn('show', 'resources', rid)
