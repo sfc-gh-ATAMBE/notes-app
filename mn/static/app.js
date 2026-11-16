@@ -1341,8 +1341,23 @@ async function meeting(mid) {
     const clock = $("#clock");
     // The server's speech meter is the source of truth: re-sync the silence clock every 5 s
     // without re-rendering, so it stays right while the page itself isn't refreshing (e.g. while typing notes).
-    let silentAt = Date.now() / 1000 - (d.recorder.silent_s || 0);
+    let silentAt = Date.now() / 1000 - (d.recording.silent_s || d.recorder.silent_s || 0);
     let syncing = false;
+    // Recording ended elsewhere (auto-stop, other tab): drop the live controls now, and re-render
+    // as soon as the notes editor is idle so in-progress typing is never clobbered.
+    const ended = () => {
+      clearInterval(tick);
+      if (liveES) { liveES.close(); liveES = null; }
+      workspaceUI.meetingTiming = { recording: false, startedAt: m.rec_started_at };
+      $("#silence")?.remove(); $("#stop")?.remove();
+      clock.replaceWith(Object.assign(document.createElement('span'), { className: 'muted', textContent: 'Recording ended' }));
+      const rerender = () => {
+        if (view.dataset.meeting !== mid || !location.hash.includes(encodeURIComponent(mid))) return;
+        if (MNEditor.pending() || typing()) timer = setTimeout(rerender, 2000);
+        else meeting(mid);
+      };
+      rerender();
+    };
     const tick = setInterval(async () => {
       if (!document.body.contains(clock)) return clearInterval(tick);
       clock.textContent = "● " + fmtTs(Date.now() / 1000 - m.rec_started_at);
@@ -1352,7 +1367,7 @@ async function meeting(mid) {
           const r = (await api("/api/state")).recorder;
           if (!document.body.contains(clock) || document.visibilityState !== 'visible') return;
           if (r.meeting_id === mid) silentAt = Date.now() / 1000 - (r.silent_s || 0);
-          else if (!MNEditor.pending() && !typing()) { clearInterval(tick); return meeting(mid); }
+          else return ended();
         } catch (e) { /* keep the last known value */ }
         syncing = false;
       }
