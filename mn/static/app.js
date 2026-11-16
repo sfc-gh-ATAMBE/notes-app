@@ -1341,7 +1341,7 @@ async function meeting(mid) {
     const clock = $("#clock");
     // The server's speech meter is the source of truth: re-sync the silence clock every 5 s
     // without re-rendering, so it stays right while the page itself isn't refreshing (e.g. while typing notes).
-    let silentAt = Date.now() / 1000 - (d.recording.silent_s || d.recorder.silent_s || 0);
+    let silentAt = Date.now() / 1000 - (d.recorder.silent_s || 0);
     let syncing = false;
     // Recording ended elsewhere (auto-stop, other tab): drop the live controls now, and re-render
     // as soon as the notes editor is idle so in-progress typing is never clobbered.
