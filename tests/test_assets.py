@@ -13,7 +13,7 @@ from unittest.mock import patch
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from mn import assets, chat, chat_apply, config, db, meeting_document, richdoc, workspace, workspace_api
+from mn import assets, authorship, chat, chat_apply, config, db, meeting_document, richdoc, workspace, workspace_api
 from tests import image_fixtures as fx
 from tests import test_chat_apply
 
@@ -309,7 +309,8 @@ class AgentImageTest(unittest.TestCase):
         applied = [event['payload'] for event in events if event['kind'] == 'applied']
         self.assertEqual(len(applied), 1, events)
         body = workspace.read_page(self.page['id'])['body']
-        self.assertEqual(body['content'][0], {'type': 'image', 'attrs': {'asset': self.asset, 'alt': 'Chart', 'width': 6,
+        self.assertEqual(body['content'][0]['content'][0]['text'], authorship.BYLINES[3])
+        self.assertEqual(body['content'][1], {'type': 'image', 'attrs': {'asset': self.asset, 'alt': 'Chart', 'width': 6,
                                                                          'height': 4, 'caption': 'Q3 view'}})
         with db.connect() as con:
             revisions = [json.loads(row[0]) for row in con.execute(

@@ -9,7 +9,7 @@ from unittest.mock import patch
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from mn import (chat, chat_agent as agent, chat_api, chat_apply as apply, chat_authoring as authoring,
+from mn import (authorship, chat, chat_agent as agent, chat_api, chat_apply as apply, chat_authoring as authoring,
                 config, context_refs, db, meeting_document, richdoc, workspace)
 
 PAGE_FACT = 'Alpha revenue grew 12 percent in Q3 according to finance.'
@@ -347,7 +347,8 @@ class ApplyTest(unittest.TestCase):
         turn = self.submit('Delete the summary paragraph')
         with db.connect() as con:
             top = self.page()['body']['content']
-        index = next(i for i, node in enumerate(top) if node['type'] == 'paragraph')
+        index = next(i for i, node in enumerate(top) if node['type'] == 'paragraph' and any(
+            mark['type'] == 'citation' for child in node.get('content', []) for mark in child.get('marks', [])))
         _, events, _ = self.run_turn(turn, {'action': 'edit', 'operations': [{'op': 'delete_block', 'index': index}]})
         deleted = [event['payload'] for event in events if event['kind'] == 'applied'][0]
         with db.connect() as con:
@@ -356,6 +357,22 @@ class ApplyTest(unittest.TestCase):
         self.tx(apply.undo, deleted['request_id'], 'u1', self.pin(self.ref))
         with db.connect() as con:
             self.assertEqual([note['number'] for note in apply.endnotes(con, self.ref)['endnotes']], [1, 2])
+
+    def test_draft_header_and_byline_tiers_across_edits(self):
+        self.drafted()
+        top = self.page()['body']['content']
+        text = lambda node: ''.join(c.get('text', '') for c in node.get('content', []))
+        self.assertEqual((top[0]['type'], top[0]['attrs']['level'], text(top[0])), ('heading', 1, 'Launch brief'))
+        self.assertEqual(text(top[1]), authorship.date_line())
+        self.assertEqual(text(top[2]), authorship.BYLINES[0])
+        # Two sources gathered: one edit keeps tier 1, a second edit moves to tier 3.
+        for number, expected in ((1, authorship.BYLINES[0]), (2, authorship.BYLINES[2])):
+            turn = self.submit('Add a closing line ' + str(number))
+            self.run_turn(turn, {'action': 'edit', 'operations': [
+                {'op': 'insert_after', 'index': len(self.page()['body']['content']) - 1,
+                 'blocks': [{'type': 'paragraph', 'spans': [{'text': 'Closing.'}]}]}]})
+            bylines = [text(n) for n in self.page()['body']['content'] if text(n) in authorship.BYLINES]
+            self.assertEqual(bylines, [expected])
 
     def test_uncited_manual_claims_are_hints_only(self):
         self.drafted()
@@ -412,8 +429,10 @@ class ApplyTest(unittest.TestCase):
         self.assertIn('chat_agent', kinds)
         self.assertIsNotNone(original)
         current = meeting_document.read(self.mid)
-        self.assertEqual(current['body']['content'][0]['attrs']['timing']['kind'], 'authored')  # Human block preserved.
-        self.assertEqual(current['body']['content'][1]['attrs']['timing']['kind'], 'generated')
+        body = current['body']['content']
+        self.assertEqual(richdoc.to_markdown({'type': 'doc', 'content': body[:1]}), authorship.BYLINES[3])
+        self.assertEqual(body[1]['attrs']['timing']['kind'], 'authored')  # Human block preserved.
+        self.assertEqual(body[2]['attrs']['timing']['kind'], 'generated')
         result = self.tx(apply.undo, applied['request_id'], 'u1', self.pin(ref))
         self.assertEqual(result['state'], 'applied')
         with db.connect() as con:
@@ -431,7 +450,7 @@ class ApplyTest(unittest.TestCase):
         mutation = self.client.get('/api/chat/turns/' + turn['id'] + '/mutation').json()
         self.assertEqual(mutation['state'], 'conflict')
         review = self.client.get('/api/chat/proposals/' + mutation['proposal_id']).json()
-        self.assertEqual(review['proposed_markdown'], 'Para.\n\nSecond.')  # Single-line source: one block.
+        self.assertEqual(review['proposed_markdown'], authorship.BYLINES[3] + '\n\nPara.\n\nSecond.')  # Single-line source: one block.
         self.assertEqual(review['current_markdown'], 'Para.')
         self.assertEqual(self.client.post('/api/chat/proposals/' + mutation['proposal_id'] + '/discard').json()['state'], 'discarded')
         self.assertEqual(self.client.post('/api/chat/proposals/' + mutation['proposal_id'] + '/discard').status_code, 409)

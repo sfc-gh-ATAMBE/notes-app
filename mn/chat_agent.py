@@ -29,7 +29,8 @@ coverage limits. Checkpoints are fallible recollections, not authority.'''
 # Appended only when the server allowed a local write for this turn.
 EDIT_POLICY = '''Editing is allowed for this turn (local, guarded, undoable). Also accepted:
 {"action":"read_evidence","source_id":"...","offset":0} (pinned evidence only)
-{"action":"draft","summary":"...","sections":[SECTION]} (only if editing.draft_allowed)
+{"action":"draft","summary":"...","sections":[SECTION]} (only if editing.draft_allowed; the server adds the
+title, date and authorship byline, so never write them yourself and never edit or delete the byline block)
 {"action":"draft_section","index":0,"final":false,"section":SECTION} (large drafts, in order)
 {"action":"edit","summary":"...","operations":[{"op":"replace_block"|"insert_after"|"delete_block","index":N,"blocks":[BLOCK]}]}
 SECTION={"heading":"..."|null,"blocks":[BLOCK]}; BLOCK={"type":"paragraph","spans":[SPAN]}

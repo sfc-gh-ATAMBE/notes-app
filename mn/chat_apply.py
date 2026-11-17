@@ -24,7 +24,7 @@ import re
 import time
 import uuid
 
-from . import chat, context_refs as refs, db, richdoc
+from . import authorship, chat, context_refs as refs, db, richdoc
 
 LEASE_SECONDS = 120
 MAX_SECTIONS = 24
@@ -67,6 +67,7 @@ def migrate(con):
     con.execute('''create table if not exists chat_drafts (
         target_ref text not null, package_hash text not null, request_id text not null,
         revision integer not null, created_at real not null, primary key(target_ref,package_hash))''')
+    authorship.migrate(con)
     for table in ('note_page_revisions', 'chat_citations', 'chat_document_sources', 'chat_drafts'):
         for action in ('update', 'delete'):
             con.execute(f'''create trigger if not exists {table}_no_{action} before {action} on {table}
@@ -564,10 +565,19 @@ def execute(con, turn_id, action, message):
                        (target['ref'], package['package_hash'])).fetchone():
             raise Refused('A draft from this evidence package was already applied; use Undo or ask for edits')
         body = assemble_draft(builder, action['sections'], package)
+        title = action.get('title') if isinstance(action.get('title'), str) else refs.resolve(con, target['ref']).get('title')
+        evidence_count = len(package.get('evidence') or [])
+        body['content'] = authorship.header(builder, title, evidence_count) + body['content']
+        richdoc.validate(body)
+        credit = {'origin': 'coco', 'evidence': evidence_count, 'edits': 0}
         plan = None
     else:
         plan = plan_edit(builder, base['content'], action['operations'])
         body = apply_plan(base['content'], plan)
+        credit = authorship.state(con, target['ref'])
+        credit['edits'] += 1
+        line = authorship.byline(credit['origin'], credit['evidence'], credit['edits'])
+        body['content'] = authorship.apply_byline(builder, body['content'], line)
         richdoc.validate(body)
     request_id = 'mut-' + turn_id
     package_hash = package['package_hash'] if package else refs.fingerprint(None)
@@ -582,6 +592,8 @@ def execute(con, turn_id, action, message):
                   'request_id': request_id, 'generated': True}
     result = commit(con, proposal_id, request_id, target, body, sources,
                     'chat_agent', provenance)
+    if result['state'] == 'applied':
+        authorship.record(con, target['ref'], credit)
     if result['state'] == 'applied' and kind == 'draft':
         con.execute('insert into chat_drafts values(?,?,?,?,?)', (target['ref'], package_hash, request_id,
                                                                result['revision_after'], time.time()))
