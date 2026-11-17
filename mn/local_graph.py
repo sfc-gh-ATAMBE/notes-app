@@ -45,7 +45,8 @@ def derived_edges(con):
         for row in con.execute(f'select id,workstream_id,workstream_manual from {table} where workstream_id is not null order by id'):
             yield edge(prefix + ':' + row['id'], 'workstream:' + row['workstream_id'], 'assigned_to',
                        'assignment' if row['workstream_manual'] else 'classification', manual=bool(row['workstream_manual']))
-    for row in con.execute('select * from knowledge_participants order by source_id,person_id,role'):
+    for row in con.execute('select p.* from knowledge_participants p join people on people.id=p.person_id '
+                           'where people.archived=0 order by p.source_id,p.person_id,p.role'):
         try:
             refs.parse(row['source_id'])
         except ValueError:
@@ -209,8 +210,9 @@ def relationships(con, *, focus='', direction='both', query='', node_type='',
 
 def compose(con, claims=(), assignments=()):
     edges = list(local_edges(con))
+    archived = {row[0] for row in con.execute('select id from people where archived=1')}
     for claim in claims:
-        if not claim.get('person_id'):
+        if not claim.get('person_id') or claim['person_id'] in archived:
             continue
         target = 'workstream:' + claim['workstream_id'] if claim.get('workstream_id') else claim['entity_id']
         edges.append(edge('person:' + claim['person_id'], target, claim['relation'],
@@ -233,7 +235,7 @@ def compose(con, claims=(), assignments=()):
                               ('workstreams', 'workstream', 'id'), ('meetings', 'meeting', 'id'),
                               ('meeting_documents', 'document', 'meeting_id'), ('note_pages', 'page', 'id'),
                               ('todos', 'todo', 'id')]:
-        identities.update(prefix + ':' + row[0] for row in con.execute(f'select {key} from {table}'))
+        identities.update(prefix + ':' + row[0] for row in con.execute(f'select {key} from {table}' + (' where archived=0' if table == 'people' else '')))
     for row in con.execute('select meeting_id from meeting_documents order by meeting_id'):
         edges.append(edge('meeting:' + row['meeting_id'], 'document:' + row['meeting_id'],
                           'has_component', 'local_authority'))

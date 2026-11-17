@@ -101,6 +101,15 @@ class PersonEdit(Completion):
     identifiers: list[dict[str, str]] = Field(default_factory=list, max_length=10)
 
 
+class PersonMerge(StrictBody):
+    duplicates: list[str] = Field(min_length=1, max_length=100)
+    name: str | None = Field(default=None, min_length=1, max_length=200)
+
+
+class PersonArchive(StrictBody):
+    archived: bool = True
+
+
 class ClaimReview(Completion):
     decision: str
     fields: dict[str, Any] = Field(default_factory=dict)
@@ -554,6 +563,25 @@ def knowledge_graph():
 def knowledge_person(key: str, body: PersonEdit):
     from . import knowledge
     return operation(knowledge.edit_person, key, body.base_revision, body.name, body.aliases, body.identifiers)
+
+
+@router.get('/api/knowledge/people')
+def knowledge_people(include_archived: bool = False):
+    from . import knowledge
+    with db.connect() as con:
+        return knowledge.people(con, include_archived)
+
+
+@router.post('/api/knowledge/people/{key}/merge')
+def knowledge_person_merge(key: str, body: PersonMerge):
+    from . import knowledge
+    return operation(knowledge.merge_people, key, body.duplicates, body.name)
+
+
+@router.post('/api/knowledge/people/{key}/archive')
+def knowledge_person_archive(key: str, body: PersonArchive):
+    from . import knowledge
+    return operation(knowledge.archive_person, key, body.archived)
 
 
 @router.post('/api/knowledge/claims/{key}/review')

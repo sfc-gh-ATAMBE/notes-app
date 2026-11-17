@@ -73,6 +73,11 @@ def migrate(con):
         if name not in job_columns:
             con.execute(f'alter table knowledge_jobs add column {name} {definition}')
     con.execute('create index if not exists knowledge_jobs_due on knowledge_jobs(state,due_at)')
+    # Merged person ids redirect to the kept node so re-ingestion can't recreate them.
+    con.execute('''create table if not exists person_merges (
+        old_id text primary key, new_id text not null, merged_at real not null, snapshot text not null)''')
+    if 'archived' not in {row['name'] for row in con.execute('pragma table_info(people)')}:
+        con.execute('alter table people add column archived integer not null default 0')
     claim_columns = {row['name'] for row in con.execute('pragma table_info(knowledge_claims)')}
     if 'candidate' not in claim_columns:
         # Name-resolution suggestions keep the proposed identity until the user reviews it.
@@ -133,6 +138,7 @@ def person(con, name, source, identifiers=(), verified=True):
         # Contradictory connector evidence is not an authorization to merge people.
         raise ValueError('Conflicting identity evidence; manual review required')
     key = next(iter(matches)) if matches else 'person-' + digest([source, normalized and [(k, r, v) for k, r, v, _ in normalized] or name])[:24]
+    key = canonical(con, key)
     con.execute('insert or ignore into people(id,name,provenance) values(?,?,?)', (key, name, json.dumps([source])))
     current = dict(con.execute('select * from people where id=?', (key,)).fetchone())
     aliases = json.loads(current['aliases'])
@@ -181,9 +187,81 @@ def ingest_slack(con, identity, source, date=None):
     return key
 
 
-def people(con):
+def canonical(con, key):
+    """Follow merge redirects to the surviving person id."""
+    for _ in range(20):
+        try:
+            row = con.execute('select new_id from person_merges where old_id=?', (key,)).fetchone()
+        except sqlite3.OperationalError:  # schema predates merges (e.g. standalone seed DBs)
+            return key
+        if not row:
+            return key
+        key = row['new_id']
+    raise ValueError('Person merge cycle')
+
+
+def merge_people(keep, dupes, name=None):
+    """Fold duplicate people into `keep`: identifiers, aliases, participation, claims and manual links."""
+    if not isinstance(dupes, list) or not dupes or len(dupes) > 100:
+        raise ValueError('Give 1-100 duplicate ids')
+    with db.connect(timeout=5) as con:
+        con.execute('begin immediate')
+        keep = canonical(con, keep)
+        target = con.execute('select * from people where id=?', (keep,)).fetchone()
+        if not target:
+            raise KeyError(keep)
+        aliases = json.loads(target['aliases'])
+        provenance = set(json.loads(target['provenance']))
+        merged = []
+        for dupe in dict.fromkeys(dupes):
+            dupe = canonical(con, dupe)
+            if dupe == keep:
+                continue
+            row = con.execute('select * from people where id=?', (dupe,)).fetchone()
+            if not row:
+                raise KeyError(dupe)
+            aliases += [row['name']] + json.loads(row['aliases'])
+            provenance |= set(json.loads(row['provenance']))
+            con.execute('update person_identifiers set person_id=? where person_id=?', (keep, dupe))
+            con.execute('update or ignore knowledge_participants set person_id=? where person_id=?', (keep, dupe))
+            con.execute('delete from knowledge_participants where person_id=?', (dupe,))
+            con.execute('update knowledge_claims set person_id=? where person_id=?', (keep, dupe))
+            for ref_col, other_col in (('source_ref', 'target_ref'), ('target_ref', 'source_ref')):
+                for edge in con.execute(f'select * from manual_edges where {ref_col}=?', ('person:' + dupe,)).fetchall():
+                    clash = con.execute(f'select 1 from manual_edges where {ref_col}=? and {other_col}=? and relation=?',
+                                        ('person:' + keep, edge[other_col], edge['relation'])).fetchone()
+                    if clash:
+                        con.execute('update manual_edges set archived=1,revision=revision+1,updated_at=? where id=?', (time.time(), edge['id']))
+                    else:
+                        con.execute(f'update manual_edges set {ref_col}=?,revision=revision+1,updated_at=? where id=?',
+                                    ('person:' + keep, time.time(), edge['id']))
+            con.execute('update person_merges set new_id=? where new_id=?', (keep, dupe))
+            con.execute('insert or replace into person_merges values(?,?,?,?)',
+                        (dupe, keep, time.time(), json.dumps(dict(row))))
+            con.execute('delete from people where id=?', (dupe,))
+            merged.append(dupe)
+        final = workspace.checked_text(name, 200, True) if name else target['name']
+        aliases = [a for a in dict.fromkeys(aliases) if a and a != final][:30]
+        con.execute('update people set name=?,aliases=?,provenance=?,manual=1,archived=0,revision=revision+1 where id=?',
+                    (final, json.dumps(aliases), json.dumps(sorted(provenance | {'manual'})), keep))
+        result = next(item for item in people(con, True) if item['id'] == keep)
+        return {**result, 'merged': merged}
+
+
+def archive_person(key, archived=True):
+    with db.connect(timeout=5) as con:
+        key = canonical(con, key)
+        if not con.execute('select 1 from people where id=?', (key,)).fetchone():
+            raise KeyError(key)
+        con.execute('update people set archived=?,revision=revision+1 where id=?', (int(bool(archived)), key))
+        return next(item for item in people(con, True) if item['id'] == key)
+
+
+def people(con, include_archived=False):
     out = []
     for row in con.execute('select * from people order by name,id'):
+        if 'archived' in row.keys() and row['archived'] and not include_archived:
+            continue
         item = dict(row)
         item['aliases'] = json.loads(item['aliases'])
         item['provenance'] = json.loads(item['provenance'])
@@ -924,6 +1002,7 @@ def accept_mention(con, row, override=None):
     """On user approval: link the spoken spelling as an alias of the chosen person."""
     candidate = json.loads(row['candidate'] or '{}')
     key = override or row['person_id'] or candidate.get('person_id')
+    key = key and canonical(con, key)
     if not key and candidate.get('email'):
         found = con.execute("select person_id from person_identifiers where kind='email' and value=?", (candidate['email'].lower(),)).fetchone()
         key = found['person_id'] if found else None

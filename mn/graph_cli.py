@@ -111,6 +111,12 @@ def add_parser(sub):
     ed = gs.add_parser('edit', help='change the title or description of a node or link')
     ed.add_argument('collection', choices=COLLECTIONS); ed.add_argument('id')
     ed.add_argument('--title'); ed.add_argument('--description')
+    pl = gs.add_parser('people', help='list people'); pl.add_argument('--query'); pl.add_argument('--all', action='store_true')
+    mp = gs.add_parser('merge-person', help='fold duplicate people into one person id')
+    mp.add_argument('keep'); mp.add_argument('duplicates', nargs='+'); mp.add_argument('--name', help='full name for the kept person')
+    rp = gs.add_parser('rename-person'); rp.add_argument('id'); rp.add_argument('name')
+    xp = gs.add_parser('archive-person', help='hide a junk person (reversible with --restore)')
+    xp.add_argument('id'); xp.add_argument('--restore', action='store_true')
     for p in gs.choices.values():
         p.add_argument('--json', action='store_true')
 
@@ -167,4 +173,27 @@ def _run(a):
         if not fields or (a.collection == 'edges' and 'title' in fields):
             raise GraphError('give --description (and --title for non-edges)')
         return edit(a.collection, a.id, fields)
+    if c == 'people':
+        rows = call('GET', f'/api/knowledge/people?include_archived={str(a.all).lower()}')
+        if a.query:
+            q = a.query.lower()
+            rows = [p for p in rows if q in json.dumps([p['name'], p['aliases'], [i['value'] for i in p['identifiers']]]).lower()]
+        return rows if a.json else [f"person:{p['id']}  {p['name']}" + (f"  aka {', '.join(p['aliases'])}" if p['aliases'] else '')
+                                    + ('  [archived]' if p.get('archived') else '') for p in rows]
+    if c == 'merge-person':
+        return call('POST', f'/api/knowledge/people/{_pid(a.keep)}/merge',
+                    {'duplicates': [_pid(d) for d in a.duplicates], 'name': a.name})
+    if c == 'rename-person':
+        current = next((p for p in call('GET', '/api/knowledge/people?include_archived=true') if p['id'] == _pid(a.id)), None)
+        if not current:
+            raise GraphError('unknown person')
+        aliases = [x for x in dict.fromkeys(current['aliases'] + [current['name']]) if x != a.name]
+        return call('PUT', f"/api/knowledge/people/{current['id']}",
+                    {'base_revision': current['revision'], 'name': a.name, 'aliases': aliases, 'identifiers': []})
+    if c == 'archive-person':
+        return call('POST', f'/api/knowledge/people/{_pid(a.id)}/archive', {'archived': not a.restore})
     raise GraphError('unknown graph command')
+
+
+def _pid(ref):
+    return ref.split(':', 1)[1] if ref.startswith('person:') else ref

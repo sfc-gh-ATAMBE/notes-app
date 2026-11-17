@@ -120,7 +120,7 @@ def graph_candidates(con, meeting):
             'select person_id from knowledge_participants where source_id=?', ('calendar:' + meeting['cal_uid'],))}
     attendee_text = {normalize(item) for item in _attendee_names(meeting)}
     out = []
-    for row in con.execute('select id,name,aliases from people'):
+    for row in con.execute('select id,name,aliases from people where archived=0'):
         emails = [entry['value'] for entry in con.execute(
             "select value from person_identifiers where person_id=? and kind='email'", (row['id'],)) if usable_email(entry['value'])]
         if '@' in row['name'] and not usable_email(row['name']):

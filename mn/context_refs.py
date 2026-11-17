@@ -307,7 +307,7 @@ def search(con, query='', limit=20):
         select 'resource:' || id,title,updated_at from local_resources union all
         select 'client:' || id,title,updated_at from local_clients union all
         select 'concept:' || id,title,updated_at from local_concepts union all
-        select 'person:' || id,name,0 from people union all
+        select 'person:' || id,name,0 from people where archived=0 union all
         select 'workstream:' || id,name,updated_at from workstreams)
         where title like ? escape '\\' order by stamp desc,ref limit ?""", (pattern, limit)).fetchall()
     return [resolve(con, row['ref']) for row in rows]
