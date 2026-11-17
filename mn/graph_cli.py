@@ -86,6 +86,9 @@ def archive(collection, key):
 
 
 def _line(rec):
+    if 'identifiers' in rec:
+        return f"person:{rec['id']}  {rec['name']}" + (f"  (merged {len(rec['merged'])})" if rec.get('merged') else '') \
+            + ('  [archived]' if rec.get('archived') else '')
     if 'source_ref' in rec:
         return f"{rec['id']}  {rec['source_ref']} --{rec['relation']}--> {rec['target_ref']}" + ('  [archived]' if rec.get('archived') else '')
     extra = f"  {rec.get('kind', '')}  {rec['url']}" if 'url' in rec else ''
