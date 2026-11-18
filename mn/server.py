@@ -631,7 +631,10 @@ def main():
     threading.Thread(target=search_index.watch, daemon=True).start()
     host = os.environ.get("MN_BIND_HOST", "127.0.0.1")
     log.info("Meeting Notes on http://%s:%s", host, cfg["port"])
+    from . import notify
+    notify.startup()
     uvicorn.run(app, host=host, port=cfg["port"], log_level="warning")
+    notify.shutdown()
     pipeline.recorder.shutdown()
 
 
