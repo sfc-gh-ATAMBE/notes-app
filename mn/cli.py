@@ -136,9 +136,14 @@ def main(argv=None):
     pv.add_argument("--confirm", action="store_true", help="required: really create the test Doc")
     from . import graph_cli
     graph_cli.add_parser(sub)
+    from . import slackbot_cli
+    slackbot_cli.add_parser(sub)
     a = p.parse_args(argv)
     if a.cmd == "graph":
         return graph_cli.run(a)
+    if a.cmd in ("slackbot", "backup"):
+        db.init()
+        return slackbot_cli.run(a)
     if a.cmd == "publish-verify-images":
         if not a.confirm:
             print("Refusing: this creates a test Google Doc in your Drive. Re-run with --confirm.")

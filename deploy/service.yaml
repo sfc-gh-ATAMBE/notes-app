@@ -1,0 +1,38 @@
+# SPCS service spec. Placeholders <...> are filled by deploy/deploy.sh.
+spec:
+  containers:
+  - name: app
+    image: <IMAGE>
+    env:
+      MN_RUNTIME: spcs
+      MN_ALLOWED_HOSTS: <PUBLIC_HOST>
+    secrets:
+    - snowflakeSecret: <DB>.<SCHEMA>.MN_SLACK_BOT_TOKEN
+      secretKeyRef: secret_string
+      envVarName: MN_SECRET_SLACKBOT_BOT_TOKEN
+    - snowflakeSecret: <DB>.<SCHEMA>.MN_SLACK_APP_TOKEN
+      secretKeyRef: secret_string
+      envVarName: MN_SECRET_SLACKBOT_APP_TOKEN
+    - snowflakeSecret: <DB>.<SCHEMA>.MN_SLACK_USER_TOKEN
+      secretKeyRef: secret_string
+      envVarName: MN_SECRET_SLACKBOT_USER_TOKEN
+    - snowflakeSecret: <DB>.<SCHEMA>.MN_SLACK_OWNER_ID
+      secretKeyRef: secret_string
+      envVarName: MN_SECRET_SLACKBOT_OWNER_ID
+    volumeMounts:
+    - name: data
+      mountPath: /data
+    resources:
+      requests: {cpu: 0.5, memory: 1G}
+      limits: {cpu: 1, memory: 2G}
+  endpoints:
+  - name: web
+    port: 8765
+    public: true   # Snowflake sign-in required by SPCS ingress
+  volumes:
+  - name: data
+    source: block
+    size: 20Gi
+serviceRoles:
+- name: web_user
+  endpoints: [web]

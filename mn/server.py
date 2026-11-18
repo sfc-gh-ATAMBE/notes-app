@@ -2,6 +2,7 @@
 import asyncio
 import json
 import logging
+import os
 import threading
 import time
 from contextlib import asynccontextmanager
@@ -19,6 +20,7 @@ from . import audio_retention, calendar_insights, calendar_nova, calendar_sync, 
 from . import chat, chat_agent, chat_api, nova, richdoc, snow, workspace, workspace_api
 
 log = logging.getLogger("mn")
+SPCS = os.environ.get("MN_RUNTIME") == "spcs"
 STATIC = Path(__file__).parent / "static"
 
 
@@ -78,10 +80,12 @@ async def local_only(request: Request, call_next):
     # Block DNS-rebinding and cross-site requests from other web pages.
     port = config.load()["port"]
     allowed = {f"127.0.0.1:{port}", f"localhost:{port}"}
-    if request.headers.get("host") not in allowed:
+    # SPCS: the public endpoint host (behind Snowflake-auth ingress), e.g. MN_ALLOWED_HOSTS=abc-xyz.snowflakecomputing.app
+    extra = {h.strip() for h in os.environ.get("MN_ALLOWED_HOSTS", "").split(",") if h.strip()}
+    if request.headers.get("host") not in allowed | extra:
         return JSONResponse({"detail": "forbidden host"}, status_code=403)
     origin = request.headers.get("origin")
-    if origin and origin not in {f"http://{host}" for host in allowed}:
+    if origin and origin not in {f"http://{host}" for host in allowed} | {f"https://{host}" for host in extra}:
         return JSONResponse({"detail": "forbidden origin"}, status_code=403)
     resp = await call_next(request)
     if request.url.path.startswith('/api/local-graph/resources/') and request.url.path.endswith('/access'):
@@ -618,14 +622,16 @@ def main():
     from . import url_capture
     url_capture.recover()
     threading.Thread(target=pipeline.worker, daemon=True).start()
-    threading.Thread(target=pipeline.recorder.monitor, daemon=True).start()
+    if not SPCS:  # no microphone/screen capture in a container
+        threading.Thread(target=pipeline.recorder.monitor, daemon=True).start()
     threading.Thread(target=calendar_watch.watch, daemon=True).start()
     threading.Thread(target=calendar_nova.watch, daemon=True).start()
     threading.Thread(target=prep.watch, daemon=True).start()
     from . import search_index
     threading.Thread(target=search_index.watch, daemon=True).start()
-    log.info("Meeting Notes on http://127.0.0.1:%s", cfg["port"])
-    uvicorn.run(app, host="127.0.0.1", port=cfg["port"], log_level="warning")
+    host = os.environ.get("MN_BIND_HOST", "127.0.0.1")
+    log.info("Meeting Notes on http://%s:%s", host, cfg["port"])
+    uvicorn.run(app, host=host, port=cfg["port"], log_level="warning")
     pipeline.recorder.shutdown()
 
 

@@ -4,10 +4,12 @@ Nothing is persisted in Snowflake. Transcript text is sent only as server-side b
 parameters (qmark style), so it does not appear in query text / query history.
 """
 import json
+import os
 import re
 import threading
 import time
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import snowflake.connector
 
@@ -33,8 +35,13 @@ def _conn(role):
         with _lock:
             c = _conns.get(role)
         if c is None or c.is_closed():
+            # Inside SPCS the service gets an OAuth token file instead of a named connection.
+            spcs = Path("/snowflake/session/token")
+            auth = (dict(host=os.environ["SNOWFLAKE_HOST"], account=os.environ["SNOWFLAKE_ACCOUNT"],
+                         authenticator="oauth", token=spcs.read_text())
+                    if spcs.exists() else dict(connection_name=cfg["snowflake_connection"]))
             c = snowflake.connector.connect(
-                connection_name=cfg["snowflake_connection"],
+                **auth,
                 role=role,
                 warehouse=cfg["snowflake_warehouse"],
                 client_store_temporary_credential=True,
