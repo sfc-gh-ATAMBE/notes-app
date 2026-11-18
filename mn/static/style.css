@@ -11,6 +11,10 @@
 .chat-message { border-bottom:1px solid var(--line); padding:12px 0; }
 .chat-message > a { display:block; font-size:12px; }
 .chat-text { white-space:pre-wrap; overflow-wrap:anywhere; margin:6px 0; }
+.chat-thinking { display:flex; align-items:center; gap:8px; color:var(--muted, #888); font-style:italic; }
+.chat-dots { width:24px; height:6px; background:radial-gradient(circle, currentColor 2.5px, transparent 3px) 0 0/8px 6px repeat-x; animation:chat-pulse 1.2s ease-in-out infinite; }
+@keyframes chat-pulse { 0%,100% { opacity:.25; } 50% { opacity:1; } }
+@media (prefers-reduced-motion: reduce) { .chat-dots { animation:none; } }
 #chatStatus { margin:0; max-height:100px; overflow:auto; overflow-wrap:anywhere; }
 #chatComposer { resize:vertical; min-height:60px; max-height:180px; }
 .chat-resize { position:absolute; left:0; top:0; bottom:0; width:6px; cursor:col-resize; touch-action:none; }

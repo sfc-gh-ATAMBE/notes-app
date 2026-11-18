@@ -371,7 +371,7 @@ def infer(model, prompt, budget, deadline, *, output_tokens=None):
     if remaining <= 0:
         raise TimeoutError('Inference deadline exceeded')
     return model(prompt, max_tokens=output_tokens or budget.output_tokens,
-                 timeout=min(math.ceil(remaining), budget.seconds), slot_wait=min(1, remaining))
+                 timeout=min(math.ceil(remaining), budget.seconds), slot_wait=remaining, priority=True)
 
 
 def live_deck(turn_id):

@@ -540,6 +540,15 @@ class KnowledgeTest(unittest.TestCase):
                 snow._query_existing(conn, 'select 1', (), timeout=60)
             lock.acquire.assert_called_once_with(timeout=5)
 
+    def test_background_query_yields_slot_to_waiting_chat(self):
+        conn = mock.Mock(); conn.cursor.return_value.fetchall.return_value = [('ok',)]
+        with mock.patch.object(snow, '_priority_waiters', 1):
+            with self.assertRaises(snow.QueryBusy):
+                snow._query_existing(conn, 'select 1', (), timeout=60)
+        self.assertTrue(snow._query_lock.acquire(blocking=False)); snow._query_lock.release()
+        self.assertEqual(snow._query_existing(conn, 'select 1', (), timeout=60, priority=True), [('ok',)])
+        self.assertEqual(snow._priority_waiters, 0)
+
     def test_worker_lifecycle_single_slot_and_recovery(self):
         self.page()
         with db.connect() as con:

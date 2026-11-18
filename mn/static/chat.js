@@ -51,6 +51,7 @@
         if (message.target) group.append(targetLink(message.target, message.target.ref + ' / revision ' + (message.target.revision ?? 'saved hash')));
         group.append(node('p', message.text, 'chat-text')); fragment.append(group);
       }
+      const live = liveBubble(); if (live) fragment.append(live);
       history.replaceChildren(fragment);
       if (older) history.scrollTop = top + history.scrollHeight - height;
       else history.scrollTop = stick ? history.scrollHeight : top;
@@ -62,6 +63,36 @@
       for (const message of result.messages) state.messages.set(message.sequence, message);
       if (older || state.before == null) { state.before = result.next_before; state.hasMore = result.has_more; }
       renderMessages(older); controls();
+    }
+    // Inline assistant placeholder while a turn runs (like Claude/CoCo): phase + elapsed time,
+    // and an inline error bubble if the turn ends without a reply.
+    function livePhase(turn) {
+      if (turn.state === 'queued') return 'Waiting for the model';
+      const last = state.lastEvent;
+      if (last === 'source_read') return 'Reading sources';
+      if (last === 'draft_section') return 'Drafting';
+      if (last === 'context_limited') return 'Thinking (context trimmed)';
+      return 'Thinking';
+    }
+    function liveBubble() {
+      const turn = state.turn;
+      if (!turn) return null;
+      const answered = [...state.messages.values()].some(message => message.role === 'assistant' && message.turn_id === turn.id);
+      if (['queued', 'running'].includes(turn.state)) {
+        state.liveSince ??= Date.now();
+        const group = node('article', null, 'chat-message chat-live');
+        const seconds = Math.floor((Date.now() - state.liveSince) / 1000);
+        const line = node('p', null, 'chat-text chat-thinking');
+        line.append(node('span', null, 'chat-dots'), node('span', livePhase(turn) + '… ' + seconds + 's'));
+        group.append(node('strong', 'Assistant'), line); return group;
+      }
+      state.liveSince = null;
+      if (['failed', 'interrupted', 'session_required'].includes(turn.state) && !answered) {
+        const group = node('article', null, 'chat-message chat-failed');
+        group.append(node('strong', 'Assistant'), node('p', (turn.state === 'session_required' ? 'Sign in to Snowflake, then Retry.' : 'No reply: ') + (turn.error || turn.state), 'chat-text chat-warning'));
+        return group;
+      }
+      return null;
     }
     function turnStatus() {
       const turn = state.turn;
@@ -86,7 +117,7 @@
           if (epoch !== state.epoch || state.turn?.id !== turnId || sequence !== state.pollSequence) return;
           for (const event of result.events) {
             const item = node('li', event.kind.replaceAll('_', ' ') + (event.payload.disclosure ? ': ' + event.payload.disclosure : ''));
-            find('chatProgress').append(item);
+            find('chatProgress').append(item); state.lastEvent = event.kind;
             if (['applied', 'mutation_conflict', 'edit_refused'].includes(event.kind)) mutationEvent(event, turnId);
           }
           state.eventAfter = result.next_after; more = result.has_more;
@@ -94,7 +125,8 @@
         turnStatus();
         await loadMessages();
       } catch (error) { if (epoch === state.epoch && sequence === state.pollSequence) status.textContent = 'Chat status unavailable; reconnecting. ' + error.message; }
-      if (epoch === state.epoch && sequence === state.pollSequence && state.turn?.id === turnId && ['queued', 'running'].includes(state.turn.state)) state.timer = delay(poll, 1500);
+      if (epoch === state.epoch && sequence === state.pollSequence && state.turn?.id === turnId && ['queued', 'running'].includes(state.turn.state)) state.timer = delay(poll, 1000);
+      else renderMessages();
     }
     async function navigate(target) {
       const navigation = ++state.navigation;
@@ -411,8 +443,8 @@
         const sent = state.pending.message;
         state.pending = null; stored('pending', '');
         if (composer.value === sent) { composer.value = ''; saveComposer(); }
-        state.turn = turn; state.eventAfter = 0; find('chatProgress').replaceChildren();
-        turnStatus(); await poll();
+        state.turn = turn; state.eventAfter = 0; state.lastEvent = null; state.liveSince = Date.now(); find('chatProgress').replaceChildren();
+        turnStatus(); renderMessages(); await poll();
       } catch (error) {
         if (epoch === state.epoch) {
           // A rejected HTTP request is known not to have queued; a lost response is unknown.
@@ -500,7 +532,8 @@
     };
     composer.oninput = saveComposer;
     find('chatForm').onsubmit = event => { event.preventDefault(); submit(); };
-    composer.onkeydown = event => { if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') { event.preventDefault(); submit(); } };
+    // Enter sends; Shift+Enter inserts a newline (IME composition is left alone).
+    composer.onkeydown = event => { if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) { event.preventDefault(); submit(); } };
     find('chatRetryRequest').onclick = () => submit(true);
     find('chatRefresh').onclick = () => act(async () => { if (!state.conversation) await start(); else { await loadMessages(); await poll(); if (state.target && !state.routing) await navigate(state.target); } });
     find('chatOlder').onclick = () => act(() => loadMessages(true));

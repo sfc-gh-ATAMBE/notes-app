@@ -385,7 +385,10 @@ function todoRenderItems(focusId, focusEnd = true) {
   todo.el.classList.toggle('todo-preview', preview);
   todo.el.querySelector('.slack-status').hidden = view.dataset.tab === 'home';
   $('.todo-see-more', todo.el).hidden = !preview;
-  const shown = urgencyOrder(scoped.filter((t) => !t.done && !isSnoozed(t))), snoozed = preview ? [] : scoped.filter(isSnoozed);
+  const ordered = urgencyOrder(scoped.filter((t) => !t.done && !isSnoozed(t)));
+  // Blank (untitled) TODOs always sit below populated ones.
+  const shown = [...ordered.filter((t) => (t.title || '').trim()), ...ordered.filter((t) => !(t.title || '').trim())];
+  const snoozed = preview ? [] : scoped.filter(isSnoozed);
   const completed = scoped.filter((t) => t.done).sort((a, b) => (b.done_at || 0) - (a.done_at || 0));
   const wasOpen = $("details.snoozed", box)?.open;
   $('.todo-archive', todo.el).href = workspaceUI.key ? `#/w/${encodeURIComponent(workspaceUI.key)}/archive` : '#/archive';

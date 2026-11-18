@@ -20,6 +20,8 @@ _connect_lock = threading.Lock()
 _signin_lock = threading.Lock()
 _signin_status = 'idle'
 _query_lock = threading.Lock()
+_priority_lock = threading.Lock()
+_priority_waiters = 0  # User-facing callers (chat) waiting for the slot; background work yields.
 _conns = {}
 
 
@@ -101,9 +103,10 @@ def start_signin():
 
 
 def complete_existing(prompt: str, model: str | None = None, max_tokens: int = 8192,
-                      *, timeout: int | None = None, slot_wait: float | None = None) -> str:
+                      *, timeout: int | None = None, slot_wait: float | None = None, priority=False) -> str:
     try:
-        return complete(prompt, model, max_tokens, existing_session_only=True, timeout=timeout, slot_wait=slot_wait)
+        return complete(prompt, model, max_tokens, existing_session_only=True, timeout=timeout,
+                        slot_wait=slot_wait, priority=priority)
     except snowflake.connector.Error as exc:
         if str(getattr(exc, 'sqlstate', '')).startswith(('08', '28')) or getattr(exc, 'errno', None) in (390110, 390111, 390112, 390114):
             with _lock:
@@ -113,14 +116,15 @@ def complete_existing(prompt: str, model: str | None = None, max_tokens: int = 8
 
 
 def complete(prompt: str, model: str | None = None, max_tokens: int = 8192,
-             *, existing_session_only=False, timeout=None, slot_wait=None) -> str:
+             *, existing_session_only=False, timeout=None, slot_wait=None, priority=False) -> str:
     cfg = config.load()
     if existing_session_only:
         with _lock:
             conn = _conns.get(cfg["snowflake_role"])
             if conn is None or conn.is_closed():
                 raise SessionRequired("Sign in to Snowflake to enable Slack suggestions.")
-        query = lambda role, sql, params: _query_existing(conn, sql, params, timeout=timeout, slot_wait=slot_wait)
+        query = lambda role, sql, params: _query_existing(conn, sql, params, timeout=timeout,
+                                                                slot_wait=slot_wait, priority=priority)
     else:
         query = _query
     rows = query(
@@ -135,12 +139,29 @@ def complete(prompt: str, model: str | None = None, max_tokens: int = 8192,
     return out
 
 
-def _query_existing(conn, sql, params, *, timeout=None, slot_wait=None):
+def _query_existing(conn, sql, params, *, timeout=None, slot_wait=None, priority=False):
     # Never reconnect here: even an expired session must fail without opening an SSO browser.
     # Background jobs give up quickly (5s); user-facing work like summaries may wait longer.
+    # Priority callers (interactive chat) jump the queue: a background caller that wins the
+    # lock while one is waiting hands it back instead of running.
+    global _priority_waiters
     wait = slot_wait if slot_wait is not None else (min(timeout, 5) if timeout is not None else 5)
-    if not _query_lock.acquire(timeout=wait):
-        raise QueryBusy('Existing-session query slot is busy')
+    if priority:
+        with _priority_lock:
+            _priority_waiters += 1
+        try:
+            acquired = _query_lock.acquire(timeout=wait)
+        finally:
+            with _priority_lock:
+                _priority_waiters -= 1
+        if not acquired:
+            raise QueryBusy('Existing-session query slot is busy')
+    else:
+        if not _query_lock.acquire(timeout=wait):
+            raise QueryBusy('Existing-session query slot is busy')
+        if _priority_waiters:
+            _query_lock.release()
+            raise QueryBusy('Existing-session query slot yielded to interactive chat')
     cur = None
     try:
         cur = conn.cursor()
