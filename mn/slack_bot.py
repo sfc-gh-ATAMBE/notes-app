@@ -364,7 +364,11 @@ def run():
     creds = credentials()
     missing = [k for k in ('bot-token', 'app-token', 'owner-id') if not creds[k]]
     if missing:
-        raise SystemExit(f"Missing Slack credentials: {', '.join(missing)}. Run: mn slackbot setup")
+        log.info('No Slack app credentials (%s); running relay mode over Nova', ', '.join(missing))
+        from . import slack_relay
+        stop = threading.Event()
+        threading.Thread(target=nightly_backup, args=(stop,), daemon=True, name='mn-backup').start()
+        return slack_relay.run()
     setup()
     stop = threading.Event()
     threading.Thread(target=nightly_backup, args=(stop,), daemon=True, name='mn-backup').start()
