@@ -401,9 +401,23 @@ def editor_activity(mid, base_revision):
 
 def authored_sources(con, mid):
     originals = [json.loads(row['payload_json']) for row in con.execute("select payload_json from meeting_document_sources where meeting_id=? and kind in ('authored','authored_overlay') order by created_at,id", (mid,))]
+    # Generated revisions are captured too, so the blocks a generation wrote (including the
+    # stale "retained" copies older generations made) would echo back as authored notes.
+    # Skip captures of a block exactly as an earlier generated revision left it.
+    text = lambda node: richdoc.to_markdown({'type': 'doc', 'content': [node]}, plain=True).strip()
+    echoes = {}
+    for row in con.execute("select revision,body_json from meeting_document_revisions where meeting_id=? and kind='generated'", (mid,)):
+        for node in blocks(json.loads(row['body_json'])):
+            pair = (node.get('attrs', {}).get('blockId'), text(node))
+            echoes[pair] = min(echoes.get(pair, row['revision']), row['revision'])
+    # Snapshots are captured on every save, so one block yields one entry per keystroke
+    # burst. Only the latest capture of each block is the user's note.
     unique = {}
     for item in originals:
-        unique.setdefault(fingerprint([item['block'], item.get('structure')]), item)
+        key = item['block'].get('attrs', {}).get('blockId') or fingerprint([item['block'], item.get('structure')])
+        if item.get('provenance') != 'user_edit_of_generated' and echoes.get((key, text(item['block'])), float('inf')) <= item['revision']:
+            continue
+        unique[key] = item
     return list(unique.values())
 
 

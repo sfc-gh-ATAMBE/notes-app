@@ -125,6 +125,19 @@ class SynthesisTest(DocumentTest):
         with patch.object(snow, 'complete_existing', side_effect=model), patch.object(snow, '_conn', side_effect=AssertionError('No SSO')):
             return summarize.summarize(self.mid)
 
+    def test_typing_snapshots_collapse_to_latest_block_text(self):
+        current = self.ready('We l')
+        for text in ('We lock', 'We lock a forecast each month.'):
+            body = copy.deepcopy(current['body'])
+            list(documents.blocks(body))[0]['content'] = [{'type': 'text', 'text': text}]
+            current = documents.update(self.mid, current['revision'], body)
+        self.generate(markdown='## Forecasts\n\nWe lock a forecast each month.\n\n## Next steps\n\nNo next steps were stated.')
+        text = documents.markdown(documents.read(self.mid)['body'])
+        self.assertNotIn('Retained handwritten', text)
+        self.assertNotIn('We l\n', text)
+        self.assertEqual(text.count('We lock a forecast each month.'), 1)
+        self.assertFalse([node for node in documents.read(self.mid)['body']['content'] if node['type'] == 'paragraph' and not node.get('content')])
+
     def test_immutable_history_restore_and_original_resources(self):
         current = self.ready()
         before = documents.revision(self.mid, current['revision'])['body']

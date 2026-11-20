@@ -234,7 +234,10 @@ def synthesize_document(mid, snapshot, meeting, cfg):
         if notes:
             with db.connect() as con:
                 documents.retain_source(con, mid, 'name_resolution_notes', {'generation': snapshot['document']['generation'], **notes})
-    body = documents.annotate(richdoc.from_markdown(text), {'kind': 'generated', 'authoredAt': time.time(),
+    parsed = richdoc.from_markdown(text)
+    # The line-preserving parser turns markdown blank-line separators into empty paragraphs.
+    parsed['content'] = [node for node in parsed['content'] if node['type'] != 'paragraph' or node.get('content')] or [{'type': 'paragraph'}]
+    body = documents.annotate(parsed, {'kind': 'generated', 'authoredAt': time.time(),
                  'sourceRefs': ['transcript:' + mid + ':' + snapshot['source']]})
     plain = richdoc.to_markdown(body, plain=True)
     coverage, retained = [], []
