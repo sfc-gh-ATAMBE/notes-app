@@ -189,6 +189,17 @@ def static(name: str):
     return FileResponse(p, headers={"Cache-Control": "no-cache"})
 
 
+@app.get("/files/{name}")
+def resource_file(name: str):
+    from . import resource_files
+    p = resource_files.resolve(name)
+    if not p:
+        raise HTTPException(404)
+    # Sandbox: an attached HTML file renders but cannot script the app origin/API.
+    return FileResponse(p, headers={"Content-Security-Policy": "sandbox; default-src 'self' data: 'unsafe-inline'",
+                                    "Cache-Control": "no-cache"})
+
+
 @app.get("/api/state")
 def state():
     presented = {'hidden_upcoming': []}

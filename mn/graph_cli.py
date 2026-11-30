@@ -103,7 +103,10 @@ def add_parser(sub):
     sh = gs.add_parser('show'); sh.add_argument('collection', choices=COLLECTIONS); sh.add_argument('id')
     gs.add_parser('workstreams', help='list workstream ids for workstream:<id> refs')
     fu = gs.add_parser('find-url', help='check whether a resource with this URL already exists'); fu.add_argument('url')
-    ar = gs.add_parser('add-resource'); ar.add_argument('--title', required=True); ar.add_argument('--url', required=True)
+    fu.add_argument('--file', action='store_true', help='treat the argument as a local file path')
+    ar = gs.add_parser('add-resource'); ar.add_argument('--title', required=True)
+    src = ar.add_mutually_exclusive_group(required=True)
+    src.add_argument('--url'); src.add_argument('--file', help='local file; copied into the app and served at /files/...')
     ar.add_argument('--kind', required=True, choices=RESOURCE_KINDS); ar.add_argument('--description')
     for name in ('add-client', 'add-concept'):
         p = gs.add_parser(name); p.add_argument('--title', required=True); p.add_argument('--description')
@@ -161,9 +164,19 @@ def _run(a):
         rows = [s for s in call('GET', '/api/workstreams') if a.json or not s.get('archived_effective')]
         return rows if a.json else [f"workstream:{s['id']}  {s['name']}" for s in rows]
     if c == 'find-url':
+        if a.file:
+            from . import resource_files
+            return find_url(resource_files.url(resource_files.store(a.url)))
         return find_url(a.url)
     if c == 'add-resource':
-        return create('resources', {'title': a.title, 'url': a.url, 'kind': a.kind, 'description': a.description})
+        url = a.url
+        if a.file:
+            from . import resource_files
+            try:
+                url = resource_files.url(resource_files.store(a.file))
+            except (OSError, ValueError) as exc:
+                raise GraphError(str(exc)) from None
+        return create('resources', {'title': a.title, 'url': url, 'kind': a.kind, 'description': a.description})
     if c in ('add-client', 'add-concept'):
         return create(c.split('-')[1] + 's', {'title': a.title, 'description': a.description})
     if c == 'link':
