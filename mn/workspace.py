@@ -7,8 +7,12 @@ import uuid
 
 from . import db, richdoc
 
-SEEDS = (("atlas", "Atlas"), ("finance-suite", "Finance Suite"),
-         ("forecast-review", "Forecast Review"), ("entity-resolution", "Entity Resolution"), ("other", "Other"))
+def seeds():
+    """Workstreams created in a new workspace: config ``workstreams`` plus "Other"."""
+    from . import config
+    names = [n.strip() for n in config.peek().get("workstreams") or [] if n.strip()]
+    pairs = [(re.sub(r"[^a-z0-9]+", "-", n.casefold()).strip("-"), n) for n in names]
+    return tuple(p for p in pairs if p[0] and p[0] != "other") + (("other", "Other"),)
 STATUSES = ("Not started", "In progress", "Blocked", "Done")
 
 
@@ -19,7 +23,7 @@ class Conflict(Exception):
 
 def classify(title):
     title = re.sub(r"[^a-z0-9]+", " ", str(title).casefold()).strip()
-    matches = {key for key, name in SEEDS if re.search(r"\b" + re.escape(name.casefold()) + r"\b", title)}
+    matches = {key for key, name in seeds() if re.search(r"\b" + re.escape(name.casefold()) + r"\b", title)}
     return next(iter(matches)) if len(matches) == 1 else "other"
 
 
@@ -54,7 +58,7 @@ def migrate(con):
     if con.execute("select 1 from meta where key='workspace_v1'").fetchone():
         return
     now = time.time()
-    for key, name in SEEDS:
+    for key, name in seeds():
         con.execute("insert or ignore into workstreams(id,name,created_at,updated_at) values(?,?,?,?)", (key, name, now, now))
     for row in con.execute("select id,title from meetings where workstream_id is null and workstream_manual=0").fetchall():
         con.execute("update meetings set workstream_id=? where id=?", (classify(row["title"]), row["id"]))

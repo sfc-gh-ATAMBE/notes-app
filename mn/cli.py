@@ -14,6 +14,8 @@
                                 view or edit the local knowledge graph via the running app
   mn serve                      run the local app
   mn install | uninstall        start the app at login (launchd) / remove that
+  mn init                       set your name and email (used in transcripts and bylines)
+  mn doctor [--json]            check this Mac's setup and print fixes
 """
 import argparse
 import json
@@ -105,6 +107,9 @@ def main(argv=None):
     zm = sub.add_parser("zoom"); zm.add_argument("id")
     sub.add_parser("serve")
     sub.add_parser("install")
+    dr = sub.add_parser("doctor", help="check setup and print fixes"); dr.add_argument("--json", action="store_true")
+    it = sub.add_parser("init", help="set your name and email")
+    it.add_argument("--name"); it.add_argument("--email"); it.add_argument("--yes", action="store_true")
     sub.add_parser("uninstall")
     ci = sub.add_parser("calendar-import", help="import the calendar snapshot written by the CoCo automation")
     ci.add_argument("file", nargs="?", help="JSON file (default ~/MeetingNotes/calendar.incoming.json)")
@@ -154,6 +159,12 @@ def main(argv=None):
         db.init()
         print(json.dumps(publish.verify_image_route(confirm=True), indent=2))
         return 0
+    if a.cmd == "doctor":
+        from . import doctor
+        return doctor.doctor(a.json)
+    if a.cmd == "init":
+        from . import doctor
+        return doctor.init(a.name, a.email, interactive=not a.yes)
     if a.cmd == "install":
         return install()
     if a.cmd == "uninstall":

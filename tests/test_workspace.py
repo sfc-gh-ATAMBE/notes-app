@@ -35,7 +35,7 @@ class WorkspaceTest(unittest.TestCase):
         con.execute("insert into todos(id,title,meeting_id,created_at,updated_at) values('legacy-task','Unknown task','legacy',3,4)")
         con.commit(); con.close()
         db.init(); db.init()
-        self.assertEqual({row['name'] for row in workspace.stream_list()}, {name for _, name in workspace.SEEDS})
+        self.assertEqual({row['name'] for row in workspace.stream_list()}, {name for _, name in workspace.seeds()})
         self.assertEqual(db.get_meeting('legacy')['workstream_id'], 'forecast-review')
         self.assertEqual(db.list_todos('active')[0]['workstream_id'], 'forecast-review')
         note = db.get_notes('legacy')[0]

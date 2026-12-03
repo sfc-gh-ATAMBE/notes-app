@@ -13,6 +13,8 @@ DEFAULTS = {
     "my_names": [],
     "my_email": "",
     "my_label": "Me",
+    # Workstreams created for a new workspace (an "Other" catch-all is always added).
+    "workstreams": [],
     "remind_minutes_before": 1,
     "poll_seconds": 60,
     "port": 8765,
@@ -52,6 +54,14 @@ def load() -> dict:
         CONFIG_PATH.chmod(0o600)
     cfg = {**DEFAULTS, **json.loads(CONFIG_PATH.read_text())}
     return cfg
+
+
+def peek() -> dict:
+    """Settings without creating the data directory or config file."""
+    try:
+        return {**DEFAULTS, **json.loads(CONFIG_PATH.read_text())}
+    except (OSError, ValueError):
+        return dict(DEFAULTS)
 
 
 def meeting_dir(meeting_id: str) -> Path:
