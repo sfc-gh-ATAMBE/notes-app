@@ -434,7 +434,7 @@ class ExecutionTest(unittest.TestCase):
         root = Path(self.temp.name)
         snow = root / '.snowflake'
         snow.mkdir()
-        (snow / 'connections.toml').write_text('[myorg-myaccount]\nauthenticator="externalbrowser"\n')
+        (snow / 'connections.toml').write_text(f'[{acp.CONNECTION}]\nauthenticator="externalbrowser"\n')
         with patch.object(acp.Path, 'home', return_value=root), patch.dict('os.environ', {}, clear=True), patch.object(acp.Client, 'launch') as launch:
             result = acp.probe(root)
         self.assertEqual(result['state'], 'setup_blocked')

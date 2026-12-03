@@ -15,7 +15,6 @@ from . import calendar_sync, config, db
 
 log = logging.getLogger("mn")
 
-MPK = "US-CA-Example City"
 HF_KEYCHAIN = "meeting-notes-hf"
 DIRECTORY_TTL = 30 * 86400
 PLATFORM_OVERLAP = 0.6       # share of a cluster's speech a Zoom name must cover
@@ -59,11 +58,13 @@ def locations(emails):
         rows = {r["email"]: r for r in con.execute(
             f"select * from employee_locations where email in ({','.join('?' * len(emails))})", emails)}
     stale = [e for e in emails if e not in rows or now - (rows[e]["fetched_at"] or 0) > DIRECTORY_TTL]
-    if stale:
+    cfg = config.load()
+    from . import snow
+    table = snow._object_name(cfg.get("employee_directory_table"))
+    if stale and table:
         try:
-            from . import snow
-            found = dict(snow._query(config.load()["snowflake_role"],
-                "select lower(employee_email), employee_location from HR_DB.DIRECTORY.EMPLOYEES "
+            found = dict(snow._query(cfg["snowflake_role"],
+                f"select lower(employee_email), employee_location from {table} "
                 f"where is_employee_active and lower(employee_email) in ({','.join(['%s'] * len(stale))})",
                 stale))
             with db.connect() as con:
@@ -74,6 +75,10 @@ def locations(emails):
         except Exception:
             log.exception("employee directory lookup failed")
     return {e: (rows[e]["location"] if e in rows else None) for e in emails}
+
+
+def office_location():
+    return (config.load().get("office_location") or "").strip()
 
 
 def decide_mic(m, events=None, lookup=locations):
@@ -95,12 +100,15 @@ def decide_mic(m, events=None, lookup=locations):
               and (p.get("response") == "accepted" or p.get("organizer"))]
     if len(others) <= 1:
         return "me", "Office day, one other participant"
+    office = office_location()
+    if not office:
+        return "unsure", "Office day; set your office location in settings to detect shared rooms"
     locs = lookup([p["email"] for p in others])
-    mpk = [e for e, loc in locs.items() if loc == MPK]
-    if mpk:
-        return "room", f"Office day; {mpk[0]} is also based in MPK"
+    same = [e for e, loc in locs.items() if loc == office]
+    if same:
+        return "room", f"Office day; {same[0]} is also based in your office"
     if all(locs.values()):
-        return "me", "Office day; no other participant is based in MPK"
+        return "me", "Office day; no other participant is based in your office"
     return "unsure", "Office day; some participants' offices are unknown"
 
 

@@ -42,8 +42,8 @@ def _conn(role):
                     if spcs.exists() else dict(connection_name=cfg["snowflake_connection"]))
             c = snowflake.connector.connect(
                 **auth,
-                role=role,
-                warehouse=cfg["snowflake_warehouse"],
+                # Empty role/warehouse fall back to the connection's own defaults.
+                **{k: v for k, v in (("role", role), ("warehouse", cfg["snowflake_warehouse"])) if v},
                 client_store_temporary_credential=True,
                 session_parameters={"QUERY_TAG": "meeting-notes"},
             )
@@ -198,6 +198,12 @@ def _hms(s):
         return None
 
 
+def _object_name(name):
+    """A configured DB.SCHEMA.OBJECT name, validated before it is put into SQL."""
+    name = (name or "").strip()
+    return name if re.fullmatch(r"[A-Za-z_][\w$]*(\.[A-Za-z_][\w$]*){0,2}", name) else ""
+
+
 def find_zoom_transcript(start_ts: float, end_ts: float | None, title: str, my_names,
                          *, meeting_id=None, recording_start=None):
     """Read only a pinned meeting ID and unambiguous recording occurrence.
@@ -211,6 +217,9 @@ def find_zoom_transcript(start_ts: float, end_ts: float | None, title: str, my_n
     if end_ts is None or end_ts <= start_ts:
         raise postmeeting.ImportUnavailable('completed_meeting_interval_required')
     cfg = config.load()
+    view = _object_name(cfg.get('zoom_transcript_view'))
+    if not view:
+        raise postmeeting.ImportUnavailable('zoom_transcripts_not_configured')
     with _lock:
         conn = _conns.get(cfg['zoom_role'])
         if conn is None or conn.is_closed():
@@ -225,9 +234,9 @@ def find_zoom_transcript(start_ts: float, end_ts: float | None, title: str, my_n
     end = datetime.fromtimestamp(end_ts, timezone.utc).replace(tzinfo=None)
     # A bounded candidate inventory is not a title search. Prefer an already pinned
     # occurrence; otherwise inspect all candidate clocks and reject multiple overlaps.
-    rows = read("""
+    rows = read(f"""
         select meeting_id, recording_start_ts, max(snapshot_at)
-        from ZOOM_DB.ZOOM.TRANSCRIPT_VW
+        from {view}
         where meeting_id = ? and recording_start_ts between ? and ?
         group by 1, 2 order by recording_start_ts limit 21
     """, (meeting_id, start - timedelta(hours=12), end))
@@ -239,9 +248,9 @@ def find_zoom_transcript(start_ts: float, end_ts: float | None, title: str, my_n
             raise postmeeting.ImportUnavailable('meeting_identity_mismatch')
         if recording_start is not None and postmeeting.epoch(rec_start) != postmeeting.epoch(recording_start):
             continue
-        lines = read("""
+        lines = read(f"""
             select transcript_start_time, transcript_end_time, transcript
-            from ZOOM_DB.ZOOM.TRANSCRIPT_VW
+            from {view}
             where meeting_id = ? and recording_start_ts = ? and snapshot_at = ?
             order by transcript_start_time, transcript_end_time limit 20001
         """, (zid, rec_start, snap))
@@ -261,10 +270,13 @@ def find_zoom_transcript(start_ts: float, end_ts: float | None, title: str, my_n
 def find_zoom_summary(zoom_meeting_id: str, start_ts: float):
     """Zoom AI Companion summary for that occurrence, if Zoom generated one."""
     cfg = config.load()
+    view = _object_name(cfg.get("zoom_summary_view"))
+    if not view:
+        return None
     start = datetime.fromtimestamp(start_ts, timezone.utc)
-    rows = _query(cfg["zoom_role"], """
+    rows = _query(cfg["zoom_role"], f"""
         select summary_overview, summary_details, next_steps, summary_content
-        from ZOOM_DB.ZOOM.SUMMARY_VW
+        from {view}
         where id = ? and meeting_start_time between dateadd(minute, -30, ?::timestamp_tz) and dateadd(minute, 30, ?::timestamp_tz)
         order by summary_last_modified_time desc limit 1
     """, (zoom_meeting_id, start.isoformat(), start.isoformat()))

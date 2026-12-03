@@ -89,7 +89,7 @@ class EvidenceTest(unittest.TestCase):
 
 class OccurrenceTest(unittest.TestCase):
     def setUp(self):
-        self.cfg = {'zoom_role': 'fixture'}
+        self.cfg = {'zoom_role': 'fixture', 'zoom_transcript_view': 'FIXTURE_DB.ZOOM.TRANSCRIPT_VW'}
         self.conn = Mock()
         self.conn.is_closed.return_value = False
         self.start = datetime.fromtimestamp(100, timezone.utc).replace(tzinfo=None)

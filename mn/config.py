@@ -9,16 +9,25 @@ PROJECT_DIR = Path(__file__).resolve().parent.parent
 DEFAULTS = {
     # Google Calendar > Settings > your calendar > "Secret address in iCal format"
     "ics_url": "",
-    "my_names": ["Arjun", "Arjun Tambe"],
-    "my_email": "arjun.tambe@example.com",
-    "my_label": "Arjun",
+    # Who "me" is in transcripts, bylines and calendar events. Filled in by bin/setup.
+    "my_names": [],
+    "my_email": "",
+    "my_label": "Me",
     "remind_minutes_before": 1,
     "poll_seconds": 60,
     "port": 8765,
-    "snowflake_connection": "snowhouse",
+    "snowflake_connection": "default",
     "snowflake_role": "PUBLIC",
-    "snowflake_warehouse": "COMPUTE_WH",
-    "zoom_role": "ZOOM_READER",
+    "snowflake_warehouse": "",
+    # Optional organization-specific sources. Empty disables the feature.
+    "zoom_role": "",
+    "zoom_transcript_view": "",     # DB.SCHEMA.VIEW of Zoom transcripts
+    "zoom_summary_view": "",        # DB.SCHEMA.VIEW of Zoom AI summaries
+    "employee_directory_table": "", # table with employee_email, employee_location, is_employee_active
+    "office_location": "",          # your office as named in that table; enables in-room mic detection
+    "nova_base_url": "",            # Nova MCP gateway (Snowflake-internal)
+    "cortex_binary": "",            # Cortex Code CLI for task execution; empty = `cortex` on PATH
+    "cortex_connection": "",        # empty = snowflake_connection
     "llm_model": "claude-sonnet-4-5",
     "whisper_model": "mlx-community/whisper-large-v3-turbo",
     "whisper_language": "en",  # forced; auto-detect hallucinates foreign "thank you"s on silence

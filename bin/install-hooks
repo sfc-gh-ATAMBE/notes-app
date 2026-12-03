@@ -1,0 +1,18 @@
+#!/bin/sh
+# Installs a pre-commit hook that blocks secrets and personal identifiers.
+# Add your own private terms (colleague/customer names, internal hosts) to
+# ~/.config/meeting-notes/privacy-patterns.txt, one regex per line.
+set -e
+DIR="$(cd "$(dirname "$0")/.." && pwd)"
+HOOK="$(git -C "$DIR" rev-parse --git-path hooks)/pre-commit"
+cat > "$HOOK" <<'HOOK'
+#!/bin/sh
+python3 scripts/privacy_scan.py --staged || exit 1
+if command -v gitleaks >/dev/null 2>&1; then
+  gitleaks git --staged --no-banner --redact || exit 1
+else
+  echo "pre-commit: gitleaks not installed; only privacy_scan ran (brew install gitleaks)" >&2
+fi
+HOOK
+chmod +x "$HOOK"
+echo "installed $HOOK"

@@ -20,8 +20,6 @@ class Conflict(Exception):
 def classify(title):
     title = re.sub(r"[^a-z0-9]+", " ", str(title).casefold()).strip()
     matches = {key for key, name in SEEDS if re.search(r"\b" + re.escape(name.casefold()) + r"\b", title)}
-    if re.search(r"\bnorth ?wind\b", title):
-        matches.add("forecast-review")
     return next(iter(matches)) if len(matches) == 1 else "other"
 
 

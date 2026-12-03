@@ -52,6 +52,17 @@ create table if not exists prep (
 COLUMNS = (("fingerprint", "text"), ("event_id", "text"), ("built_at", "real"))
 
 
+def cfg_names():
+    """The owner's own names; never useful as Drive search words."""
+    return config.load().get("my_names") or []
+
+
+def own_domain():
+    """'@company.com' from my_email; people outside it are external guests."""
+    email = config.load().get("my_email") or ""
+    return "@" + email.rsplit("@", 1)[1].lower() if "@" in email else "@\0"
+
+
 def init():
     with db.connect() as con:
         con.executescript(SCHEMA)
@@ -164,7 +175,7 @@ def src_slack(ev, ctx):
     after = (datetime.now(timezone.utc) - timedelta(days=LOOKBACK_DAYS)).strftime("%Y-%m-%d")
     items = []
     for p in ctx["people"][:MAX_PEOPLE]:
-        if not p["email"].endswith("@example.com"):
+        if not p["email"].lower().endswith(own_domain()):
             continue  # external guests aren't in our Slack
         try:
             uid, name = _slack_user(s, p)
@@ -195,7 +206,7 @@ def src_drive(ev, ctx):
     since = (datetime.now(timezone.utc) - timedelta(days=LOOKBACK_DAYS)).strftime("%Y-%m-%dT%H:%M:%S")
     words = [w for w in re.findall(r"[A-Za-z][A-Za-z0-9]{3,}", ev["title"])
              if w.lower() not in {"meeting", "sync", "weekly", "daily", "standup", "with", "snowflake", "call", "chat",
-                                  "arjun", "tambe"}]
+                                  *(p.lower() for n in cfg_names() for p in n.split())}]
     # The connector rejects fullText (content) search; name and owner filters are supported.
     queries = []
     if words:

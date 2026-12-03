@@ -380,9 +380,20 @@ def run():
         stop.set()
 
 
+def manifest():
+    """Slack app manifest named after the configured owner."""
+    from . import identity
+    label = identity.owner_label()
+    handle = re.sub(r"[^a-z0-9]+", "-", label.lower()).strip("-") or "my"
+    return {**MANIFEST,
+            "display_information": {"name": f"{label}'s Notes",
+                                    "description": f"Personal assistant connected to {label}'s meeting notes"},
+            "features": {**MANIFEST["features"], "bot_user": {"display_name": f"{handle}-notes", "always_online": True}}}
+
+
 MANIFEST = {
-    "display_information": {"name": "Arjun's Notes", "description": "Personal assistant connected to Arjun's meeting notes"},
-    "features": {"bot_user": {"display_name": "arjun-notes", "always_online": True},
+    "display_information": {"name": "My Notes", "description": "Personal assistant connected to my meeting notes"},
+    "features": {"bot_user": {"display_name": "my-notes", "always_online": True},
                  "app_home": {"messages_tab_enabled": True, "messages_tab_read_only_enabled": False}},
     "oauth_config": {"scopes": {
         "bot": ["app_mentions:read", "chat:write", "im:history", "im:write", "im:read", "reactions:write",

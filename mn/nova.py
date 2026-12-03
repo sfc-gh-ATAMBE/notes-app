@@ -23,8 +23,21 @@ import urllib.request
 
 log = logging.getLogger("mn")
 
-BASE = "https://nova.example.com"
-OAUTH = BASE + "/oauth"
+
+
+def base():
+    """Nova gateway URL from settings (``nova_base_url``). Empty means Nova is not used."""
+    from . import config
+    return (config.load().get("nova_base_url") or "").rstrip("/")
+
+
+def enabled():
+    return base().startswith("https://")
+
+
+def _oauth():
+    return base() + "/oauth"
+
 PORT = 8766
 REDIRECT = f"http://127.0.0.1:{PORT}/callback"
 SERVERS = {  # short name -> (Nova server path, Keychain service)
@@ -45,7 +58,7 @@ class LoginRequired(Exception):
 
 
 def mcp_url(server):
-    return f"{BASE}/v2/profile/default-profile/{SERVERS[server][0]}/mcp"
+    return f"{base()}/v2/profile/default-profile/{SERVERS[server][0]}/mcp"
 
 
 # ---------------------------------------------------------------- token storage (Keychain)
@@ -93,6 +106,8 @@ def _store(server, tok, client_id, old=None):
 
 
 def connected(server):
+    if not enabled():
+        return False
     tok = _load_tokens(server)
     return bool(tok and tok.get("refresh_token"))
 
@@ -138,9 +153,11 @@ def start_signin(server):
 
 def login(server, open_browser=True, wait=300):
     """One-time interactive sign-in for one Nova server. Returns when tokens are stored."""
+    if not enabled():
+        raise LoginRequired("Nova is not configured (set nova_base_url in settings)")
     resource = mcp_url(server)
     with _login_lock:  # one loopback listener at a time
-        _, reg = _post(OAUTH + "/register", {
+        _, reg = _post(_oauth() + "/register", {
             "client_name": f"Meeting Notes (local app, {server})", "redirect_uris": [REDIRECT],
             "grant_types": ["authorization_code", "refresh_token"], "response_types": ["code"],
             "token_endpoint_auth_method": "none"})
@@ -165,7 +182,7 @@ def login(server, open_browser=True, wait=300):
 
         srv = http.server.HTTPServer(("127.0.0.1", PORT), Handler)
         srv.timeout = 5
-        url = OAUTH + "/authorize?" + urllib.parse.urlencode({
+        url = _oauth() + "/authorize?" + urllib.parse.urlencode({
             "response_type": "code", "client_id": client_id, "redirect_uri": REDIRECT, "state": state,
             "code_challenge": challenge, "code_challenge_method": "S256", "resource": resource})
         if open_browser:
@@ -178,7 +195,7 @@ def login(server, open_browser=True, wait=300):
             srv.server_close()
         if "code" not in got:
             raise RuntimeError(f"{server} sign-in did not complete: {got.get('error', 'timed out')}")
-        _, tok = _post(OAUTH + "/token", {"grant_type": "authorization_code", "code": got["code"],
+        _, tok = _post(_oauth() + "/token", {"grant_type": "authorization_code", "code": got["code"],
                                           "redirect_uri": REDIRECT, "client_id": client_id,
                                           "code_verifier": verifier, "resource": resource}, form=True)
         _store(server, json.loads(tok), client_id)
@@ -193,7 +210,7 @@ def access_token(server, *, timeout=60):
     if not tok.get("refresh_token"):
         raise LoginRequired(f"no refresh token; run: mn connect {server}")
     try:
-        _, r = _post(OAUTH + "/token", {"grant_type": "refresh_token", "refresh_token": tok["refresh_token"],
+        _, r = _post(_oauth() + "/token", {"grant_type": "refresh_token", "refresh_token": tok["refresh_token"],
                                         "client_id": tok["client_id"], "resource": mcp_url(server)}, form=True, timeout=timeout)
     except urllib.error.HTTPError as e:
         if e.code in (400, 401):

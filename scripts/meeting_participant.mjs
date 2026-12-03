@@ -7,7 +7,7 @@ import os from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
 
-export const ASSISTANT_NAME = "Arjun's Notes Assistant";
+export const ASSISTANT_NAME = process.env.MN_ASSISTANT_NAME || "Meeting Notes Assistant";
 export const OFF_LABELS = {
   microphone: /^Turn on microphone(?:\s*\(.*\))?$/i,
   camera: /^Turn on camera(?:\s*\(.*\))?$/i,

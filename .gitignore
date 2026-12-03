@@ -18,3 +18,15 @@ bin/resource-secrets-helper
 calendar*.json
 bin/mn-capture.new
 bin/mn-capture.old
+
+# Personal dev notes and local-only config (never publish)
+TODO.md
+config.local.json
+.env*
+*.log
+
+# Audio and other meeting data
+*.mp3
+*.flac
+*.db-shm
+*.db-wal

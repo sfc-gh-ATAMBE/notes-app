@@ -30,7 +30,7 @@ class WorkspaceTest(unittest.TestCase):
         db.DB_PATH.unlink()
         con = sqlite3.connect(db.DB_PATH)
         con.executescript(db.SCHEMA)
-        con.execute("insert into meetings(id,title,created_at) values('legacy','North Wind review',1)")
+        con.execute("insert into meetings(id,title,created_at) values('legacy','Forecast Review sync',1)")
         con.execute("insert into notes(meeting_id,offset_s,text,created_at) values('legacy',12.5,'**bold** ++under++ [link](https://example.org)',2)")
         con.execute("insert into todos(id,title,meeting_id,created_at,updated_at) values('legacy-task','Unknown task','legacy',3,4)")
         con.commit(); con.close()
@@ -49,7 +49,7 @@ class WorkspaceTest(unittest.TestCase):
     def test_title_classification(self):
         for title, expected in [('Atlas kickoff', 'atlas'), ('Finance Suite', 'finance-suite'),
                                 ('Forecast Review Workshop', 'forecast-review'), ('Entity Resolution', 'entity-resolution'),
-                                ('Northwind', 'forecast-review'), ('North Wind', 'forecast-review'),
+                                ('Northwind', 'other'),
                                 ('Atlas Finance Suite', 'other'), ('Globex', 'other'), ('Workshop', 'other'),
                                 ('Unknown', 'other'), ('Atlasser', 'other')]:
             self.assertEqual(workspace.classify(title), expected)

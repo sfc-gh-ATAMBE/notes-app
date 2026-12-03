@@ -1,10 +1,10 @@
 #!/bin/bash
 # Deploy Meeting Notes + Slack bot to SPCS once the pool, image repository and EAI are approved.
-# Usage: deploy/deploy.sh DB SCHEMA POOL REPO_URL EAI   (e.g. TEMP ATAMBE ATAMBE_POOL <org-acct>.registry.snowflakecomputing.com/temp/atambe/repo MN_SLACK_EAI)
-# Needs: docker, the `snow` CLI with a connection named snowhouse, and secrets in the Keychain (mn slackbot setup).
+# Usage: deploy/deploy.sh DB SCHEMA POOL REPO_URL EAI   (e.g. MY_DB MY_SCHEMA MY_POOL <org-acct>.registry.snowflakecomputing.com/my_db/my_schema/repo MN_SLACK_EAI)
+# Needs: docker, the `snow` CLI with a connection (MN_SNOW_CONNECTION, default "default"), and secrets in the Keychain (mn slackbot setup).
 set -euo pipefail
 DB=$1 SCHEMA=$2 POOL=$3 REPO=$4 EAI=$5
-CONN=${MN_SNOW_CONNECTION:-snowhouse}
+CONN=${MN_SNOW_CONNECTION:-default}
 DIR="$(cd "$(dirname "$0")/.." && pwd)"
 IMAGE="$REPO/meeting-notes:$(cd "$DIR" && git rev-parse --short HEAD)"
 sql() { snow sql -c "$CONN" -q "$1"; }

@@ -24,9 +24,9 @@ import sys
 import time
 from pathlib import Path
 
-from . import config, db
+from . import config, db, identity
 
-LABEL = "com.atambe.meetingnotes"
+LABEL = identity.bundle_id()
 PLIST = Path.home() / "Library" / "LaunchAgents" / f"{LABEL}.plist"
 
 

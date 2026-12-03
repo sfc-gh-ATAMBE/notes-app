@@ -13,13 +13,25 @@ import os
 from pathlib import Path
 import re
 import selectors
+import shutil
 import signal
 import subprocess
 import time
 import tomllib
 
-BINARY = Path('/Users/me/.local/share/cortex/1.2.18+192728.aa2238062732/cortex')
-CONNECTION = 'myorg-myaccount'
+from . import config
+
+
+def _runtime_config():
+    """Cortex Code binary and connection from settings, else `cortex` on PATH."""
+    cfg = config.load()
+    found = cfg.get('cortex_binary') or shutil.which('cortex') or str(Path.home() / '.local/bin/cortex')
+    binary = Path(found).expanduser()
+    binary = binary.resolve() if binary.exists() else binary
+    return binary, cfg.get('cortex_connection') or cfg.get('snowflake_connection') or 'default'
+
+
+BINARY, CONNECTION = _runtime_config()
 MODEL = 'openai-gpt-6.1-sol'
 MAX_FRAME = 262144
 MAX_BYTES = 2000000

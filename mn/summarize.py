@@ -495,7 +495,7 @@ def my_speech(segs, source, cfg):
 
 def extract_my_todos(mid, md, segs, source, cfg, m):
     """TODOs for me from this meeting: explicitly mine, not redundant with existing TODOs."""
-    me, first = max(cfg["my_names"], key=len), cfg["my_label"]
+    me, first = max(cfg["my_names"] or [cfg["my_label"]], key=len), cfg["my_label"]
     my_w, total, in_person, mine = my_speech(segs, source, cfg)
     mentioned = [s for s in segs if any(re.search(rf"\b{re.escape(n)}\b", s["text"], re.I) for n in cfg["my_names"])]
     if not in_person and (my_w < MIN_MY_WORDS or my_w / total < MIN_MY_SHARE) and not mentioned:

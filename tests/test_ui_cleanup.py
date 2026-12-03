@@ -106,7 +106,7 @@ class CleanupAPI(unittest.TestCase):
             self.assertEqual(self.client.get('/api/snowflake/session').json(), {'status': 'signed_in'})
             self.assertEqual(self.client.post('/api/snowflake/signin').json(), {'status': 'signed_in'})
             self.assertEqual(connector.call_count, 1)
-            self.assertEqual(set(connector.call_args.kwargs), {'connection_name', 'role', 'warehouse', 'client_store_temporary_credential', 'session_parameters'})
+            self.assertEqual(set(connector.call_args.kwargs), {'connection_name', 'role', 'client_store_temporary_credential', 'session_parameters'})
             conn.is_closed.return_value = True
             self.assertEqual(self.client.get('/api/snowflake/session').json(), {'status': 'idle'})
             self.assertEqual(connector.call_count, 1)

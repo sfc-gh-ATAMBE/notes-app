@@ -26,6 +26,12 @@ P = lambda email, **kw: {"email": email, "response": "accepted", **kw}
 
 class MicDecisionTest(unittest.TestCase):
     m = {"cal_uid": "e1", "start_ts": DAY}
+    OFFICE = "US-CA-Example City"
+
+    def setUp(self):
+        patcher = patch.object(attribution, "office_location", return_value=self.OFFICE)
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def test_ad_hoc_is_room(self):
         self.assertEqual(attribution.decide_mic({"cal_uid": None}, [])[0], "room")
@@ -44,7 +50,7 @@ class MicDecisionTest(unittest.TestCase):
 
     def test_office_with_mpk_colleague_is_room(self):
         events = [COMMUTE, ev(people=[P("a@x"), P("b@x")])]
-        lookup = lambda emails: {"a@x": "US-NY-New York", "b@x": attribution.MPK}
+        lookup = lambda emails: {"a@x": "US-NY-New York", "b@x": self.OFFICE}
         owner, reason = attribution.decide_mic(self.m, events, lookup)
         self.assertEqual(owner, "room")
         self.assertIn("b@x", reason)

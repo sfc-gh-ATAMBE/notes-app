@@ -4,12 +4,15 @@ set -e
 DIR="$(cd "$(dirname "$0")/.." && pwd)"
 APP="$HOME/Applications/Meeting Notes.app"
 mkdir -p "$APP/Contents/MacOS"
+# Per-user bundle ID (must match mn.identity.bundle_id) so macOS keeps granted permissions.
+BUNDLE_ID="com.$(id -un | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9').meetingnotes"
 swiftc -O -o "$APP/Contents/MacOS/MeetingNotes" "$DIR/capture/launcher.swift"
-cat > "$APP/Contents/Info.plist" <<'EOF'
+cat > "$APP/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
-  <key>CFBundleIdentifier</key><string>com.atambe.meetingnotes</string>
+  <key>CFBundleIdentifier</key><string>$BUNDLE_ID</string>
+  <key>MNProjectDir</key><string>$DIR</string>
   <key>CFBundleName</key><string>Meeting Notes</string>
   <key>CFBundleExecutable</key><string>MeetingNotes</string>
   <key>CFBundlePackageType</key><string>APPL</string>
@@ -19,5 +22,5 @@ cat > "$APP/Contents/Info.plist" <<'EOF'
   <key>NSAudioCaptureUsageDescription</key><string>Meeting Notes records meeting audio for transcription.</string>
 </dict></plist>
 EOF
-codesign --force --sign - --identifier com.atambe.meetingnotes "$APP"
+codesign --force --sign - --identifier "$BUNDLE_ID" "$APP"
 echo "$APP"

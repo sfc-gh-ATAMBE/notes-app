@@ -276,7 +276,7 @@ class KnowledgeTest(unittest.TestCase):
         page = self.page(stream='finance-suite'); self.run_job(.99)
         self.assertEqual(workspace.read_page(page['id'])['workstream_id'], 'finance-suite')
         self.assertEqual(knowledge.snapshot()['assignments'], [])
-        self.assertEqual(workspace.classify('North Wind review'), 'forecast-review')
+        self.assertEqual(workspace.classify('Forecast Review sync'), 'forecast-review')
         mid = db.create_meeting('Atlas review'); self.assertEqual(db.get_meeting(mid)['workstream_id'], 'atlas')
 
     def test_identical_name_ambiguous_no_binding(self):

@@ -3,7 +3,11 @@
 // not to the shared Python interpreter. Forwards SIGTERM/SIGINT so recordings finalize.
 import Foundation
 
-let project = "/Users/me/.snowflake/cortex/playground/workspace/meeting-notes"
+// bin/build-app records the repository path in Info.plist (MNProjectDir).
+guard let project = Bundle.main.object(forInfoDictionaryKey: "MNProjectDir") as? String else {
+    FileHandle.standardError.write("MNProjectDir missing from Info.plist; rerun bin/build-app\n".data(using: .utf8)!)
+    exit(1)
+}
 let child = Process()
 child.executableURL = URL(fileURLWithPath: project + "/.venv/bin/python")
 child.arguments = ["-m", "mn.cli", "serve"]

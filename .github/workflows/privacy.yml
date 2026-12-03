@@ -1,0 +1,14 @@
+name: privacy
+on: [push, pull_request]
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Personal identifiers and secrets (tree and history)
+        run: python3 scripts/privacy_scan.py && python3 scripts/privacy_scan.py --history
+      - uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

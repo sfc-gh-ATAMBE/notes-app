@@ -8,9 +8,9 @@ import sys
 import time
 from pathlib import Path
 
-from . import config, vault
+from . import config, identity, vault
 
-LABEL = "com.atambe.meetingnotes.slackbot"
+LABEL = identity.bundle_id("slackbot")
 PLIST = Path.home() / "Library" / "LaunchAgents" / f"{LABEL}.plist"
 
 
@@ -46,7 +46,7 @@ def install():
 def setup():
     from . import slack_bot
     print("1. Create the app: https://api.slack.com/apps -> Create New App -> From a manifest -> paste:\n")
-    print(json.dumps(slack_bot.MANIFEST, indent=2))
+    print(json.dumps(slack_bot.manifest(), indent=2))
     print("\n2. Basic Information -> App-Level Tokens -> generate one with scope connections:write (xapp-...).")
     print("3. Install to workspace, then copy the Bot token (xoxb-...) and User token (xoxp-...).")
     print("4. Your Slack member ID: Slack profile -> ... -> Copy member ID (U...).\n")
@@ -83,7 +83,7 @@ def run(a):
         return print(f"uploaded {name}; {kept} snapshot(s) on @~/meeting-notes-backup")
     if a.action == "manifest":
         from . import slack_bot
-        return print(json.dumps(slack_bot.MANIFEST, indent=2))
+        return print(json.dumps(slack_bot.manifest(), indent=2))
     if a.action == "setup":
         return setup()
     if a.action == "run":
