@@ -20,7 +20,7 @@ import threading
 import time
 from datetime import datetime, timedelta, timezone
 
-from . import calendar_watch, config, db, nova, snow
+from . import calendar_watch, config, db, llm, nova, snow
 
 log = logging.getLogger("meeting-notes.prep")
 
@@ -256,9 +256,8 @@ Agenda: {agenda}
 
 
 def signed_in():
-    """True if a Snowflake session is already open (so Cortex can run without a browser prompt)."""
-    c = snow._conns.get(config.load()["snowflake_role"])
-    return c is not None and not c.is_closed()
+    """True if the AI provider can run now without a sign-in prompt."""
+    return llm.ready("prep")
 
 
 def _write(ev, ctx, items):
@@ -273,7 +272,7 @@ def _write(ev, ctx, items):
                            when=datetime.fromtimestamp(ev["start_ts"]).strftime("%a %b %d %H:%M"),
                            attendees=who or "-", agenda=(ev.get("agenda") or "-")[:800],
                            context="\n\n".join(blocks)[:24000])
-    out = snow.complete(prompt, max_tokens=600).strip()
+    out = llm.feature("prep").complete(prompt, max_tokens=600).strip()
     if out.upper().startswith("NONE"):
         return ""
     lines = [l.rstrip() for l in out.splitlines() if l.lstrip().startswith(("-", "*"))]

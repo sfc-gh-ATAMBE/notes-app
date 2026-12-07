@@ -1,0 +1,18 @@
+{
+  "_note": "Suggested models per provider, seeded from public leaderboards (LMArena, Artificial Analysis) in Dec 2026. IDs are editable in Settings; use Refresh to list exactly what your key or account can call.",
+  "snowflake": ["claude-sonnet-4-5", "claude-opus-5-5", "claude-sonnet-5-5", "openai-gpt-6.2-sol", "gemini-4-neon", "grok-4.7", "kimi-k3", "deepseek-v4-flash", "glm-5.4", "llama4-maverick", "mistral-large2"],
+  "anthropic": ["claude-fable-5-2", "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"],
+  "openai": ["gpt-6.2", "gpt-6.1", "gpt-6-mini"],
+  "gemini": ["gemini-4-carbon", "gemini-4-argon", "gemini-4-neon", "gemini-3.8-flash"],
+  "xai": ["grok-4.7", "grok-4.6", "grok-4.20-multi-agent"],
+  "deepseek": ["deepseek-chat", "deepseek-reasoner"],
+  "moonshot": ["kimi-k3", "kimi-k2-thinking"],
+  "zhipu": ["glm-5.4", "glm-5.3"],
+  "qwen": ["qwen3-max", "qwen3.5-plus", "qwen3-coder-plus"],
+  "mistral": ["mistral-large-latest", "mistral-medium-latest"],
+  "openrouter": ["anthropic/claude-opus-5.5", "google/gemini-4-neon", "x-ai/grok-4.7", "deepseek/deepseek-v4", "moonshotai/kimi-k3", "z-ai/glm-5.4", "qwen/qwen3-max"],
+  "groq": ["openai/gpt-oss-120b", "moonshotai/kimi-k2-instruct"],
+  "together": ["deepseek-ai/DeepSeek-V4", "Qwen/Qwen3-235B-A22B-Instruct", "zai-org/GLM-5"],
+  "ollama": ["qwen3:32b", "deepseek-r1:32b", "glm4:9b", "llama3.3:70b", "gpt-oss:20b"],
+  "custom": []
+}

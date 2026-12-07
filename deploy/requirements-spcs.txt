@@ -58,3 +58,4 @@ websockets==17.3
 x-wr-timezone==2.0.1
 slack_bolt==1.30.0
 slack_sdk==3.47.0
+websocket-client==1.9.2

@@ -4,7 +4,7 @@ import re
 import time
 import uuid
 
-from . import config, db, snow, todo_evidence, speakers
+from . import config, db, llm, snow, speakers, todo_evidence
 from .deadlines import DEADLINE_POLICY, extracted_due_date, source_date
 
 # Summaries are user-facing: wait for the shared Snowflake query slot instead of failing when a
@@ -183,7 +183,7 @@ def synthesize_document(mid, snapshot, meeting, cfg):
         for index, section in enumerate(sections[:24]):
             prompt = SECTION_PROMPT.format(guidance=evidence['speaker_guidance'],
                                            transcript=json.dumps(section))
-            part = snow.complete_existing(prompt, max_tokens=1600, timeout=60, slot_wait=SLOT_WAIT).strip()
+            part = llm.feature("summaries").complete_existing(prompt, max_tokens=1600, timeout=60, slot_wait=SLOT_WAIT).strip()
             with db.connect() as con:
                 documents.retain_source(con, mid, 'generated_section_response',
                     {'generation': snapshot['document']['generation'], 'first_idx': section[0]['idx'],
@@ -205,7 +205,7 @@ def synthesize_document(mid, snapshot, meeting, cfg):
     snapshot['condensed_sections'] = condensed
     prompt = DOCUMENT_PROMPT + json.dumps(evidence)
     for attempt in range(2):
-        raw = snow.complete_existing(prompt, max_tokens=8192, timeout=60, slot_wait=SLOT_WAIT)
+        raw = llm.feature("summaries").complete_existing(prompt, max_tokens=8192, timeout=60, slot_wait=SLOT_WAIT)
         with db.connect() as con:
             documents.retain_source(con, mid, 'generated_response', {'generation': snapshot['document']['generation'],
                                     'source_hash': snapshot['source_hash'], 'response': raw})
@@ -351,7 +351,7 @@ def generate_title(mid, cfg=None):
     best = sums.get(m["transcript_source"] or "local") or next(iter(sums.values()), None)
     if not best:
         return None
-    title = snow.complete(TITLE_PROMPT.format(summary=best["markdown"][:8000]), max_tokens=40)
+    title = llm.feature("summaries").complete(TITLE_PROMPT.format(summary=best["markdown"][:8000]), max_tokens=40)
     title = re.sub(r"\s+", " ", title.strip().strip('"').strip("#*").strip()).rstrip(".")[:100]
     if title:
         db.update_meeting(mid, title=title, title_is_placeholder=0)
@@ -383,7 +383,7 @@ def ask(mid, question):
     prompt = ASK_PROMPT.format(title=m["title"], notes=meeting_notes_text(mid),
                                guidance=speaker_guidance(segs, m["transcript_source"] or "local", cfg),
                                transcript=transcript_text(segs), question=question)
-    return snow.complete(prompt, max_tokens=2048).strip()
+    return llm.feature("summaries").complete(prompt, max_tokens=2048).strip()
 
 
 def export_markdown(mid, cfg=None):
@@ -522,7 +522,7 @@ def extract_my_todos(mid, md, segs, source, cfg, m):
         actions=(sec.group(1).strip() if sec else "(none)")[:6000], notes=meeting_notes_text(mid)[:3000] or "(none)",
         lines="\n".join(lines)[-30000:] or "(none)")
     # Background job: reuse the open session only; never open a sign-in browser.
-    out = snow.complete_existing(prompt, max_tokens=2000, timeout=60, slot_wait=SLOT_WAIT)
+    out = llm.feature("summaries").complete_existing(prompt, max_tokens=2000, timeout=60, slot_wait=SLOT_WAIT)
     data = json.loads(out[out.find("{"):out.rfind("}") + 1])
     items = []
     for it in data.get("items", [])[:8]:

@@ -151,6 +151,19 @@ class SlackWiringTest(unittest.TestCase):
         work.assert_called_once()
         self.assertEqual(client.chat_postMessage.call_args.kwargs, {'channel': 'C1', 'thread_ts': '1.0', 'text': 'answer'})
 
+    def test_poll_fallback_serves_owner_dm_once_and_skips_bot_messages(self):
+        serve = MagicMock()
+        app = SimpleNamespace(client=MagicMock(), mn=SimpleNamespace(
+            serve=serve, owner_dm='DOWNER', bot_user='UBOT', owner_id='UOWNER'))
+        app.client.conversations_history.return_value = {'messages': [
+            {'ts': '2.0', 'user': 'UOWNER', 'text': 'later'}, {'ts': '1.0', 'user': 'UOWNER', 'text': 'first'},
+            {'ts': '3.0', 'bot_id': 'B1', 'text': 'my own reply'}]}
+        since = slack_bot.poll_once(app, 0, search=lambda mn, since: [
+            {'channel': 'C1', 'ts': '9.0', 'user': 'UOWNER', 'text': '<@UBOT> hi'}])
+        self.assertGreater(since, 0)
+        self.assertEqual([c.args[0]['text'] for c in serve.call_args_list], ['first', 'later', '<@UBOT> hi'])
+        self.assertEqual(serve.call_args_list[0].args[0]['channel'], 'DOWNER')
+
     def test_on_behalf_off_by_default_and_send_needs_owner_click(self):
         h, client = self.app()
         with patch.object(slack_bot, 'ask_chat') as ask:

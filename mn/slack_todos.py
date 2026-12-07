@@ -5,7 +5,7 @@ import re
 import time
 from urllib.parse import urlparse
 
-from . import db, nova, snow, todo_evidence
+from . import db, llm, nova, snow, todo_evidence
 from .deadlines import DEADLINE_POLICY, extracted_due_date, source_date
 
 POLL_SECONDS = 600
@@ -157,7 +157,7 @@ def extract(message, identity):
     reference = source_date(message["ts"])
     data = {"source_date": reference.isoformat(), "current_user": identity, "message": message,
             "existing_todos": [{"id": t["id"], "title": t["title"], "body": t["body"], **todo_evidence.context(t)} for t in existing]}
-    out = payload(snow.complete_existing(PROMPT + DEADLINE_POLICY + json.dumps(data), max_tokens=2000))
+    out = payload(llm.feature("todos").complete_existing(PROMPT + DEADLINE_POLICY + json.dumps(data), max_tokens=2000))
     tasks = out.get("tasks")
     if not isinstance(tasks, list):
         raise ValueError("Invalid suggestion response; message will be retried")
@@ -195,7 +195,7 @@ def poll(now=None):
              "last_success": previous.get("last_success")}
     db.save_slack_state("status", state)
     try:
-        if not snow.has_session():
+        if not llm.ready("todos"):
             raise snow.SessionRequired("Sign in to Snowflake from meeting Background to enable Slack suggestions.")
         session = nova.Session("slack")  # access_token only; never invokes login()
         tools = session.tools()

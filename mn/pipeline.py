@@ -8,7 +8,7 @@ import subprocess
 import threading
 import time
 
-from . import attribution, audio_retention, config, db, live, overview, slack_todos, snow, summarize, transcribe
+from . import attribution, audio_retention, config, db, live, llm, overview, slack_todos, snow, summarize, transcribe
 
 log = logging.getLogger("mn")
 CAPTURE_BIN = config.PROJECT_DIR / "bin" / "mn-capture"
@@ -360,7 +360,7 @@ def resume(mid):
 def resume_after_signin():
     """Queue every job that stopped only because Snowflake was signed out."""
     waiting = [m["id"] for m in db.list_meetings(1000) if awaiting_signin(m)]
-    if not (waiting or _pending_documents) or not snow.has_session():
+    if not (waiting or _pending_documents) or not llm.ready("summaries"):
         return 0
     for mid in waiting:
         jobs.put(("resume", mid))

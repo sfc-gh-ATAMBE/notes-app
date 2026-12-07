@@ -34,3 +34,8 @@ def put(name, value):
     # -U updates in place. The secret is an argument, visible only to this user's processes (as in nova.py).
     subprocess.run(["security", "add-generic-password", "-U", "-s", SERVICE.format(name), "-a", "default",
                     "-w", value], check=True, capture_output=True, timeout=5)
+
+
+def delete(name):
+    subprocess.run(["security", "delete-generic-password", "-s", SERVICE.format(name), "-a", "default"],
+                   capture_output=True, timeout=5)

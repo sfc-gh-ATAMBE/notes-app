@@ -16,7 +16,7 @@ import re
 import time
 import uuid
 
-from . import chat, context_refs as refs, db, richdoc, task_context, task_sources
+from . import chat, context_refs as refs, db, llm, richdoc, task_context, task_sources
 
 STATES = ('goal_received', 'scoping_questions', 'context_proposed', 'awaiting_approval',
           'gathering', 'refining', 'ready_to_draft', 'cancelled')
@@ -635,7 +635,7 @@ def refine(ref, base_version, *, model=None):
         'evidence': excerpts})
     disclosure = None
     try:
-        findings = validate_findings((model or snow.complete_existing)(prompt, max_tokens=1024, timeout=30, slot_wait=1))
+        findings = validate_findings((model or llm.feature("chat").complete_existing)(prompt, max_tokens=1024, timeout=30, slot_wait=1))
     except snow.SessionRequired:
         findings, disclosure = None, 'Model sign-in required; deterministic gap questions only (no automatic sign-in)'
     except Exception:  # noqa: BLE001 - never persist model/connector diagnostics

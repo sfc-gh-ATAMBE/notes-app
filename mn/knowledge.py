@@ -15,7 +15,7 @@ import time
 from datetime import datetime, timezone
 from urllib.parse import urlsplit
 
-from . import db, richdoc, snow, todo_evidence, workspace
+from . import db, llm, richdoc, snow, todo_evidence, workspace
 
 MAX_SOURCES = 24
 MAX_TEXT = 2400
@@ -550,7 +550,7 @@ Use null when evidence is uncertain; never force a stream just to avoid Other.
 Evidence quotes/dates must be exact supplied source values. No invented people, IDs, links or dates.
 Do not inherit task ownership from a requester. Related TODOs are only quoted source evidence.
 EVIDENCE JSON:\n'''
-    raw = snow.complete_existing(prompt + json.dumps(data, ensure_ascii=True), max_tokens=2500, timeout=QUERY_TIMEOUT)
+    raw = llm.feature("knowledge").complete_existing(prompt + json.dumps(data, ensure_ascii=True), max_tokens=2500, timeout=QUERY_TIMEOUT)
     shape = response_shape(raw)
     length = len(raw) if isinstance(raw, str) else 0
     try:
@@ -696,7 +696,7 @@ def tick(now=None, stop=None):
         with db.connect(timeout=2) as con:
             con.execute('begin immediate')
             schedule(con, now)
-        signed_in = snow.has_session()
+        signed_in = llm.ready("knowledge")
         data = job = None
         for _ in range(24):
             if stop is not None and stop.is_set():
@@ -888,7 +888,7 @@ def status(now=None, after='', limit=100):
         due = con.execute("select count(*),min(due_at) from knowledge_jobs where state in ('pending','error') and due_at<=?", (now,)).fetchone()
         jobs = [dict(row) for row in con.execute('select * from knowledge_jobs where entity_id>? order by entity_id limit ?', (after, limit + 1))]
         cursor = con.execute("select value from knowledge_state where key='scan_cursor'").fetchone()
-    signed_in = snow.has_session()
+    signed_in = llm.ready("knowledge")
     return {'signed_in': signed_in, 'worker': worker_status(), 'counts': counts, 'stage_counts': stages,
             'due': due[0], 'blocked': counts.get('waiting_signin', 0),
             'retrying': counts.get('error', 0), 'running': counts.get('running', 0),
@@ -1047,7 +1047,7 @@ def snapshot_from(con):
             'participants': [dict(row) for row in con.execute('select * from knowledge_participants')],
             'workstreams': [dict(row) for row in con.execute('select id,name,parent_id from workstreams')],
             'jobs': [dict(row) for row in con.execute('select * from knowledge_jobs')],
-            'signed_in': snow.has_session()}
+            'signed_in': llm.ready("knowledge")}
 
 
 def initialize_local(con):

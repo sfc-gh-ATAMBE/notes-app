@@ -38,6 +38,28 @@ WEIGHTS = {'title_phrase': 3.0, 'title_terms': 1.0, 'bm25': 1.5, 'coverage': 1.0
 
 _lock = threading.RLock()
 _last_sync = 0.0
+_space = EMBED_MODEL   # embeddings vector space of the chunks written by the current sync
+
+
+def _embed_space():
+    from . import llm
+    try:
+        return llm.embed_model_id() or EMBED_MODEL
+    except Exception:  # noqa: BLE001 - a misconfigured provider must not break keyword search
+        return EMBED_MODEL
+
+
+def _fingerprint(fp):
+    # Units are rewritten (and so re-embedded) when the embeddings model changes.
+    return fp if _space == EMBED_MODEL else f"{fp}|{_space}"
+
+
+def _semantic_ready():
+    from . import llm
+    try:
+        return llm.embed_ready()
+    except Exception:  # noqa: BLE001
+        return False
 _migrated = False
 _vectors = {'key': None, 'ids': None, 'units': None, 'matrix': None}
 _query_vecs = {}
@@ -187,8 +209,9 @@ def _linked_units(con):
 
 def sync(force=False, max_age=15.0):
     """Bring the keyword index up to date. Cheap when nothing changed."""
-    global _last_sync
+    global _last_sync, _space
     with _lock:
+        _space = _embed_space()
         if not force and time.time() - _last_sync < max_age:
             return 0
         changed = 0
@@ -198,9 +221,9 @@ def sync(force=False, max_age=15.0):
             for gen in (_meeting_units, _page_units, _resource_units, _linked_units):
                 for uid, scope, title, url, ts, fp, chunks in list(gen(con)):
                     seen.add(uid)
-                    if known.get(uid) == fp:
+                    if known.get(uid) == _fingerprint(fp):
                         continue
-                    _write_unit(con, uid, scope, title, url, ts, fp, chunks())
+                    _write_unit(con, uid, scope, title, url, ts, _fingerprint(fp), chunks())
                     changed += 1
             for uid in set(known) - seen:
                 _drop_unit(con, uid)
@@ -224,7 +247,7 @@ def _write_unit(con, uid, scope, title, url, ts, fp, chunks):
         chunks = [('title', '', '')]
     for kind, anchor, text in chunks:
         cid = con.execute('insert into si_chunks(unit,kind,anchor,text,hash) values(?,?,?,?,?)',
-                          (uid, kind, anchor or '', text, _hash(EMBED_MODEL, title, text))).lastrowid
+                          (uid, kind, anchor or '', text, _hash(_space, title, text))).lastrowid
         con.execute('insert into si_fts(chunk,title,text) values(?,?,?)', (cid, title or '', text))
 
 
@@ -323,6 +346,12 @@ def _parse_vec(value):
 
 
 def embed_texts(texts, *, timeout=60, slot_wait=5):
+    """Embeddings from the configured provider; raises SessionRequired/QueryBusy when unavailable."""
+    from . import llm
+    return [_parse_vec(v) for v in llm.embed_texts(texts, timeout=timeout, slot_wait=slot_wait)]
+
+
+def snowflake_embed(texts, model=EMBED_MODEL, *, timeout=60, slot_wait=5):
     """Existing Snowflake session only; raises snow.SessionRequired/QueryBusy otherwise."""
     from . import config, snow
     import snowflake.connector
@@ -335,14 +364,14 @@ def embed_texts(texts, *, timeout=60, slot_wait=5):
     params = [p for i, t in enumerate(texts) for p in (i, t[:6000])]
     sql = (f'select column1, AI_EMBED(?, column2) from values {values} order by column1')
     try:
-        rows = snow._query_existing(conn, sql, [EMBED_MODEL, *params], timeout=timeout, slot_wait=slot_wait)
+        rows = snow._query_existing(conn, sql, [model, *params], timeout=timeout, slot_wait=slot_wait)
     except snowflake.connector.Error as exc:
         if str(getattr(exc, 'sqlstate', '')).startswith(('08', '28')) or getattr(exc, 'errno', None) in (390110, 390111, 390112, 390114):
             with snow._lock:
                 snow._conns.pop(cfg['snowflake_role'], None)
             raise snow.SessionRequired('Sign in to Snowflake to enable semantic search.') from exc
         raise
-    return [_parse_vec(r[1]) for r in rows]
+    return [r[1] for r in rows]
 
 
 def pending_count():
@@ -389,9 +418,8 @@ def _vector_matrix(con):
 def _query_vector(q, embed=None):
     if q in _query_vecs:
         return _query_vecs[q]
-    from . import snow
     if embed is None:
-        if not snow.has_session():
+        if not _semantic_ready():
             return None
         embed = lambda texts: embed_texts(texts, timeout=10, slot_wait=1)
     try:
@@ -523,17 +551,16 @@ def watch(stop=None, interval=120):
 
     Wakes every 15s so a fresh Snowflake sign-in starts draining the backlog promptly.
     """
-    from . import snow
     stop = stop or _stop
     last, had_session = 0.0, False
     while not stop.is_set():
-        session = snow.has_session()
+        session = _semantic_ready()
         if time.monotonic() - last >= interval or (session and not had_session):
             last, busy = time.monotonic(), False
             try:
                 sync(force=True)
                 refresh_linked()
-                while snow.has_session() and pending_count() and not stop.is_set():
+                while _semantic_ready() and pending_count() and not stop.is_set():
                     if not embed_pending(limit=200):
                         break
                     busy = True

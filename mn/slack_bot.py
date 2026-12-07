@@ -14,6 +14,7 @@ import re
 import threading
 import time
 import uuid
+from types import SimpleNamespace
 
 from . import chat, config, db, vault
 
@@ -228,9 +229,10 @@ def build_app(bot_token, app_token, owner_id, user_token=None, cfg=None):
                 for m in msgs if m.get('ts') != current_ts]
 
     def serve(event, client, body):
-        if not claim_event(body.get('event_id')):
-            return
         channel, ts = event['channel'], event['ts']
+        # Keyed by message, not event id: the poller and Socket Mode may both see the same message.
+        if not claim_event(f'msg:{channel}:{ts}'):
+            return
         thread_ts = event.get('thread_ts') or ts
         if event.get('user') != owner_id:
             client.chat_postMessage(channel=channel, thread_ts=thread_ts,
@@ -341,7 +343,66 @@ def build_app(bot_token, app_token, owner_id, user_token=None, cfg=None):
         client.chat_update(channel=meta['channel'], ts=meta['ts'], text='Sent (edited).' if row else 'Already handled.',
                            blocks=[])
 
+    app.mn = SimpleNamespace(serve=serve, owner_dm=owner_dm, bot_user=bot_user, owner_id=owner_id)
     return app
+
+
+POLL_SECONDS = 15
+
+
+def poll_once(app, since, search=None):
+    """Fallback when Slack stops pushing events: DMs to the bot, plus channel @-mentions / !notes from the owner.
+
+    Returns the new `since`. Dedup in serve() makes overlap with Socket Mode harmless.
+    """
+    mn, client, now = app.mn, app.client, time.time()
+    msgs = client.conversations_history(channel=mn.owner_dm, oldest=f'{since:.6f}', limit=50).get('messages', [])
+    for m in sorted(msgs, key=lambda m: float(m['ts'])):
+        if m.get('user') == mn.owner_id and not m.get('bot_id') and not m.get('subtype'):
+            mn.serve({**m, 'channel': mn.owner_dm}, client, {})
+    if search:
+        for m in search(mn, since):
+            mn.serve(m, client, {})
+    return now - 120  # small overlap for clock skew / slow delivery
+
+
+def nova_mentions(mn, since):
+    """Owner's messages that tag the bot or start with !notes, via the owner's Nova Slack search."""
+    from . import nova, slack_relay
+    from .slack_todos import search_page
+    session = nova.Session('slack')
+    args = {'after': str(int(since - 300)), 'before': str(int(time.time() + 60)), 'keywords': [f'<@{mn.bot_user}>'],
+            'filters': f'from:<@{mn.owner_id}>', 'sort': 'timestamp', 'sort_dir': 'asc', 'limit': 20,
+            'response_format': 'detailed', 'include_context': False, 'natural_language_query': ''}
+    found = []
+    for keywords in ([f'<@{mn.bot_user}>'], ['!notes']):
+        messages, _ = search_page(session.call('slack_search_public_and_private', {**args, 'keywords': keywords}))
+        for m in messages:
+            text = m['text'] or ''
+            if m['user'] == mn.owner_id and m['channel'] != mn.owner_dm and (
+                    f'<@{mn.bot_user}>' in text or slack_relay.TRIGGER.match(text)):
+                found.append({'channel': m['channel'], 'ts': m['ts'], 'user': m['user'],
+                              'text': slack_relay.TRIGGER.sub('', text, count=1)})
+    return found
+
+
+def poller(app, stop):
+    since = time.time() - 600
+    search_every, last_search = 60, 0
+    while not stop.wait(POLL_SECONDS):
+        try:
+            use_search = time.time() - last_search >= search_every
+            since_before = since
+            since = poll_once(app, since)
+            if use_search:
+                last_search = time.time()
+                try:
+                    for m in nova_mentions(app.mn, since_before):
+                        app.mn.serve(m, app.client, {})
+                except Exception as exc:
+                    log.warning('mention search unavailable: %s', exc)
+        except Exception:
+            log.exception('poll failed')
 
 
 def credentials():
@@ -359,7 +420,8 @@ def nightly_backup(stop):
 
 
 def run():
-    from slack_bolt.adapter.socket_mode import SocketModeHandler
+    # websocket-client transport: the default built-in client drops fragmented frames (large events).
+    from slack_bolt.adapter.socket_mode.websocket_client import SocketModeHandler
     logging.basicConfig(level=logging.INFO, format='%(asctime)s %(name)s %(levelname)s %(message)s')
     creds = credentials()
     missing = [k for k in ('bot-token', 'app-token', 'owner-id') if not creds[k]]
@@ -373,7 +435,8 @@ def run():
     stop = threading.Event()
     threading.Thread(target=nightly_backup, args=(stop,), daemon=True, name='mn-backup').start()
     app = build_app(creds['bot-token'], creds['app-token'], creds['owner-id'], creds['user-token'])
-    log.info('Slack bot connecting (Socket Mode)')
+    threading.Thread(target=poller, args=(app, stop), daemon=True, name='mn-slack-poll').start()
+    log.info('Slack bot connecting (Socket Mode + polling fallback)')
     try:
         SocketModeHandler(app, creds['app-token']).start()
     finally:
@@ -401,8 +464,8 @@ MANIFEST = {
         "user": ["chat:write", "im:history", "channels:history", "groups:history", "mpim:history"]}},
     "settings": {
         "event_subscriptions": {
-            "bot_events": ["app_mention", "message.im"],
-            "user_events": ["message.im", "message.channels", "message.groups", "message.mpim"]},
+            # No user events: subscribing to every channel's messages overloaded the socket.
+            "bot_events": ["app_mention", "message.im"]},
         "interactivity": {"is_enabled": True},
         "socket_mode_enabled": True,
         "org_deploy_enabled": False, "token_rotation_enabled": False},

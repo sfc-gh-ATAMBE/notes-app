@@ -30,7 +30,14 @@ DEFAULTS = {
     "nova_base_url": "",            # Nova MCP gateway (Snowflake-internal)
     "cortex_binary": "",            # Cortex Code CLI for task execution; empty = `cortex` on PATH
     "cortex_connection": "",        # empty = snowflake_connection
+    # AI provider (see mn/llm/__init__.py and the Settings page). Keys live in the Keychain.
+    "llm_provider": "snowflake",
     "llm_model": "claude-sonnet-4-5",
+    "llm_base_url": "",
+    "llm_features": {},
+    "embed_provider": "",
+    "embed_model": "",
+    "task_backend": "native",       # native (any provider) | cortex_acp (Cortex Code CLI)
     "whisper_model": "mlx-community/whisper-large-v3-turbo",
     "whisper_language": "en",  # forced; auto-detect hallucinates foreign "thank you"s on silence
     # Recording safeguards ("silence" = no obvious speech, not absolute silence)

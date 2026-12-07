@@ -10,7 +10,7 @@ import threading
 import time
 import uuid
 
-from . import context_refs as refs, db, snow, task_context, workspace
+from . import context_refs as refs, db, llm, snow, task_context, workspace
 
 MAX_JOBS = 4
 MAX_INPUT = 48000
@@ -381,7 +381,7 @@ def _complete(prompt):
     output = {}
     def call():
         try:
-            output['value'] = snow.complete_existing(prompt, max_tokens=6000, timeout=MODEL_TIMEOUT)
+            output['value'] = llm.feature("todos").complete_existing(prompt, max_tokens=6000, timeout=MODEL_TIMEOUT)
         except Exception as exc:
             output['error'] = exc
         finally:

@@ -12,7 +12,7 @@ import re
 import time
 import unicodedata
 
-from . import db, snow
+from . import db, llm, snow
 
 MAX_MENTIONS = 30
 MAX_SLACK_LOOKUPS = 12
@@ -331,7 +331,7 @@ def insert_section(markdown, section):
 
 
 def extract_mentions(transcript, complete=None):
-    complete = complete or (lambda prompt: snow.complete_existing(prompt, max_tokens=1500, timeout=60, slot_wait=180))
+    complete = complete or (lambda prompt: llm.feature("knowledge").complete_existing(prompt, max_tokens=1500, timeout=60, slot_wait=180))
     compact = [{'idx': e.get('idx', e.get('first_idx')), 'text': (e.get('text') or '')[:2400]} for e in transcript]
     from .knowledge import decode_response
     result = decode_response(complete(EXTRACT_PROMPT + json.dumps(compact)))

@@ -22,7 +22,7 @@ import uuid
 from pathlib import Path
 from urllib.parse import urlparse
 
-from . import config, db
+from . import config, db, llm
 
 log = logging.getLogger("mn")
 
@@ -346,7 +346,7 @@ class Browser:
             '{"action":"fill","index":N,"fill":"text"} to type into a search box, '
             '{"action":"done"} if a player for the goal is already open, or {"action":"fail","why":"..."}. '
             "Never pick sign-out, register, purchase, share or social links.")
-        a = parse_action(snow.complete(prompt, max_tokens=200), len(items))
+        a = parse_action(llm.feature("capture").complete(prompt, max_tokens=200), len(items))
         if not a or a["action"] in ("done", "fail"):
             return a
         f, i, it = items[a["index"]]
