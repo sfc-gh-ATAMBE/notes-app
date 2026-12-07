@@ -565,14 +565,16 @@ def snowflake_signin():
 
 @app.get('/api/signin/status')
 def signin_status():
-    return {"snowflake": snow.session_status(), **nova.signin_status()}
+    from . import integrations
+    return {"snowflake": snow.session_status(), **integrations.signin_status()}
 
 
 @app.post('/api/signin/{service}')
 def service_signin(service: str):
-    if service not in nova.SERVERS:
+    from . import integrations
+    if service not in integrations.SERVICES:
         raise HTTPException(404, 'unsupported sign-in service')
-    return nova.start_signin(service)
+    return integrations.start_signin(service)
 
 
 @app.get("/api/todos")

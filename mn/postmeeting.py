@@ -119,9 +119,10 @@ def recording_resource(payload, *, occurrence, recording_start, local_start, loc
 
 def capabilities():
     """Local status only: no silent connector discovery, login, media or private reads."""
+    from . import integrations
     return {'local': {'status': 'channel_only', 'reason': 'Capture tracks do not identify people.'},
             'meet': {'status': 'connector_absent', 'reason': 'Configured Nova Calendar/Drive expose no Meet participant/transcript reader.'},
-            'zoom_connector': {'status': 'connector_absent' if 'zoom' not in nova.SERVERS else 'unverified',
+            'zoom_connector': {'status': 'connector_absent' if not integrations.connected('zoom') else 'unverified',
                                'reason': 'Desktop Zoom MCP does not grant the app its credentials or callbacks.'},
             'zoom_snowhouse': {'status': 'requires_existing_session_and_exact_occurrence',
                                'reason': 'Pinned view access is checked by the existing reader; a meeting ID and unique recording overlap are required.'},

@@ -12,7 +12,7 @@ import re
 import time
 import unicodedata
 
-from . import db, llm, snow
+from . import db, integrations, llm, snow
 
 MAX_MENTIONS = 30
 MAX_SLACK_LOOKUPS = 12
@@ -192,7 +192,7 @@ class SlackLookup:
             if self.session is None:
                 if self.session_factory is None:
                     from . import nova
-                    self.session = nova.Session('slack', timeout=10, deadline=self.deadline)
+                    self.session = integrations.session('slack', timeout=10, deadline=self.deadline)
                 else:
                     self.session = self.session_factory()
             text = self.session.call('slack_search_users', {

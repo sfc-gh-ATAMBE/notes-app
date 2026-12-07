@@ -14,7 +14,7 @@ import re
 import time
 import uuid
 
-from . import db, nova
+from . import db, integrations, nova
 
 SERVER = 'drive'
 WRITE_TOOLS = {'create_presentation', 'batch_update_presentation'}
@@ -60,7 +60,7 @@ def _rgb(hex_value):
 
 def _session(factory=None):
     try:
-        return (factory or nova.Session)(SERVER, timeout=CALL_TIMEOUT)
+        return (factory or integrations.session)(SERVER, timeout=CALL_TIMEOUT)
     except nova.LoginRequired as exc:  # never start a browser sign-in from here
         raise Unavailable('Google Drive sign-in required; connect Drive from the app, then retry') from exc
 

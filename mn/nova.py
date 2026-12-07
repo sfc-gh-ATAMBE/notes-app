@@ -1,4 +1,11 @@
-"""Direct, read-only access to Nova (Natoma) MCP servers: Google Calendar, Slack, Google Drive.
+"""Direct, read-only access to remote MCP servers: Nova (Natoma) or any OAuth-protected MCP server
+(e.g. Slack's https://mcp.slack.com/mcp, Zoom's https://mcp.us.zoom.us/mcp/zoom/streamable).
+
+Per service, ``integrations.<service>`` in config.json picks the server:
+  {"type": "nova"}                                   Nova gateway at nova_base_url (default when set)
+  {"type": "mcp", "url": "https://...", "client_id": "..."}   any MCP server; OAuth endpoints are
+      discovered (RFC 9728 / RFC 8414); client_id is needed when the server has no dynamic
+      registration (Slack, Zoom). A client secret, if the app has one, lives in the Keychain.
 
 Each server needs its own one-time browser sign-in (``mn connect <server>``): OAuth with PKCE and
 dynamic client registration against Nova's authorization server. After that, refresh tokens renew
@@ -44,7 +51,10 @@ SERVERS = {  # short name -> (Nova server path, Keychain service)
     "calendar": ("google-calendar", "meeting-notes-nova-calendar"),
     "slack": ("slack-remote", "meeting-notes-nova-slack"),  # the Slack server connected in Natoma
     "drive": ("google-drive", "meeting-notes-nova-drive"),
+    "gmail": ("gmail", "meeting-notes-nova-gmail"),
+    "zoom": ("zoom", "meeting-notes-nova-zoom"),
 }
+_discovered = {}
 READ_ONLY = re.compile(r"^(?:[a-z]+_)?(list|get|search|read|find|download|describe|query)", re.I)
 # Nova wraps user-controlled strings in these markers; the content is still treated as untrusted.
 UNTRUSTED = re.compile(r"«/?untrusted-data[^»]*»|\s*\(untrusted third-party content[^)]*\)"
@@ -57,14 +67,77 @@ class LoginRequired(Exception):
     pass
 
 
+def _settings(server):
+    from . import config
+    return ((config.peek().get("integrations") or {}).get(server) or {})
+
+
+def generic(server):
+    """True when this service uses a directly configured MCP server instead of Nova."""
+    s = _settings(server)
+    return s.get("type") == "mcp" and str(s.get("url") or "").startswith("https://")
+
+
 def mcp_url(server):
+    if generic(server):
+        return _settings(server)["url"]
     return f"{base()}/v2/profile/default-profile/{SERVERS[server][0]}/mcp"
+
+
+def _keychain(server):
+    return f"meeting-notes-mcp-{server}" if generic(server) else SERVERS[server][1]
+
+
+def _get_json(url, timeout=15):
+    with urllib.request.urlopen(urllib.request.Request(url, headers={"Accept": "application/json"}), timeout=timeout) as r:
+        return json.loads(r.read(1_000_000).decode())
+
+
+def endpoints(server):
+    """OAuth endpoints: Nova's fixed paths, or discovery for a generic MCP server."""
+    if not generic(server):
+        return {"register": _oauth() + "/register", "authorize": _oauth() + "/authorize", "token": _oauth() + "/token"}
+    url = mcp_url(server)
+    if url in _discovered:
+        return _discovered[url]
+    parsed = urllib.parse.urlparse(url)
+    origin = f"{parsed.scheme}://{parsed.netloc}"
+    issuer = origin
+    for candidate in (origin + "/.well-known/oauth-protected-resource" + parsed.path,
+                      origin + "/.well-known/oauth-protected-resource"):
+        try:
+            issuer = (_get_json(candidate).get("authorization_servers") or [origin])[0].rstrip("/")
+            break
+        except Exception:  # noqa: BLE001 - try the next documented location
+            continue
+    meta = {}
+    iss = urllib.parse.urlparse(issuer)
+    for candidate in (f"{iss.scheme}://{iss.netloc}/.well-known/oauth-authorization-server{iss.path}",
+                      f"{iss.scheme}://{iss.netloc}/.well-known/openid-configuration{iss.path}", issuer + "/.well-known/openid-configuration"):
+        try:
+            meta = _get_json(candidate)
+            break
+        except Exception:  # noqa: BLE001
+            continue
+    found = {"register": meta.get("registration_endpoint"),
+             "authorize": meta.get("authorization_endpoint") or issuer + "/oauth/authorize",
+             "token": meta.get("token_endpoint") or issuer + "/oauth/token"}
+    for key in ("authorize", "token"):
+        if not str(found[key]).startswith("https://"):
+            raise LoginRequired(f"{server}: OAuth endpoints must use https")
+    _discovered[url] = found
+    return found
+
+
+def _client_secret(server):
+    from . import vault
+    return vault.get(f"mcp-{server}-client-secret") if generic(server) else None
 
 
 # ---------------------------------------------------------------- token storage (Keychain)
 
 def _load_tokens(server):
-    r = subprocess.run(["security", "find-generic-password", "-s", SERVERS[server][1], "-a", "default", "-w"],
+    r = subprocess.run(["security", "find-generic-password", "-s", _keychain(server), "-a", "default", "-w"],
                        capture_output=True, text=True, timeout=5)
     if r.returncode != 0:
         return None
@@ -76,7 +149,7 @@ def _load_tokens(server):
 
 def _save_tokens(server, tok):
     # -U updates in place. The secret is passed as an argument, visible only to this user's processes.
-    subprocess.run(["security", "add-generic-password", "-U", "-s", SERVERS[server][1], "-a", "default",
+    subprocess.run(["security", "add-generic-password", "-U", "-s", _keychain(server), "-a", "default",
                     "-w", json.dumps(tok)], check=True, capture_output=True, timeout=5)
 
 
@@ -105,8 +178,13 @@ def _store(server, tok, client_id, old=None):
     })
 
 
+def disconnect(server):
+    subprocess.run(["security", "delete-generic-password", "-s", _keychain(server), "-a", "default"],
+                   capture_output=True, timeout=5)
+
+
 def connected(server):
-    if not enabled():
+    if server not in SERVERS or not (generic(server) or enabled()):
         return False
     tok = _load_tokens(server)
     return bool(tok and tok.get("refresh_token"))
@@ -153,15 +231,20 @@ def start_signin(server):
 
 def login(server, open_browser=True, wait=300):
     """One-time interactive sign-in for one Nova server. Returns when tokens are stored."""
-    if not enabled():
-        raise LoginRequired("Nova is not configured (set nova_base_url in settings)")
+    if not (generic(server) or enabled()):
+        raise LoginRequired(f"No server configured for {server}; set it up in Settings")
     resource = mcp_url(server)
+    ep = endpoints(server)
     with _login_lock:  # one loopback listener at a time
-        _, reg = _post(_oauth() + "/register", {
-            "client_name": f"Meeting Notes (local app, {server})", "redirect_uris": [REDIRECT],
-            "grant_types": ["authorization_code", "refresh_token"], "response_types": ["code"],
-            "token_endpoint_auth_method": "none"})
-        client_id = json.loads(reg)["client_id"]
+        client_id = _settings(server).get("client_id") if generic(server) else None
+        if not client_id:
+            if not ep.get("register"):
+                raise LoginRequired(f"{server} needs an OAuth client ID (this server has no dynamic registration)")
+            _, reg = _post(ep["register"], {
+                "client_name": f"Meeting Notes (local app, {server})", "redirect_uris": [REDIRECT],
+                "grant_types": ["authorization_code", "refresh_token"], "response_types": ["code"],
+                "token_endpoint_auth_method": "none"})
+            client_id = json.loads(reg)["client_id"]
         verifier = secrets.token_urlsafe(64)
         challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
         state = secrets.token_urlsafe(16)
@@ -182,7 +265,7 @@ def login(server, open_browser=True, wait=300):
 
         srv = http.server.HTTPServer(("127.0.0.1", PORT), Handler)
         srv.timeout = 5
-        url = _oauth() + "/authorize?" + urllib.parse.urlencode({
+        url = ep["authorize"] + "?" + urllib.parse.urlencode({
             "response_type": "code", "client_id": client_id, "redirect_uri": REDIRECT, "state": state,
             "code_challenge": challenge, "code_challenge_method": "S256", "resource": resource})
         if open_browser:
@@ -195,9 +278,11 @@ def login(server, open_browser=True, wait=300):
             srv.server_close()
         if "code" not in got:
             raise RuntimeError(f"{server} sign-in did not complete: {got.get('error', 'timed out')}")
-        _, tok = _post(_oauth() + "/token", {"grant_type": "authorization_code", "code": got["code"],
-                                          "redirect_uri": REDIRECT, "client_id": client_id,
-                                          "code_verifier": verifier, "resource": resource}, form=True)
+        form = {"grant_type": "authorization_code", "code": got["code"], "redirect_uri": REDIRECT,
+                "client_id": client_id, "code_verifier": verifier, "resource": resource}
+        if _client_secret(server):
+            form["client_secret"] = _client_secret(server)
+        _, tok = _post(ep["token"], form, form=True)
         _store(server, json.loads(tok), client_id)
 
 
@@ -210,8 +295,11 @@ def access_token(server, *, timeout=60):
     if not tok.get("refresh_token"):
         raise LoginRequired(f"no refresh token; run: mn connect {server}")
     try:
-        _, r = _post(_oauth() + "/token", {"grant_type": "refresh_token", "refresh_token": tok["refresh_token"],
-                                        "client_id": tok["client_id"], "resource": mcp_url(server)}, form=True, timeout=timeout)
+        form = {"grant_type": "refresh_token", "refresh_token": tok["refresh_token"],
+                "client_id": tok["client_id"], "resource": mcp_url(server)}
+        if _client_secret(server):
+            form["client_secret"] = _client_secret(server)
+        _, r = _post(endpoints(server)["token"], form, form=True, timeout=timeout)
     except urllib.error.HTTPError as e:
         if e.code in (400, 401):
             raise LoginRequired(f"{server} sign-in expired; run: mn connect {server}") from e

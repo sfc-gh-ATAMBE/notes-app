@@ -12,7 +12,7 @@ import zipfile
 from urllib.parse import parse_qsl, urlsplit
 from xml.etree import ElementTree
 
-from . import context_refs as refs, nova
+from . import context_refs as refs, integrations, nova
 
 MAX_BYTES = 2_000_000
 MAX_SECTIONS = 1000
@@ -45,7 +45,7 @@ class Reader:
         if name not in ALLOWED.get(provider, set()):
             raise ValueError('Provider operation denied')
         if provider not in self.sessions:
-            self.sessions[provider] = nova.Session(provider, timeout=min(15, max(1, self.deadline - time.monotonic())),
+            self.sessions[provider] = integrations.session(provider, timeout=min(15, max(1, self.deadline - time.monotonic())),
                                                    max_bytes=MAX_BYTES, deadline=self.deadline)
         session = self.sessions[provider]
         self.check()

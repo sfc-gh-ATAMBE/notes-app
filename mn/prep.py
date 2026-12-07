@@ -8,7 +8,7 @@ workstream/TODO or personal-notes source -- and the writer and UI pick it up unc
 Prep is keyed by calendar event uid, since it is built before any meeting record exists. The watcher keeps
 prep current for accepted meetings in the next 24 hours (catching up after sleep or restart) and rebuilds
 when the invite changes; the user's edited Background is never overwritten. All third-party
-calls are read-only (enforced in ``nova.Session.call``). The bullet writer only uses an already-open
+calls are read-only (enforced in ``integrations.session.call``). The bullet writer only uses an already-open
 Snowflake session, so a background run never pops a browser; without one the status is
 ``needs_signin``, the UI offers "Sign in to prepare", and the watcher retries once a session exists.
 """
@@ -20,7 +20,7 @@ import threading
 import time
 from datetime import datetime, timedelta, timezone
 
-from . import calendar_watch, config, db, llm, nova, snow
+from . import calendar_watch, config, db, integrations, llm, nova, snow
 
 log = logging.getLogger("meeting-notes.prep")
 
@@ -169,9 +169,9 @@ def _slack_user(s, person):
 
 def src_slack(ev, ctx):
     """Recent Slack messages with each person (DMs and shared channels), weighted by their role."""
-    if not nova.connected("slack"):
+    if not integrations.connected("slack"):
         return []
-    s = nova.Session("slack")
+    s = integrations.session("slack")
     after = (datetime.now(timezone.utc) - timedelta(days=LOOKBACK_DAYS)).strftime("%Y-%m-%d")
     items = []
     for p in ctx["people"][:MAX_PEOPLE]:
@@ -200,9 +200,9 @@ def _q(s):
 
 def src_drive(ev, ctx):
     """Recent Drive docs whose name matches the meeting title, or owned by attendees."""
-    if not nova.connected("drive"):
+    if not integrations.connected("drive"):
         return []
-    s = nova.Session("drive")
+    s = integrations.session("drive")
     since = (datetime.now(timezone.utc) - timedelta(days=LOOKBACK_DAYS)).strftime("%Y-%m-%dT%H:%M:%S")
     words = [w for w in re.findall(r"[A-Za-z][A-Za-z0-9]{3,}", ev["title"])
              if w.lower() not in {"meeting", "sync", "weekly", "daily", "standup", "with", "snowflake", "call", "chat",
@@ -232,7 +232,31 @@ def src_drive(ev, ctx):
     return items[:8]
 
 
-SOURCES = [src_past_meetings, src_slack, src_drive]  # future: workstream TODOs, personal notes
+def src_gmail(ev, ctx):
+    """Recent email threads with the attendees (native Google Gmail, read-only)."""
+    if integrations.kind("gmail") != "google" or not integrations.connected("gmail"):
+        return []
+    s = integrations.session("gmail")
+    items, seen = [], set()
+    for p in ctx["people"][:3]:
+        q = f"(from:{p['email']} OR to:{p['email']}) newer_than:{LOOKBACK_DAYS}d -in:chats"
+        try:
+            res = s.call_json("search_gmail_messages", {"q": q, "maxResults": 5})
+        except Exception as e:
+            log.info("prep gmail search failed: %s", type(e).__name__)
+            continue
+        for m in res.get("messages") or []:
+            if m.get("threadId") in seen:
+                continue
+            seen.add(m.get("threadId"))
+            items.append({"source": "gmail", "title": m.get("subject") or "(no subject)",
+                          "text": f"Email from {m.get('from')} on {m.get('date')}: {m.get('snippet', '')}",
+                          "url": f"https://mail.google.com/mail/u/0/#all/{m.get('threadId')}",
+                          "weight": p["weight"], "when": None})
+    return items[:6]
+
+
+SOURCES = [src_past_meetings, src_slack, src_drive, src_gmail]  # future: workstream TODOs, personal notes
 
 
 # ---------------------------------------------------------------------------------------------------- writer

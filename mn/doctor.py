@@ -11,7 +11,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from . import config
+from . import config, integrations
 
 OK, WARN, FAIL = "ok", "warn", "fail"
 
@@ -57,7 +57,7 @@ def checks():
     cal = "ICS feed set" if cfg.get("ics_url") else ""
     try:
         from . import nova
-        cal = cal or ("Nova calendar connected" if nova.connected("calendar") else "")
+        cal = cal or ("Nova calendar connected" if integrations.connected("calendar") else "")
     except Exception:
         pass
     out.append(_check("Calendar", OK if cal else WARN, cal or "no calendar connected",

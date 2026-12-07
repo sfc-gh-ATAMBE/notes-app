@@ -7,7 +7,7 @@ import json
 import time
 from collections import deque
 
-from . import context_refs as refs, db, richdoc, todo_evidence, workspace
+from . import context_refs as refs, db, integrations, richdoc, todo_evidence, workspace
 
 MAX_ATTACHMENTS = 50
 MAX_RESOURCES = 100
@@ -302,7 +302,7 @@ def fetch_slack(tid, ref, cursor=None):
     result = {'ref': ref, 'retained': retained['content'], 'coverage': 'retained evidence only; not a complete Slack thread',
               'availability': 'unavailable', 'connector_content': None, 'complete_thread': False}
     try:
-        session = nova.Session('slack')
+        session = integrations.session('slack')
         name = 'slack_read_thread'
         tool = session.tools().get(name)
         schema = (tool or {}).get('inputSchema') or {}

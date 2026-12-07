@@ -13,7 +13,7 @@ import threading
 import time
 from datetime import datetime, timedelta, timezone
 
-from . import calendar_insights, calendar_sync, nova
+from . import calendar_insights, calendar_sync, integrations, nova
 
 log = logging.getLogger("mn")
 
@@ -72,7 +72,7 @@ def _convert(e):
 
 
 def fetch_raw():
-    s = nova.Session("calendar")
+    s = integrations.session("calendar")
     now = datetime.now(timezone.utc)
     args = {"calendarId": "primary", "singleEvents": True, "orderBy": "startTime", "maxResults": 250,
             "timeMin": datetime.combine(datetime.now().date(), datetime.min.time()).astimezone().isoformat(), "timeMax": (now + timedelta(hours=48)).isoformat()}
@@ -107,7 +107,7 @@ def pull():
 
 
 def status():
-    return {"signed_in": nova.connected("calendar")}
+    return {"signed_in": integrations.connected("calendar")}
 
 
 def watch():

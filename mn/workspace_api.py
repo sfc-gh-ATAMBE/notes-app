@@ -194,8 +194,8 @@ class PermissionDecision(StrictBody):
 
 @router.get('/api/task-execution/availability')
 def execution_availability():
-    from . import task_acp
-    return task_acp.availability()
+    from . import task_runs
+    return task_runs.availability()
 
 
 class RuntimeVerify(StrictBody):

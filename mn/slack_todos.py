@@ -5,7 +5,7 @@ import re
 import time
 from urllib.parse import urlparse
 
-from . import db, llm, nova, snow, todo_evidence
+from . import db, integrations, llm, nova, snow, todo_evidence
 from .deadlines import DEADLINE_POLICY, extracted_due_date, source_date
 
 POLL_SECONDS = 600
@@ -197,7 +197,7 @@ def poll(now=None):
     try:
         if not llm.ready("todos"):
             raise snow.SessionRequired("Sign in to Snowflake from meeting Background to enable Slack suggestions.")
-        session = nova.Session("slack")  # access_token only; never invokes login()
+        session = integrations.session("slack")  # access_token only; never invokes login()
         tools = session.tools()
         required = {"slack_read_user_profile", "slack_search_public_and_private"}
         if not required.issubset(tools) or not all(session.read_only(n) for n in required):

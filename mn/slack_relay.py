@@ -8,7 +8,7 @@ import logging
 import re
 import time
 
-from . import db, slack_bot
+from . import db, integrations, slack_bot
 
 log = logging.getLogger("mn.slackrelay")
 TRIGGER = re.compile(r"^\s*!notes\b[:,]?\s*", re.I)
@@ -36,7 +36,7 @@ class Relay:
     def __init__(self, session=None):
         from . import nova
         slack_bot.setup()
-        self.session = session or nova.Session("slack")
+        self.session = session or integrations.session("slack")
         from .slack_todos import profile
         self.uid = profile(self.session.call("slack_read_user_profile", {}))["id"]
         self.since = time.time() - 60

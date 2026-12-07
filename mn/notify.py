@@ -9,7 +9,7 @@ import socket
 import threading
 import time
 
-from . import config, vault
+from . import config, integrations, vault
 
 log = logging.getLogger("mn.notify")
 BEAT_SECONDS = 60
@@ -53,7 +53,7 @@ def startup_text(previous, now=None):
 
 def _nova_send(text):
     from . import nova
-    s = nova.Session("slack")
+    s = integrations.session("slack")
     global _owner
     if _owner is None:
         from .slack_todos import profile

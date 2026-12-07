@@ -16,7 +16,7 @@ import time
 import uuid
 from types import SimpleNamespace
 
-from . import chat, config, db, vault
+from . import chat, config, db, integrations, vault
 
 log = logging.getLogger("mn.slackbot")
 
@@ -376,7 +376,7 @@ def nova_mentions(mn, since):
     """Owner's messages that tag the bot or start with !notes, via the owner's Nova Slack search."""
     from . import nova, slack_relay
     from .slack_todos import search_page
-    session = nova.Session('slack')
+    session = integrations.session('slack')
     args = {'after': str(int(since - 300)), 'before': str(int(time.time() + 60)), 'keywords': [f'<@{mn.bot_user}>'],
             'filters': f'from:<@{mn.owner_id}>', 'sort': 'timestamp', 'sort_dir': 'asc', 'limit': 20,
             'response_format': 'detailed', 'include_context': False, 'natural_language_query': ''}

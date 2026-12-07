@@ -19,7 +19,7 @@ from urllib.parse import urlsplit
 
 import numpy as np
 
-from . import db
+from . import db, integrations
 
 log = logging.getLogger(__name__)
 
@@ -282,7 +282,7 @@ def refresh_linked(reader_factory=None, now=None):
     from . import nova, task_sources
     now = now or time.time()
     if reader_factory is None:
-        if not nova.connected('drive'):
+        if not integrations.connected('drive'):
             return 0
         reader_factory = lambda: task_sources.Reader(seconds=240, pages=250)
     with _connect() as con:
