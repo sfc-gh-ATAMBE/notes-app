@@ -215,6 +215,15 @@ def embed_texts(texts, *, timeout=60, slot_wait=5):
 
 # ---------------------------------------------------------------- settings helpers
 
+def uses_snowflake(cfg=None):
+    """Does any configured feature need a Snowflake session?"""
+    cfg = cfg or config.peek()
+    providers = {settings_for(f, cfg)["provider"] for f in [None, *FEATURES]}
+    embed = cfg.get("embed_provider") or settings_for(None, cfg)["provider"]
+    return ("snowflake" in providers or embed == "snowflake" or bool(cfg.get("zoom_transcript_view"))
+            or bool(cfg.get("employee_directory_table")) or cfg.get("task_backend") == "cortex_acp")
+
+
 def describe():
     s = settings_for()
     try:

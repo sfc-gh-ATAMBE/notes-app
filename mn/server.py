@@ -61,6 +61,8 @@ async def lifespan(app):
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
 app.include_router(workspace_api.router)
 app.include_router(chat_api.router)
+from . import settings_api  # noqa: E402 - after app creation, like the routers above
+app.include_router(settings_api.router)
 
 
 from fastapi.exceptions import RequestValidationError
@@ -565,8 +567,12 @@ def snowflake_signin():
 
 @app.get('/api/signin/status')
 def signin_status():
-    from . import integrations
-    return {"snowflake": snow.session_status(), **integrations.signin_status()}
+    from . import integrations, llm
+    snowflake = snow.session_status()
+    if not llm.uses_snowflake():
+        # Nothing configured needs Snowflake: don't ask the user to sign in to it.
+        snowflake = {"status": "signed_in", "not_needed": True}
+    return {"snowflake": snowflake, **integrations.signin_status()}
 
 
 @app.post('/api/signin/{service}')

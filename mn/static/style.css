@@ -659,3 +659,19 @@ a.rec { text-decoration:none; } a.rec:hover { text-decoration:underline; }
 .slide-frame li::marker { color:#29B5E8; }
 .slide-title-page { background:#29B5E8; color:#fff; border-top-color:#11567F; }
 .slide-title-page h1, .slide-title-page h2, .slide-title-page h3 { color:#fff; }
+
+/* Settings */
+.settings-page { max-width: 860px; }
+.settings-section h2 { margin-top: 0; }
+.settings-field { display: grid; gap: var(--space-1); margin: var(--space-3) 0; }
+.settings-field > span { font-weight: 600; }
+.settings-field input:not([type="checkbox"]), .settings-field select { width: 100%; }
+.settings-field .row input { flex: 1; min-width: 12em; }
+.settings-grid { display: grid; grid-template-columns: minmax(10em, 1.4fr) 1fr 1fr; gap: var(--space-2); align-items: center; margin: var(--space-3) 0; }
+.settings-integration { border-top: 1px solid var(--line); padding-top: var(--space-3); margin-top: var(--space-3); }
+.settings-integration .row { gap: var(--space-2); flex-wrap: wrap; align-items: center; }
+.settings-actions { gap: var(--space-2); align-items: center; margin-top: var(--space-3); }
+.settings-status.error { color: var(--red); }
+@media (max-width: 640px) { .settings-grid { grid-template-columns: 1fr; } }
+.settings-page .row { justify-content: flex-start; }
+.settings-section details > .row input { flex: 1; min-width: 14em; }

@@ -840,8 +840,8 @@ window.addEventListener("beforeunload", (e) => {
 function mountHomeSignin() {
   const box = $('#homeSignin'), epoch = workspaceUI.epoch;
   if (!box) return;
-  const labels = { snowflake: 'Snowflake', calendar: 'Calendar', slack: 'Slack', drive: 'Drive' };
-  const hints = { snowflake: 'Slack suggestions, workstream AI, and knowledge updates', calendar: 'Google Calendar', slack: 'Slack requests and context', drive: 'Google Drive context' };
+  const labels = { snowflake: 'Snowflake', calendar: 'Calendar', slack: 'Slack', drive: 'Drive', gmail: 'Gmail', zoom: 'Zoom' };
+  const hints = { snowflake: 'Snowflake Cortex AI and knowledge updates', calendar: 'Your calendar', slack: 'Slack requests and context', drive: 'Google Drive context', gmail: 'Email context for meeting prep', zoom: 'Zoom meeting details' };
   box.innerHTML = `<div class="home-snowflake"><span class="snowflake-status muted" role="status" aria-live="polite">Checking Snowflake...</span><button class="home-snow-signin">Sign in to Snowflake</button><button class="signin-pause">Disable automatic sign-in</button></div><button class="signin-icon" aria-label="Sign-in options" aria-expanded="false" aria-controls="signinPanel" title="Sign in for Snowflake AI, Calendar, Slack, or Drive" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="8" cy="8" r="4"/><path d="m11 11 9 9m-4-4 3-3m-6 0 3-3"/></svg></button>
     <div id="signinPanel" class="menu-panel" hidden><div class="signin-services"></div><p class="muted" role="status" aria-live="polite"></p><button class="signin-dismiss">Dismiss</button></div>`;
   const icon = $('.signin-icon', box), panel = $('#signinPanel', box), services = $('.signin-services', box), message = $('#signinPanel [role="status"]', box);
@@ -856,13 +856,14 @@ function mountHomeSignin() {
   box.onkeydown = event => { if (event.key === 'Escape') { event.preventDefault(); close(); } };
   const draw = states => {
     const busy = authBusy(), snow = states.snowflake?.status;
+    $('.home-snowflake', box).hidden = !!states.snowflake?.not_needed && !signin.uncertain;
     snowStatus.textContent = signin.message || (signin.uncertain ? 'Snowflake status unavailable' : snow === 'signed_in' ? 'Snowflake signed in' : snow === 'signing_in' || signin.posting ? 'Snowflake signing in...' : snow === 'error' ? 'Snowflake sign-in failed. Retry sign-in.' : snow === 'idle' ? 'Snowflake signed out' : 'Checking Snowflake...');
     snowButton.hidden = snow === 'signed_in' && !signin.uncertain;
     snowButton.disabled = busy;
     snowButton.textContent = signin.uncertain ? 'Check Snowflake status' : snow === 'error' ? 'Retry Snowflake sign-in' : 'Sign in to Snowflake';
     pause.hidden = signin.attempted || signin.paused || snow === 'signed_in' || !navigator.locks?.request;
     pause.title = 'Prevents a future automatic attempt; does not cancel backend sign-in';
-    const needed = Object.keys(labels).filter(service => states[service]?.status !== 'signed_in');
+    const needed = Object.keys(labels).filter(service => service in states && states[service]?.status !== 'signed_in');
     icon.hidden = !needed.length;
     icon.classList.toggle('signing-in', busy);
     icon.setAttribute('aria-label', busy ? 'Sign-in in progress; view status' : 'Sign-in options');
@@ -1496,6 +1497,11 @@ function route() {
   else if ((m = h.match(/^#\/task\/([A-Za-z0-9_-]+)$/))) taskWorkspace(m[1]).then(routeSuccess).catch(alertErr);
   else if ((m = h.match(/^#\/(resource|client|concept|person)\/([A-Za-z0-9_-]+)$/))) { disposeEditors(); graphNodeDetail(m[1] + ':' + m[2], view).then(routeSuccess).catch(alertErr); }
   else if (h === '#/graph') knowledgeGraph().then(routeSuccess).catch(alertErr);
+  else if (h === '#/settings') {
+    disposeEditors(); view.dataset.tab = 'settings';
+    document.querySelectorAll('#tabs a').forEach((a) => a.classList.toggle('active', a.dataset.tab === 'settings'));
+    window.MNSettings.settingsPage(view).then(routeSuccess).catch(alertErr);
+  }
   else if (h === '#/tasks') home('tasks').then(routeSuccess).catch(alertErr);
   else if (h === "#/todos") workspaceHome().then(routeSuccess).catch(alertErr);
   else if (h === "#/upcoming") home("upcoming").then(routeSuccess).catch(alertErr);

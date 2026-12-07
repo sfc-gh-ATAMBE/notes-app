@@ -10,7 +10,7 @@
 <body>
   <header>
     <a href="#/" class="brand">Meeting Notes</a>
-    <nav id="tabs" aria-label="Main navigation"><a href="#/" data-tab="home">Home</a><div id="notesNavigation" class="notes-navigation"><a href="#/todos" data-tab="todos">Notes</a><button id="notesToggle" type="button" aria-label="Choose a parent workstream" aria-expanded="false" aria-controls="notesParents">&#9662;</button><div id="notesParents" class="notes-parents" hidden></div></div><a href="#/tasks" data-tab="tasks">TODO</a><a href="#/upcoming" data-tab="upcoming">Upcoming</a><a href="#/graph" data-tab="graph">Knowledge Graph</a></nav>
+    <nav id="tabs" aria-label="Main navigation"><a href="#/" data-tab="home">Home</a><div id="notesNavigation" class="notes-navigation"><a href="#/todos" data-tab="todos">Notes</a><button id="notesToggle" type="button" aria-label="Choose a parent workstream" aria-expanded="false" aria-controls="notesParents">&#9662;</button><div id="notesParents" class="notes-parents" hidden></div></div><a href="#/tasks" data-tab="tasks">TODO</a><a href="#/upcoming" data-tab="upcoming">Upcoming</a><a href="#/graph" data-tab="graph">Knowledge Graph</a><a href="#/settings" data-tab="settings">Settings</a></nav>
     <form id="searchForm"><input id="q" type="search" placeholder="Search all meetings…"></form>
     <button id="chatToggle" type="button" class="icon-button chat-toggle" aria-controls="chatSidebar" aria-expanded="false" aria-label="Chat" title="Chat"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 5h14v10H9l-4 4z"/></svg><span>Chat</span></button>
     <a id="recBadge" class="rec hidden" href="#/" title="Open the meeting being recorded">● Recording</a>
@@ -36,6 +36,7 @@
   <script src="/static/knowledge.js"></script>
   <script src="/static/chat.js"></script>
   <script src="/static/publish.js"></script>
+  <script src="/static/settings.js"></script>
   <script src="/static/app.js"></script>
 </body>
 </html>
