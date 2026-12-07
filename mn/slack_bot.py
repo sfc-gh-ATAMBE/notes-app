@@ -25,6 +25,8 @@ TURN_TIMEOUT = 300
 DAILY_SEND_CAP = 50
 MAX_MESSAGE = 11000
 DONE = ('completed', 'awaiting_user', 'awaiting_approval', 'session_required', *chat.TERMINAL)
+SIGNIN_NEEDED = ("My Snowflake sign-in expired, so I can't read your notes right now. Open " + APP_URL +
+                 " and click Sign in (or reload the page), then ask me again.")
 
 DRAFT_RE = re.compile(r'^\s*(?:please\s+)?(?:draft|write|create|start)\s+(?:me\s+)?(?:an?\s+|the\s+)?'
                       r'(?:new\s+)?(?:doc(?:ument)?|page|memo|brief|note|prd|spec|one[- ]pager|outline|email|message|summary)\b',
@@ -158,6 +160,8 @@ def handle_request(text, thread_key, history=()):
         reply, state, link = draft_document(thread_key, with_history(value, history))
         return f"{reply or 'Draft did not finish (' + state + ').'}\n\nOpen the document: {link}"
     reply, state = ask_chat(thread_key, with_history(value, history))
+    if state == 'session_required':
+        return SIGNIN_NEEDED
     if reply:
         return reply
     return {'busy': 'Still working on your previous message in this thread.',
@@ -358,7 +362,9 @@ def poll_once(app, since, search=None):
     mn, client, now = app.mn, app.client, time.time()
     msgs = client.conversations_history(channel=mn.owner_dm, oldest=f'{since:.6f}', limit=50).get('messages', [])
     for m in sorted(msgs, key=lambda m: float(m['ts'])):
-        if m.get('user') == mn.owner_id and not m.get('bot_id') and not m.get('subtype'):
+        # Sender check only: the bot's replies come from bot_user; owner messages may carry bot_id when
+        # posted through an app with the owner's token.
+        if m.get('user') == mn.owner_id and not m.get('subtype'):
             mn.serve({**m, 'channel': mn.owner_dm}, client, {})
     if search:
         for m in search(mn, since):
