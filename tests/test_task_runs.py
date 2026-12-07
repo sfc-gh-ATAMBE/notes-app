@@ -23,6 +23,8 @@ class ExecutionTest(unittest.TestCase):
                         patch.object(db, 'DB_PATH', root / 'db.sqlite')]
         for item in self.patches:
             item.start()
+        # These tests cover the Cortex Code ACP runtime; tests/test_task_agent.py covers the native loop.
+        (root / 'config.json').write_text(json.dumps({**config.DEFAULTS, 'task_backend': 'cortex_acp'}))
         db.init()
         db.save_todos([{'id': 'task', 'title': 'Synthetic review', 'body': 'Read synthetic evidence', 'done': False}])
         self.page = workspace.create_page('Synthetic', 'other', richdoc.from_markdown('Synthetic evidence token=synthetic-secret'))

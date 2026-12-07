@@ -157,7 +157,7 @@ class SlackWiringTest(unittest.TestCase):
             serve=serve, owner_dm='DOWNER', bot_user='UBOT', owner_id='UOWNER'))
         app.client.conversations_history.return_value = {'messages': [
             {'ts': '2.0', 'user': 'UOWNER', 'text': 'later'}, {'ts': '1.0', 'user': 'UOWNER', 'text': 'first'},
-            {'ts': '3.0', 'bot_id': 'B1', 'text': 'my own reply'}]}
+            {'ts': '3.0', 'user': 'UBOT', 'bot_id': 'B1', 'text': 'my own reply'}]}
         since = slack_bot.poll_once(app, 0, search=lambda mn, since: [
             {'channel': 'C1', 'ts': '9.0', 'user': 'UOWNER', 'text': '<@UBOT> hi'}])
         self.assertGreater(since, 0)
