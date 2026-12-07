@@ -23,7 +23,7 @@ for c in python3.13 python3.12 python3.11 python3; do
 done
 [ -n "$PY" ] || die "Python 3.11+ not found. Install it from https://www.python.org/downloads/macos/ or with Homebrew (brew install python@3.12)."
 command -v node >/dev/null 2>&1 || die "Node.js 20+ not found. Install it from https://nodejs.org or with Homebrew (brew install node)."
-node -e 'process.exit(+process.versions.node.split(".")[0] < 20)' || die "Node.js 20+ required (found $(node --version))."
+node -e 'process.exit(Number(process.versions.node.split(".")[0]) < 20 ? 1 : 0)' || die "Node.js 20+ required (found $(node --version))."
 
 say "Python environment (.venv)"
 [ -x .venv/bin/python ] || "$PY" -m venv .venv

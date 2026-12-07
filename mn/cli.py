@@ -3,8 +3,8 @@
   mn list [--days N]            recent meetings
   mn search <query...>          full-text search across transcripts, notes, summaries
   mn show <id> [--transcript]   summary (and optionally transcript) as markdown
-  mn ask <id> <question...>     ask Cortex a question about one meeting
-  mn zoom <id>                  check Snowhouse for the Zoom transcript now
+  mn ask <id> <question...>     ask the AI a question about one meeting
+  mn zoom <id>                  import the Zoom transcript now (optional; needs zoom_transcript_view)
   mn capture-url <url> [--target NAME] [--passcode P] [--description D] [--title T] [--wait]
                                 headlessly capture a recorded session from a web page into a new meeting
   mn capture-status [<job|id>]  progress of URL captures
