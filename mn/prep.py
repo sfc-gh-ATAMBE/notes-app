@@ -341,16 +341,23 @@ def build(ev, interactive=False):
         stamp = {"fingerprint": fingerprint(ev), "event_id": ev.get("event_id"), "built_at": time.time()}
         _save(uid, status="building", error=None, event_id=ev.get("event_id"))
         ctx = {"people": people(ev)}
-        items = []
+        items, failed = [], []
         for src in SOURCES:
             try:
                 items += src(ev, ctx)
             except nova.LoginRequired:
                 log.info("prep: %s needs sign-in", src.__name__)
             except Exception as e:
+                failed.append(src.__name__)
                 log.warning("prep source %s failed: %s", src.__name__, e)
+        kept = prev["bullets"] if prev and (prev["edited"] or prev["status"] == "ready") else ""
         if not items:
-            _save(uid, status="empty", sources=[], bullets=prev["bullets"] if prev and prev["edited"] else "", **stamp)
+            if failed:
+                # Transient source outages must not look final: error status is retried after RETRY_AFTER.
+                _save(uid, status="ready" if kept else "error", bullets=kept,
+                      error=f"sources failed: {', '.join(failed)}", built_at=time.time())
+                return get(uid)
+            _save(uid, status="ready" if kept else "empty", sources=[], bullets=kept, **stamp)
             return get(uid)
         if not interactive and not signed_in():
             # The fingerprint is recorded so the watcher retries this as soon as a session exists.
@@ -359,6 +366,8 @@ def build(ev, interactive=False):
         bullets = _write(ev, ctx, items)
         if prev and prev["edited"]:
             bullets = prev["bullets"]  # never overwrite the user's edits
+        elif not bullets and kept:
+            bullets = kept  # a refresh that finds nothing new keeps the Background it already had
         _save(uid, status="ready" if bullets else "empty", bullets=bullets, sources=items, **stamp)
     except Exception as e:
         log.exception("prep failed for %s", uid)
