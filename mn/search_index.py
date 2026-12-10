@@ -207,6 +207,18 @@ def _linked_units(con):
             _hash(r['title'], r['hash']), (lambda row=r: _chunks(row['text'], 'linked'))
 
 
+def _coco_units(con):
+    from . import coco_chats
+    for s in coco_chats.sessions():
+        def chunks(item=s):
+            text, urls = coco_chats.transcript(item['path'])
+            out = _chunks(text, 'chat')
+            if urls:
+                out += _chunks('Links from this chat:\n' + '\n'.join(urls), 'links')
+            return out
+        yield 'coco:' + s['id'], 'coco', s['title'], '', s['ts'], _hash('coco-v3', s['fingerprint']), chunks
+
+
 def sync(force=False, max_age=15.0):
     """Bring the keyword index up to date. Cheap when nothing changed."""
     global _last_sync, _space
@@ -218,7 +230,7 @@ def sync(force=False, max_age=15.0):
         with _connect() as con:
             known = {r['id']: r['fingerprint'] for r in con.execute('select id, fingerprint from si_units')}
             seen = set()
-            for gen in (_meeting_units, _page_units, _resource_units, _linked_units):
+            for gen in (_meeting_units, _page_units, _resource_units, _linked_units, _coco_units):
                 for uid, scope, title, url, ts, fp, chunks in list(gen(con)):
                     seen.add(uid)
                     if known.get(uid) == _fingerprint(fp):
@@ -542,6 +554,56 @@ def query(q, limit=30, embed=None):
         })
     results.sort(key=lambda r: (-r['score'], -(r['ts'] or 0)))
     return {'results': results[:limit], 'semantic': semantic_state, 'pending': pending_count()}
+
+
+def evidence(q, units=6, per_unit=3, max_chars=9000, embed=None):
+    """Top search hits as full chunk text (not 220-char snippets) for an agent prompt.
+
+    Starts with one compact, deduplicated link list across all hits (deployed apps, repos and
+    docs first), since URLs often appear only in CoCo tool output and are the usual ask; then
+    each unit's best-matching chunks.
+    """
+    hits = query(q, limit=units, embed=embed)['results']
+    terms = _terms(q)
+    out, used, links = [], 0, []
+    with _connect() as con:
+        for h in hits:
+            rows = con.execute('select kind, text from si_chunks where unit=?', (h['id'],)).fetchall()
+            for r in rows:
+                if r['kind'] == 'links':
+                    links += [(h['title'], u.strip(), h['ts'] or 0) for u in r['text'].splitlines() if u.strip().startswith('http')]
+            ranked = sorted((r for r in rows if r['kind'] != 'links'),
+                            key=lambda r: -sum(_count(r['text'].lower(), t) for t in terms))[:per_unit]
+            body = '\n...\n'.join(r['text'] for r in ranked)
+            label = {'coco': 'CoCo chat', 'meeting': 'Meeting', 'linked': 'Linked doc'}.get(h['scope'], h['scope'].title())
+            when = time.strftime('%Y-%m-%d', time.localtime(h['ts'])) if h['ts'] else ''
+            out.append(f"[{label}] {h['title']} ({when})\n{body}")
+    seen, listed = set(), []
+    # Newest source first within each kind, so 'latest/updated' questions see the current link first.
+    for title, url, ts in sorted(links, key=lambda item: (-_link_rank(item[1]), -item[2])):
+        if url not in seen and len(listed) < 40:
+            seen.add(url)
+            when = time.strftime('%Y-%m-%d', time.localtime(ts)) if ts else ''
+            listed.append(f'- {url}  (from: {title}, {when})')
+    head = ('Links found in these sources, newest first:\n' + '\n'.join(listed)) if listed else ''
+    text, used = head, len(head)
+    for block in out:
+        if used >= max_chars:
+            break
+        block = block[:max_chars - used]
+        text += ('\n\n' if text else '') + block
+        used += len(block) + 2
+    return text
+
+
+def _link_rank(url):
+    """Prefer things people ask for (deployed apps, repos, docs) over API and asset URLs."""
+    u = url.lower()
+    if 'snowflake.app' in u or 'snowflakecomputing.app' in u:
+        return 3
+    if 'github.com' in u or 'docs.google.com' in u or 'slack.com/archives' in u:
+        return 2
+    return 0 if re.search(r'\.(png|jpe?g|svg|css|js|json)(\?|$)|/static/|/assets/', u) else 1
 
 
 # ---------------------------------------------------------------- background worker

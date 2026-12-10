@@ -1395,7 +1395,7 @@ view.addEventListener("click", (e) => {
 });
 
 // ---------------------------------------------------------------- search
-const SEARCH_LABELS = { meeting: 'Meeting', page: 'Note', document: 'Document', resource: 'Resource', linked: 'Linked doc' };
+const SEARCH_LABELS = { meeting: 'Meeting', page: 'Note', document: 'Document', resource: 'Resource', linked: 'Linked doc', coco: 'CoCo chat' };
 const SEARCH_KINDS = { notes: 'notes', transcript: 'transcript', page: '', document: '', resource: '', linked: '', title: '' };
 async function search(q) {
   const data = await api(`/api/search?q=${encodeURIComponent(q)}`);
