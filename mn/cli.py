@@ -97,6 +97,24 @@ def _wait_capture(key, as_json):
         time.sleep(5)
 
 
+def _resolve(a):
+    from . import resolve
+    if a.kind == "alias":
+        if not a.target:
+            sys.exit("mn resolve alias <word> <target> [--as person|document|channel] [--context ...]")
+        return print(json.dumps(resolve.learn(a.query, a.alias_kind, a.target, a.context)))
+    out = getattr(resolve, a.kind)(a.query, a.context, a.limit)
+    if a.json:
+        return print(json.dumps(out, indent=1))
+    print(f"{a.kind} {a.query!r}: {out['status'].upper()}")
+    for c in out["candidates"]:
+        ids = ", ".join(c.get("slack_ids", []) + c.get("emails", [])) or c.get("id", "")
+        links = "  " + " ".join(c.get("urls", [])[:2]) if c.get("urls") else ""
+        print(f"  {c['score']:.2f}  {c.get('name') or c.get('title')}  [{ids}]{links}")
+        for e in c["evidence"][:3]:
+            print(f"        - {e}")
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(prog="mn", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -143,9 +161,20 @@ def main(argv=None):
     graph_cli.add_parser(sub)
     from . import slackbot_cli
     slackbot_cli.add_parser(sub)
+    rv = sub.add_parser("resolve", help="who/what do I mean: rank people, documents or Slack channels from context")
+    rv.add_argument("kind", choices=["person", "document", "channel", "alias"])
+    rv.add_argument("query", help="name/title/channel; for alias: the word to remember, e.g. Will")
+    rv.add_argument("target", nargs="?", help="alias only: what it means (Slack id U..., doc url/unit, channel C...)")
+    rv.add_argument("--context", default="", help="what the request is about (topic, thread, meeting)")
+    rv.add_argument("--as", dest="alias_kind", default="person", choices=["person", "document", "channel"])
+    rv.add_argument("--limit", type=int, default=5)
+    rv.add_argument("--json", action="store_true")
     a = p.parse_args(argv)
     if a.cmd == "graph":
         return graph_cli.run(a)
+    if a.cmd == "resolve":
+        db.init()
+        return _resolve(a)
     if a.cmd in ("slackbot", "backup"):
         db.init()
         return slackbot_cli.run(a)

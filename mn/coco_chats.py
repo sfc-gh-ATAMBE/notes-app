@@ -92,3 +92,17 @@ def transcript(path):
     # Tool output is wrapped at ~80 columns, so a URL also appears cut short; keep only the longest.
     seen = [u for u in seen if not any(o != u and o.startswith(u) for o in seen)][:200]
     return '\n\n'.join(turns), seen
+
+
+CHANNEL = re.compile(r'Channel: (#?[A-Za-z0-9_ .-]{2,80}?) \(ID: ([CDG][A-Z0-9]{8,11})\)')
+
+
+def channels(path):
+    """(channel_id, name) pairs seen in Slack tool output, so channels can be found by name later."""
+    with open(path, errors='replace') as f:
+        raw = f.read()
+    found = {}
+    for name, cid in CHANNEL.findall(raw):
+        if name not in ('Group DM', 'DM'):
+            found[cid] = name.lstrip('#')
+    return list(found.items())

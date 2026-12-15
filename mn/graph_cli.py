@@ -123,11 +123,30 @@ def add_parser(sub):
     rp = gs.add_parser('rename-person'); rp.add_argument('id'); rp.add_argument('name')
     xp = gs.add_parser('archive-person', help='hide a junk person (reversible with --restore)')
     xp.add_argument('id'); xp.add_argument('--restore', action='store_true')
+    rr = gs.add_parser('repair', help='merge people duplicated by Slack/email identity bugs (dry run unless --apply)')
+    rr.add_argument('--apply', action='store_true', help='back up the DB, then merge')
+    rr.add_argument('--team', help='Slack workspace id T...; default: from the bot token')
     for p in gs.choices.values():
         p.add_argument('--json', action='store_true')
 
 
+def _repair(a):
+    from . import config, db, knowledge, vault
+    team = a.team
+    if not team:
+        token = vault.get('slackbot-bot-token')
+        if not token:
+            raise GraphError('Pass --team T... (no Slack bot token to read it from)')
+        from slack_sdk import WebClient
+        team = WebClient(token=token).auth_test()['team_id']
+    db.init()
+    return knowledge.repair_identities(team, apply=a.apply, backup_dir=config.DATA_DIR / 'backups')
+
+
 def run(a):
+    if a.graph_cmd == 'repair':
+        out = _repair(a)
+        return print(json.dumps(out, indent=1))
     try:
         out = _run(a)
     except GraphError as exc:

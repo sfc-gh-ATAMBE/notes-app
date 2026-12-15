@@ -62,6 +62,8 @@ class Relay:
             handled += 1
             try:
                 reply = slack_bot.handle_request(request, message["key"], context_lines(message))
+                if isinstance(reply, dict):  # needs Send/Pick buttons, which only the Slack app can show
+                    reply = reply['text'] + " (open the @arjunnotes bot DM to confirm the recipient)"
             except Exception as exc:
                 log.exception("request failed")
                 reply = f"Something went wrong: {exc}"

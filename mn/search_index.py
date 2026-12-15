@@ -208,15 +208,17 @@ def _linked_units(con):
 
 
 def _coco_units(con):
-    from . import coco_chats
+    from . import coco_chats, resolve
     for s in coco_chats.sessions():
         def chunks(item=s):
             text, urls = coco_chats.transcript(item['path'])
+            for cid, name in coco_chats.channels(item['path']):
+                resolve.remember_channel(con, cid, name)
             out = _chunks(text, 'chat')
             if urls:
                 out += _chunks('Links from this chat:\n' + '\n'.join(urls), 'links')
             return out
-        yield 'coco:' + s['id'], 'coco', s['title'], '', s['ts'], _hash('coco-v3', s['fingerprint']), chunks
+        yield 'coco:' + s['id'], 'coco', s['title'], '', s['ts'], _hash('coco-v4', s['fingerprint']), chunks
 
 
 def sync(force=False, max_age=15.0):

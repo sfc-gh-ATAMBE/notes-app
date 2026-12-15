@@ -63,6 +63,8 @@ app.include_router(workspace_api.router)
 app.include_router(chat_api.router)
 from . import settings_api  # noqa: E402 - after app creation, like the routers above
 app.include_router(settings_api.router)
+from . import resolve_api  # noqa: E402
+app.include_router(resolve_api.router)
 
 
 from fastapi.exceptions import RequestValidationError

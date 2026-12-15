@@ -118,11 +118,13 @@ def person(con, name, source, identifiers=(), verified=True):
         if kind == 'email':
             value, realm = email(value), ''
         elif kind == 'slack':
-            if not re.fullmatch(r'U[A-Z0-9]+', value):
+            if not re.fullmatch(r'[UW][A-Z0-9]{3,}', value):  # rejects stubs like 'U00'
                 raise ValueError('Invalid Slack user ID')
             if realm and not re.fullmatch(r'T[A-Z0-9]+', realm):
                 raise ValueError('Invalid Slack workspace ID')
-            realm = realm or 'unknown:' + source
+            # The app talks to one workspace; once its id is known, sourceless Slack IDs join it
+            # instead of minting a per-message realm (which duplicated a person per message).
+            realm = realm or slack_workspace(con) or 'unknown:' + source
         else:
             raise ValueError('Invalid identifier kind')
         if not verified:
@@ -177,11 +179,39 @@ def ingest_calendar(con, events):
                         (source, key, role, date, address))
 
 
+NAME_EMAIL = re.compile(r'^\s*(.*?)\s*<\s*([^\s<>@]+@[^\s<>@]+\.[^\s<>@]+)\s*>\s*$')
+
+
+def split_name_email(value):
+    """'Will Uppington <will@x.com>' -> ('Will Uppington', 'will@x.com'); plain names pass through."""
+    match = NAME_EMAIL.match(value or '')
+    if not match:
+        return value, None
+    return (match[1] or match[2]), match[2].lower()
+
+
+def slack_workspace(con):
+    try:
+        row = con.execute("select value from knowledge_state where key='slack_team_id'").fetchone()
+    except sqlite3.OperationalError:
+        return None
+    return row[0] if row and re.fullmatch(r'T[A-Z0-9]+', row[0] or '') else None
+
+
 def ingest_slack(con, identity, source, date=None):
+    name, address = split_name_email(identity.get('name') or '')
     identifiers = [('slack', identity.get('team_id') or '', identity['id'])]
-    if identity.get('email'):
-        identifiers.append(('email', '', identity['email']))
-    key = person(con, identity.get('name') or identity['id'], source, identifiers)
+    if identity.get('email') or address:
+        identifiers.append(('email', '', identity.get('email') or address))
+    try:
+        key = person(con, name or identity['id'], source, identifiers)
+    except ValueError:
+        # Email and Slack id point at different people (pre-repair duplicates), or the id is a
+        # parsing artifact: never block ingestion, fall back to fewer identifiers.
+        try:
+            key = person(con, name or identity['id'], source, identifiers[:1])
+        except ValueError:
+            key = person(con, name or identity['id'], source, [])
     if date:
         con.execute('insert or ignore into knowledge_participants values(?,?,?,?,?)', (source, key, 'requester', date, identity['id']))
     return key
@@ -198,6 +228,32 @@ def canonical(con, key):
             return key
         key = row['new_id']
     raise ValueError('Person merge cycle')
+
+
+def _fold(con, keep, dupe):
+    """Move one duplicate's identifiers, participation, claims and manual links onto `keep`."""
+    row = con.execute('select * from people where id=?', (dupe,)).fetchone()
+    if not row:
+        raise KeyError(dupe)
+    con.execute('update or ignore person_identifiers set person_id=? where person_id=?', (keep, dupe))
+    con.execute('delete from person_identifiers where person_id=?', (dupe,))
+    con.execute('update or ignore knowledge_participants set person_id=? where person_id=?', (keep, dupe))
+    con.execute('delete from knowledge_participants where person_id=?', (dupe,))
+    con.execute('update knowledge_claims set person_id=? where person_id=?', (keep, dupe))
+    for ref_col, other_col in (('source_ref', 'target_ref'), ('target_ref', 'source_ref')):
+        for edge in con.execute(f'select * from manual_edges where {ref_col}=?', ('person:' + dupe,)).fetchall():
+            clash = con.execute(f'select 1 from manual_edges where {ref_col}=? and {other_col}=? and relation=?',
+                                ('person:' + keep, edge[other_col], edge['relation'])).fetchone()
+            if clash:
+                con.execute('update manual_edges set archived=1,revision=revision+1,updated_at=? where id=?', (time.time(), edge['id']))
+            else:
+                con.execute(f'update manual_edges set {ref_col}=?,revision=revision+1,updated_at=? where id=?',
+                            ('person:' + keep, time.time(), edge['id']))
+    con.execute('update person_merges set new_id=? where new_id=?', (keep, dupe))
+    con.execute('insert or replace into person_merges values(?,?,?,?)',
+                (dupe, keep, time.time(), json.dumps(dict(row))))
+    con.execute('delete from people where id=?', (dupe,))
+    return row
 
 
 def merge_people(keep, dupes, name=None):
@@ -217,28 +273,9 @@ def merge_people(keep, dupes, name=None):
             dupe = canonical(con, dupe)
             if dupe == keep:
                 continue
-            row = con.execute('select * from people where id=?', (dupe,)).fetchone()
-            if not row:
-                raise KeyError(dupe)
+            row = _fold(con, keep, dupe)
             aliases += [row['name']] + json.loads(row['aliases'])
             provenance |= set(json.loads(row['provenance']))
-            con.execute('update person_identifiers set person_id=? where person_id=?', (keep, dupe))
-            con.execute('update or ignore knowledge_participants set person_id=? where person_id=?', (keep, dupe))
-            con.execute('delete from knowledge_participants where person_id=?', (dupe,))
-            con.execute('update knowledge_claims set person_id=? where person_id=?', (keep, dupe))
-            for ref_col, other_col in (('source_ref', 'target_ref'), ('target_ref', 'source_ref')):
-                for edge in con.execute(f'select * from manual_edges where {ref_col}=?', ('person:' + dupe,)).fetchall():
-                    clash = con.execute(f'select 1 from manual_edges where {ref_col}=? and {other_col}=? and relation=?',
-                                        ('person:' + keep, edge[other_col], edge['relation'])).fetchone()
-                    if clash:
-                        con.execute('update manual_edges set archived=1,revision=revision+1,updated_at=? where id=?', (time.time(), edge['id']))
-                    else:
-                        con.execute(f'update manual_edges set {ref_col}=?,revision=revision+1,updated_at=? where id=?',
-                                    ('person:' + keep, time.time(), edge['id']))
-            con.execute('update person_merges set new_id=? where new_id=?', (keep, dupe))
-            con.execute('insert or replace into person_merges values(?,?,?,?)',
-                        (dupe, keep, time.time(), json.dumps(dict(row))))
-            con.execute('delete from people where id=?', (dupe,))
             merged.append(dupe)
         final = workspace.checked_text(name, 200, True) if name else target['name']
         aliases = [a for a in dict.fromkeys(aliases) if a and a != final][:30]
@@ -246,6 +283,115 @@ def merge_people(keep, dupes, name=None):
                     (final, json.dumps(aliases), json.dumps(sorted(provenance | {'manual'})), keep))
         result = next(item for item in people(con, True) if item['id'] == keep)
         return {**result, 'merged': merged}
+
+
+def repair_identities(team_id, apply=False, backup_dir=None):
+    """Collapse people duplicated by per-message Slack realms and 'Name <email>' names.
+
+    Groups people who share a verified Slack user id or email (never a name alone), keeps the
+    best-evidenced record, and pins sourceless Slack ids to `team_id`. Dry run by default; with
+    apply=True the DB is backed up first and the whole repair is one transaction.
+    """
+    if not re.fullmatch(r'T[A-Z0-9]+', team_id or ''):
+        raise ValueError('Invalid Slack workspace ID')
+    backup = None
+    if apply and backup_dir:
+        # Separate connection, before our write transaction: backing up from inside it can stall.
+        from pathlib import Path
+        Path(backup_dir).mkdir(parents=True, exist_ok=True)
+        backup = Path(backup_dir) / time.strftime('meetings-pre-identity-repair-%Y%m%d-%H%M%S.db')
+        src, dest = sqlite3.connect(db.DB_PATH, timeout=30), sqlite3.connect(backup)
+        try:
+            src.backup(dest)
+        finally:
+            dest.close()
+            src.close()
+    with db.connect(timeout=10) as con:
+        con.execute('begin immediate')
+        rows = con.execute('select * from people').fetchall()
+        names = {r['id']: r['name'] for r in rows}
+        parent = {pid: pid for pid in names}
+
+        def find(x):
+            while parent[x] != x:
+                parent[x] = parent[parent[x]]
+                x = parent[x]
+            return x
+
+        owner = {}
+        def claim(key, pid):
+            if key in owner:
+                a, b = find(owner[key]), find(pid)
+                if a != b:
+                    parent[b] = a
+            else:
+                owner[key] = pid
+        for ident in con.execute("select * from person_identifiers where verified=1 and realm not like 'manual:%'"):
+            # Real Slack user ids are 9+ chars; short ones (e.g. 'U00') are parsing artifacts shared by strangers.
+            if ident['person_id'] in parent and (ident['kind'] != 'slack' or len(ident['value']) >= 9):
+                claim((ident['kind'], ident['value'].lower()), ident['person_id'])
+        parsed = {}
+        for pid, name in names.items():
+            clean, address = split_name_email(name)
+            if address:
+                parsed[pid] = (clean, address)
+                claim(('email', address), pid)
+        groups = {}
+        for pid in names:
+            groups.setdefault(find(pid), []).append(pid)
+        groups = [g for g in groups.values() if len(g) > 1]
+        weight = {r[0]: r[1] for r in con.execute('select person_id, count(*) from knowledge_participants group by person_id')}
+        manual = {r['id']: r['manual'] for r in rows}
+        plan = []
+        for group in groups:
+            keep = max(group, key=lambda p: (manual[p], weight.get(p, 0), not parsed.get(p), p))
+            plan.append((keep, [p for p in group if p != keep]))
+        junk = [r[0] for r in con.execute(
+            """select p.id from people p where p.archived=0 and p.manual=0 and not exists (
+                   select 1 from person_identifiers i where i.person_id=p.id and (i.kind='email' or length(i.value)>=9))
+               and exists (select 1 from person_identifiers i where i.person_id=p.id)""")]
+        stale_realms = con.execute("select count(*) from person_identifiers where kind='slack' and realm like 'unknown:%'").fetchone()[0]
+        report = {'people_before': len(names), 'groups': len(plan), 'merged': sum(len(d) for _, d in plan),
+                  'people_after': len(names) - sum(len(d) for _, d in plan), 'names_with_email': len(parsed),
+                  'slack_ids_repinned': stale_realms, 'junk_archived': len(junk),
+                  'largest': sorted(({'keep': names[k], 'duplicates': len(d)} for k, d in plan),
+                                    key=lambda g: -g['duplicates'])[:10]}
+        if not apply:
+            con.execute('rollback')
+            return {**report, 'applied': False}
+        if backup:
+            report['backup'] = str(backup)
+        for keep, dupes in plan:
+            aliases = json.loads(con.execute('select aliases from people where id=?', (keep,)).fetchone()[0])
+            provenance = set(json.loads(con.execute('select provenance from people where id=?', (keep,)).fetchone()[0]))
+            for dupe in dupes:
+                row = _fold(con, keep, dupe)
+                aliases += [row['name']] + json.loads(row['aliases'])
+                provenance |= set(json.loads(row['provenance']))
+            con.execute('update people set aliases=?,provenance=?,revision=revision+1 where id=?',
+                        (json.dumps(aliases), json.dumps(sorted(provenance)), keep))
+        for pid in junk:
+            con.execute('update people set archived=1,revision=revision+1 where id=?', (pid,))
+        con.execute("insert or replace into knowledge_state values('slack_team_id',?)", (team_id,))
+        for ident in con.execute("select * from person_identifiers where kind='slack' and realm like 'unknown:%'").fetchall():
+            con.execute("update or ignore person_identifiers set realm=? where kind='slack' and realm=? and value=?",
+                        (team_id, ident['realm'], ident['value']))
+        con.execute("delete from person_identifiers where kind='slack' and realm like 'unknown:%'")
+        for row in con.execute('select id, name, aliases from people').fetchall():
+            clean, address = split_name_email(row['name'])
+            alias_list = []
+            for alias in json.loads(row['aliases']):
+                plain, alias_email = split_name_email(alias)
+                alias_list.append(plain)
+                address = address or alias_email
+            if address:
+                con.execute('insert or ignore into person_identifiers values(?,?,?,?,?,?)',
+                            (row['id'], 'email', '', address, 1, 'identity-repair'))
+            final = clean if address and clean != row['name'] else row['name']
+            alias_list = [a for a in dict.fromkeys(alias_list) if a and a != final][:30]
+            con.execute('update people set name=?,aliases=? where id=?', (final, json.dumps(alias_list), row['id']))
+        report['people_after'] = con.execute('select count(*) from people').fetchone()[0]
+        return {**report, 'applied': True}
 
 
 def archive_person(key, archived=True):

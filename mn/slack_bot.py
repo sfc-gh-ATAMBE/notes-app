@@ -32,6 +32,9 @@ DRAFT_RE = re.compile(r'^\s*(?:please\s+)?(?:draft|write|create|start)\s+(?:me\s
                       r'(?:new\s+)?(?:doc(?:ument)?|page|memo|brief|note|prd|spec|one[- ]pager|outline|email|message|summary)\b',
                       re.I)
 TODO_RE = re.compile(r'^\s*(?:please\s+)?(?:add\s+(?:a\s+)?(?:todo|task)|todo|remind me to|track)\s*:?\s*(.+)', re.I | re.S)
+# "send Will the UHC link", "ask Shveta whether ...", "ping <@U123> about ..."
+SEND_RE = re.compile(r'^\s*(?i:please\s+)?(?i:send|tell|ask|message|ping|dm|remind)\s+'
+                     r'(?P<who><@[UW][A-Z0-9]+>|[A-Z][\w.\'-]*(?:\s+[A-Z][\w.\'-]+)?)\b(?P<rest>.*)', re.S)
 
 
 def migrate(con):
@@ -42,6 +45,10 @@ def migrate(con):
         id text primary key, channel text not null, thread_ts text, source_ts text not null, sender text not null,
         source_text text not null, draft text not null, state text not null default 'pending',
         created_at real not null, decided_at real)''')
+    # Messages to other people: always previewed to the owner with the resolved recipient first.
+    con.execute('''create table if not exists slack_bot_outbox (
+        id text primary key, request text not null, draft text not null, candidates text not null,
+        chosen text, state text not null default 'pending', created_at real not null, decided_at real)''')
 
 
 def setup():
@@ -69,6 +76,9 @@ def classify(text):
         return 'todo', m.group(1).strip()
     if DRAFT_RE.match(text):
         return 'draft', text
+    m = SEND_RE.match(text)
+    if m:
+        return 'send', text
     return 'answer', text
 
 
@@ -194,12 +204,18 @@ def handle_request(text, thread_key, history=()):
         add_todo(value, 'Added from Slack')
         return f"Added TODO: *{value[:200]}*\n{APP_URL}"
     query = ' '.join([value, *history[-3:]])[:500]
+    if kind == 'send':
+        out = prepare_send(value, thread_key, history)
+        if out:
+            return out
+        kind = 'answer'  # named nobody we know (e.g. "ask Cortex ..."): answer instead
     if kind == 'draft':
         reply, state, link = draft_document(thread_key, with_evidence(with_history(value, history), query))
         return f"{reply or 'Draft did not finish (' + state + ').'}\n\nOpen the document: {link}"
-    reply, state = ask_chat(thread_key, with_evidence(with_history(value, history), query))
+    prompt = with_entities(with_evidence(with_history(value, history), query), value, query)
+    reply, state = ask_chat(thread_key, prompt)
     if state == 'session_required' and renew_signin():
-        reply, state = ask_chat(thread_key, with_evidence(with_history(value, history), query))
+        reply, state = ask_chat(thread_key, prompt)
     if state == 'session_required':
         return SIGNIN_NEEDED
     if reply:
@@ -208,11 +224,116 @@ def handle_request(text, thread_key, history=()):
             'timeout': 'That took too long; check the app for the answer.'}.get(state, f'No answer ({state}).')
 
 
+# ------------------------------------------------------------------ people and outbound messages
+def with_entities(message, text, context):
+    """Prepend who the request's names most likely refer to, so answers don't guess people."""
+    from . import resolve
+    try:
+        block = resolve.entities_block(text, context)
+    except Exception:
+        log.exception('entity resolution failed')
+        block = ''
+    if not block:
+        return message
+    return ('People in this request, resolved from my meetings and Slack history (use these; if marked '
+            f'AMBIGUOUS, say so and ask instead of picking):\n{block}\n\n{message}')
+
+
+def prepare_send(text, thread_key, history=()):
+    """'send Will the UHC link' -> owner-only preview with the resolved recipient; nothing is sent yet."""
+    from . import resolve
+    m = SEND_RE.match(text)
+    who, rest = m['who'], m['rest'].strip()
+    context = ' '.join([rest, *history[-5:]])
+    sid = re.fullmatch(r'<@([UW][A-Z0-9]+)>', who)
+    found = resolve.person(sid[1] if sid else who, context, 4)
+    candidates = [c for c in found['candidates'] if c['slack_ids']]
+    if not candidates:
+        return None
+    top = candidates[0]
+    query = ' '.join([rest, top['name'], *history[-3:]])[:500]
+    prompt = (f"Write the Slack message I (the owner) should send to {top['name']} for this request: \"{text}\". "
+              'Use exact links and facts from the evidence; keep it short and in my voice. '
+              'Reply with ONLY the message text, no preamble.')
+    draft, state = ask_chat(thread_key, with_evidence(with_history(prompt, history), query))
+    if state == 'session_required' and renew_signin():
+        draft, state = ask_chat(thread_key, with_evidence(with_history(prompt, history), query))
+    if not draft or state not in ('completed', 'awaiting_user'):
+        return SIGNIN_NEEDED if state == 'session_required' else f'Could not draft the message ({state}).'
+    oid = uuid.uuid4().hex
+    confident = found['status'] == 'confident' and candidates[0] is found['candidates'][0]
+    with db.connect() as con:
+        con.execute('insert into slack_bot_outbox(id,request,draft,candidates,chosen,created_at) values(?,?,?,?,?,?)',
+                    (oid, text[:2000], draft[:3000], json.dumps(candidates), top['slack_ids'][0] if confident else None, time.time()))
+    return {'text': f"Draft for {top['name']}: confirm before I send", 'blocks': outbox_blocks(oid)}
+
+
+def outbox_blocks(oid, note=None):
+    with db.connect() as con:
+        row = con.execute('select * from slack_bot_outbox where id=?', (oid,)).fetchone()
+    candidates = json.loads(row['candidates'])
+    chosen = next((c for c in candidates if row['chosen'] in c['slack_ids']), None)
+    if chosen:
+        why = '; '.join(chosen['evidence'][:2])
+        head = f"*To:* <@{row['chosen']}> {chosen['name']} (`{row['chosen']}`)\n_Why: {why}_"
+    else:
+        names = ', '.join(c['name'] for c in candidates[:4])
+        head = f"*Who do you mean?* I found several people: {names}. Pick one below; nothing is sent until you do."
+    blocks = [{'type': 'section', 'text': {'type': 'mrkdwn', 'text': head}},
+              {'type': 'section', 'text': {'type': 'mrkdwn', 'text': '*Message:*\n' + row['draft'][:2800]}}]
+    options = [{'text': {'type': 'plain_text', 'text': f"{c['name']}"[:75]},
+                'description': {'type': 'plain_text', 'text': ('; '.join(c['evidence'][:1]) or c['slack_ids'][0])[:75]},
+                'value': f"{oid}|{c['slack_ids'][0]}"} for c in candidates[:10]]
+    elements = []
+    if chosen:
+        elements.append({'type': 'button', 'text': {'type': 'plain_text', 'text': f"Send to {chosen['name']}"[:75]},
+                         'style': 'primary', 'action_id': 'mn_out_send', 'value': oid})
+    elements.append({'type': 'static_select', 'action_id': 'mn_out_pick',
+                     'placeholder': {'type': 'plain_text', 'text': 'Pick someone else' if chosen else 'Pick the recipient'},
+                     'options': options})
+    elements.append({'type': 'button', 'text': {'type': 'plain_text', 'text': 'Cancel'}, 'action_id': 'mn_out_cancel', 'value': oid})
+    blocks.append({'type': 'actions', 'elements': elements})
+    if note:
+        blocks.append({'type': 'context', 'elements': [{'type': 'mrkdwn', 'text': note}]})
+    return blocks
+
+
+def pick_recipient(oid, slack_id):
+    """Owner picked a recipient; a different pick than our top choice teaches the resolver."""
+    from . import resolve
+    with db.connect() as con:
+        con.execute('begin immediate')
+        row = con.execute("select * from slack_bot_outbox where id=? and state='pending'", (oid,)).fetchone()
+        if not row:
+            return False
+        candidates = json.loads(row['candidates'])
+        if not any(slack_id in c['slack_ids'] for c in candidates):
+            return False
+        con.execute('update slack_bot_outbox set chosen=? where id=?', (slack_id, oid))
+    m = SEND_RE.match(row['request'])
+    if m and not m['who'].startswith('<@') and candidates and slack_id not in candidates[0]['slack_ids']:
+        resolve.learn(m['who'], 'person', slack_id, m['rest'][:300])
+    return True
+
+
+def take_outbox(oid, state):
+    """Move a pending outbound message to sent/cancelled exactly once."""
+    with db.connect() as con:
+        con.execute('begin immediate')
+        row = con.execute("select * from slack_bot_outbox where id=? and state='pending'", (oid,)).fetchone()
+        if not row or (state == 'sent' and not row['chosen']):
+            return None
+        con.execute('update slack_bot_outbox set state=?,decided_at=? where id=?', (state, time.time(), oid))
+        return dict(row)
+
+
 # ------------------------------------------------------------------ reply on behalf
 def sends_today():
     with db.connect() as con:
-        return con.execute("select count(*) from slack_bot_drafts where state='sent' and decided_at>?",
-                           (time.time() - 86400,)).fetchone()[0]
+        since = time.time() - 86400
+        drafts = con.execute("select count(*) from slack_bot_drafts where state='sent' and decided_at>?", (since,)).fetchone()[0]
+        outbox = con.execute("select count(*) from slack_bot_outbox where state='sent' and decided_at>?", (since,)).fetchone()[0]
+        return drafts + outbox
 
 
 def save_draft(channel, thread_ts, source_ts, sender, source_text, draft):
@@ -292,7 +413,8 @@ def build_app(bot_token, app_token, owner_id, user_token=None, cfg=None):
         except Exception as exc:
             log.exception('request failed')
             reply = f'Something went wrong: {exc}'
-        client.chat_postMessage(channel=channel, thread_ts=thread_ts, text=reply[:39000])
+        client.chat_postMessage(channel=channel, thread_ts=thread_ts, **(
+            {'text': reply['text'], 'blocks': reply['blocks']} if isinstance(reply, dict) else {'text': reply[:39000]}))
 
     def propose_reply(event, client, body):
         if not claim_event(body.get('event_id')):
@@ -348,6 +470,39 @@ def build_app(bot_token, app_token, owner_id, user_token=None, cfg=None):
             log.info('sent on behalf: draft=%s channel=%s', did, row['channel'])
         client.chat_update(channel=body['channel']['id'], ts=body['message']['ts'],
                            text='Sent.' if row else 'Already handled.', blocks=[])
+
+    @app.action('mn_out_pick')
+    def on_out_pick(ack, body, client):
+        ack()
+        if not owner_only(body):
+            return
+        oid, slack_id = body['actions'][0]['selected_option']['value'].split('|', 1)
+        if pick_recipient(oid, slack_id):
+            client.chat_update(channel=body['channel']['id'], ts=body['message']['ts'],
+                               text='Recipient picked; confirm to send', blocks=outbox_blocks(oid))
+
+    @app.action('mn_out_send')
+    def on_out_send(ack, body, client):
+        ack()
+        if not owner_only(body) or user_client is None:
+            return
+        if sends_today() >= DAILY_SEND_CAP:
+            client.chat_postMessage(channel=owner_dm, text=f'Daily send cap ({DAILY_SEND_CAP}) reached; not sent.')
+            return
+        row = take_outbox(body['actions'][0]['value'], 'sent')
+        if row:
+            user_client.chat_postMessage(channel=row['chosen'], text=row['draft'])  # DM from the owner
+            log.info('outbox sent: %s -> %s', row['id'], row['chosen'])
+        client.chat_update(channel=body['channel']['id'], ts=body['message']['ts'],
+                           text=f"Sent to <@{row['chosen']}>." if row else 'Already handled.', blocks=[])
+
+    @app.action('mn_out_cancel')
+    def on_out_cancel(ack, body, client):
+        ack()
+        if not owner_only(body):
+            return
+        take_outbox(body['actions'][0]['value'], 'cancelled')
+        client.chat_update(channel=body['channel']['id'], ts=body['message']['ts'], text='Cancelled; nothing sent.', blocks=[])
 
     @app.action('mn_skip')
     def on_skip(ack, body, client):

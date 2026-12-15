@@ -112,6 +112,7 @@ def search_page(raw):
             # Only the tool's explicit permalink is trusted, never a URL in message text.
             message = _message(block, channel[2], link[1] if link else "",
                                channel[1].strip() in ("DM", "Group DM"), block)
+            message["channel_name"] = channel[1].strip()
         except ValueError:
             skipped += 1
             continue

@@ -462,8 +462,9 @@ def suggest_slack(message, items):
                          todo_evidence.encode(item.get('evidence'))))
             added += 1
         if message.get('user'):
-            from . import knowledge
+            from . import knowledge, resolve
             from datetime import datetime, timezone
+            resolve.remember_channel(con, message.get('channel'), message.get('channel_name'))
             knowledge.ingest_slack(con, {'id': message['user'], 'name': message['requester'],
                                         'team_id': message.get('team_id')}, 'slack:' + message['key'],
                                    datetime.fromtimestamp(float(message['ts']), timezone.utc).date().isoformat())
