@@ -175,7 +175,7 @@ def main(argv=None):
     if a.cmd == "resolve":
         db.init()
         return _resolve(a)
-    if a.cmd in ("slackbot", "backup"):
+    if a.cmd in ("slackbot", "backup", "coco"):
         db.init()
         return slackbot_cli.run(a)
     if a.cmd == "publish-verify-images":

@@ -16,8 +16,84 @@ PLIST = Path.home() / "Library" / "LaunchAgents" / f"{LABEL}.plist"
 
 def add_parser(sub):
     sb = sub.add_parser("slackbot", help="Slack bot connected to your notes")
-    sb.add_argument("action", choices=["manifest", "setup", "run", "install", "uninstall", "status"])
+    sb.add_argument("action", choices=["manifest", "setup", "run", "install", "uninstall", "status",
+                                         "agent-on", "agent-off"])
     sub.add_parser("backup", help="snapshot DB + text files (no audio) to Snowflake stage @~/meeting-notes-backup")
+    cc = sub.add_parser("coco", help="Cortex Code tools for the Slack bot's agent")
+    cc.add_argument("action", choices=["connect", "status"])
+    cc.add_argument("--signin", action="store_true",
+                    help="sign in to each tool now (approve each browser page within 2 minutes)")
+
+
+# Same gateway servers the Cortex Code desktop app uses; Snowflake auth is injected per connection.
+GATEWAY = "https://{host}/api/v2/aigateways/snowflake/v1/mcp/gateway/v2/profile/default/{name}/mcp"
+AGENT_SERVERS = {"gmail": "n-google-gmail", "google-drive": "n-google-drive", "zoom": "zoom",
+                 "slack": "slack", "google-calendar": "n-google-calendar"}
+# Nova servers that need their own interactive OAuth and block session start; the gateway versions
+# above (Snowflake-authenticated, same as the desktop app) replace them.
+REPLACED = ("slack-remote", "google-calendar-natoma")
+
+
+def _gateway_host():
+    import tomllib
+    cfg = config.load()
+    conn = cfg.get("cortex_connection") or cfg.get("snowflake_connection") or "default"
+    path = Path.home() / ".snowflake" / "connections.toml"
+    entry = tomllib.loads(path.read_text()).get(conn) or {}
+    account = (entry.get("host") or "").split(".snowflakecomputing.com")[0] or entry.get("account", "")
+    return account.lower().replace("_", "-") + ".snowflakecomputing.com", conn
+
+
+def coco(a):
+    import shutil
+    from . import coco_agent
+    cortex = coco_agent.binary()
+    mcp_path = Path.home() / ".snowflake" / "cortex" / "mcp.json"
+    if a.action == "connect":
+        host, conn = _gateway_host()
+        existing = json.loads(mcp_path.read_text()).get("mcpServers", {}) if mcp_path.exists() else {}
+        backup = mcp_path.with_suffix(time.strftime(".json.bak-%Y%m%d%H%M%S"))
+        if mcp_path.exists():
+            shutil.copy2(mcp_path, backup)
+            print(f"backed up {mcp_path} -> {backup}")
+        for old in REPLACED:
+            if old in existing:
+                r = subprocess.run([cortex, "mcp", "remove", old], capture_output=True, text=True, timeout=60)
+                print(f"{old}: {'removed (replaced by gateway server)' if r.returncode == 0 else 'remove FAILED'}")
+        for local, remote in AGENT_SERVERS.items():
+            if local in existing:
+                print(f"{local}: already configured")
+                continue
+            if not a.signin:
+                # An unsigned server stalls every new agent session on its OAuth page; add it only while signing in.
+                print(f"{local}: not added (run `mn coco connect --signin` and approve its browser page)")
+                continue
+            url = GATEWAY.format(host=host, name=remote)
+            # No --snowflake-connection: the gateway rejects Snowflake session tokens and advertises its
+            # own MCP OAuth (www-authenticate resource_metadata), which the CLI completes once per server.
+            r = subprocess.run([cortex, "mcp", "add", local, url, "--type", "http"],
+                               capture_output=True, text=True, timeout=120)
+            print(f"{local}: {'added' if r.returncode == 0 else 'FAILED ' + (r.stderr or r.stdout)[-300:]}")
+        if a.signin:
+            for local in AGENT_SERVERS:
+                print(f"\n{local}: approve the sign-in page that opens in your browser (2 minute window)...", flush=True)
+                r = subprocess.run([cortex, "mcp", "reconnect", local], text=True, timeout=200)
+                if r.returncode == 0:
+                    print(f"{local}: connected")
+                else:
+                    subprocess.run([cortex, "mcp", "remove", local], capture_output=True, timeout=60)
+                    print(f"{local}: not signed in; removed so it can't stall sessions (rerun with --signin)")
+    r = subprocess.run([cortex, "mcp", "list"], capture_output=True, text=True, timeout=180)
+    print(r.stdout[-3000:])
+    print("First use of a server that needs sign-in opens a browser page once; tokens are then kept in the Keychain.")
+
+
+def set_agent(on):
+    cfg_path = config.CONFIG_PATH
+    cfg = json.loads(cfg_path.read_text()) if cfg_path.exists() else {}
+    cfg["slackbot_agent"] = bool(on)
+    cfg_path.write_text(json.dumps(cfg, indent=2))
+    print(f"Slack bot CoCo agent {'ON' if on else 'OFF (notes-only answers)'}; restart with: mn slackbot install")
 
 
 def install():
@@ -77,6 +153,10 @@ def status():
 
 
 def run(a):
+    if a.cmd == "coco":
+        return coco(a)
+    if a.cmd == "slackbot" and a.action in ("agent-on", "agent-off"):
+        return set_agent(a.action == "agent-on")
     if a.cmd == "backup":
         from . import backup
         name, kept = backup.run()

@@ -327,6 +327,152 @@ def take_outbox(oid, state):
         return dict(row)
 
 
+# ------------------------------------------------------------------ CoCo agent turns
+AGENT_COMMANDS = {'stop', 'cancel', 'new', 'reset', 'status'}
+SLACK_CHUNK = 3500
+OUTPUT_DIR = config.DATA_DIR / 'agent-outputs'
+
+
+def request_approval(client, channel, thread_ts, thread_key, call, summary, timeout=None):
+    """Post Approve/Deny in the thread and block until the owner decides; silence = deny."""
+    from . import coco_agent
+    timeout = coco_agent.APPROVAL_SECONDS if timeout is None else timeout
+    aid = uuid.uuid4().hex
+    with db.connect() as con:
+        coco_agent.migrate(con)
+        con.execute('insert into slack_agent_approvals(id,thread_key,tool,summary,created_at) values(?,?,?,?,?)',
+                    (aid, thread_key, coco_agent.tool_name(call)[:200], summary[:3000], time.time()))
+    blocks = [{'type': 'section', 'text': {'type': 'mrkdwn', 'text': ':raised_hand: *Approve this action?*\n' + summary[:2900]}},
+              {'type': 'actions', 'elements': [
+                  {'type': 'button', 'text': {'type': 'plain_text', 'text': 'Approve once'}, 'style': 'primary',
+                   'action_id': 'mn_agent_ok', 'value': aid},
+                  {'type': 'button', 'text': {'type': 'plain_text', 'text': 'Deny'}, 'style': 'danger',
+                   'action_id': 'mn_agent_no', 'value': aid}]},
+              {'type': 'context', 'elements': [{'type': 'mrkdwn', 'text': f'Denied automatically if not answered in {timeout // 60} min.'}]}]
+    try:
+        posted = client.chat_postMessage(channel=channel, thread_ts=thread_ts, text='Approve this action?', blocks=blocks)
+    except Exception:
+        log.exception('could not post approval; denying')
+        decide_approval(aid, 'denied')
+        return False
+    deadline = time.time() + timeout
+    state = 'pending'
+    while time.time() < deadline:
+        with db.connect() as con:
+            state = con.execute('select state from slack_agent_approvals where id=?', (aid,)).fetchone()[0]
+        if state != 'pending':
+            break
+        time.sleep(1)
+    if state == 'pending':
+        decide_approval(aid, 'expired')
+        state = 'expired'
+        try:
+            client.chat_update(channel=channel, ts=posted['ts'], text='Not approved in time; denied.',
+                               blocks=[{'type': 'section', 'text': {'type': 'mrkdwn', 'text': ':no_entry: Not approved in time, so I did not do it.\n' + summary[:2500]}}])
+        except Exception:
+            pass
+    return state == 'approved'
+
+
+def decide_approval(aid, state):
+    """pending -> approved/denied/expired exactly once; returns the row or None."""
+    from . import coco_agent
+    with db.connect() as con:
+        coco_agent.migrate(con)
+        con.execute('begin immediate')
+        row = con.execute("select * from slack_agent_approvals where id=? and state='pending'", (aid,)).fetchone()
+        if not row:
+            return None
+        con.execute('update slack_agent_approvals set state=?,decided_at=? where id=?', (state, time.time(), aid))
+        return dict(row)
+
+
+def post_long(client, channel, thread_ts, text, edit_ts=None):
+    """Post a reply in Slack-sized pieces; very long answers are also saved to a file."""
+    text = text.strip() or '(No text reply.)'
+    note = ''
+    if len(text) > SLACK_CHUNK * 4:
+        OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+        path = OUTPUT_DIR / time.strftime('%Y-%m-%d_%H%M%S_slack.md')
+        path.write_text(text)
+        note = f'\n\n(Full answer saved to {path})'
+        text = text[:SLACK_CHUNK * 4]
+    pieces = [text[i:i + SLACK_CHUNK] for i in range(0, len(text), SLACK_CHUNK)]
+    pieces[-1] += note
+    for index, piece in enumerate(pieces):
+        if index == 0 and edit_ts:
+            client.chat_update(channel=channel, ts=edit_ts, text=piece)
+        else:
+            client.chat_postMessage(channel=channel, thread_ts=thread_ts, text=piece)
+
+
+def agent_command(text, thread_key):
+    from . import coco_agent
+    word = text.strip().lower().rstrip('.!')
+    if word in ('stop', 'cancel'):
+        return 'Stopped.' if coco_agent.pool().cancel(thread_key) else 'Nothing is running in this thread.'
+    if word in ('new', 'reset'):
+        coco_agent.pool().forget(thread_key)
+        return 'Started fresh; my next reply in this thread is a new CoCo session.'
+    live = coco_agent.pool().status()
+    with db.connect() as con:
+        coco_agent.migrate(con)
+        pending = con.execute("select count(*) from slack_agent_approvals where state='pending'").fetchone()[0]
+    lines = [f"{'working' if s['busy'] else 'idle'} session, idle {s['idle_s'] // 60} min" for s in live] or ['no live sessions']
+    return 'CoCo sessions: ' + '; '.join(lines) + f'. Pending approvals: {pending}. Actions approved today: {coco_agent.actions_today()}.'
+
+
+def agent_turn(client, channel, thread_ts, thread_key, text, prior):
+    from . import coco_agent
+    if text.strip().lower().rstrip('.!') in AGENT_COMMANDS:
+        client.chat_postMessage(channel=channel, thread_ts=thread_ts, text=agent_command(text, thread_key))
+        return
+    working = client.chat_postMessage(channel=channel, thread_ts=thread_ts, text=':hourglass_flowing_sand: Working on it in Cortex Code...')
+    last = [0.0, '']
+
+    def progress(note):
+        if time.time() - last[0] < 5 or note == last[1]:
+            return
+        last[0], last[1] = time.time(), note
+        try:
+            client.chat_update(channel=channel, ts=working['ts'], text=f':hourglass_flowing_sand: {note[:200]}...')
+        except Exception:
+            pass
+
+    def approve(call, summary):
+        return request_approval(client, channel, thread_ts, thread_key, call, summary)
+
+    try:
+        reply, stop = coco_agent.run_turn(thread_key, text, history=prior, progress=progress, approve=approve)
+        if stop == 'cancelled':
+            reply = (reply + '\n\n' if reply else '') + '(Stopped.)'
+        post_long(client, channel, thread_ts, reply, edit_ts=working['ts'])
+    except coco_agent.AgentError as exc:
+        if 'busy' == str(exc):
+            client.chat_update(channel=channel, ts=working['ts'],
+                               text='Two other CoCo sessions are busy right now; try again in a minute (or say "status").')
+            return
+        if 'still working' in str(exc):
+            client.chat_update(channel=channel, ts=working['ts'], text=str(exc))
+            return
+        fallback(client, channel, thread_ts, thread_key, text, prior, working['ts'], exc)
+    except Exception as exc:
+        fallback(client, channel, thread_ts, thread_key, text, prior, working['ts'], exc)
+
+
+def fallback(client, channel, thread_ts, thread_key, text, prior, ts, exc):
+    log.exception('CoCo agent unavailable; using notes chat')
+    try:
+        reply = handle_request(text, thread_key, prior)
+    except Exception as inner:
+        reply = f'Something went wrong: {inner}'
+    if isinstance(reply, dict):
+        client.chat_update(channel=channel, ts=ts, text=f'(Cortex Code unavailable: {str(exc)[:160]}; using notes only.)')
+        client.chat_postMessage(channel=channel, thread_ts=thread_ts, text=reply['text'], blocks=reply['blocks'])
+        return
+    post_long(client, channel, thread_ts, f'(Cortex Code unavailable: {str(exc)[:160]}; answered from notes only.)\n\n{reply}', edit_ts=ts)
+
+
 # ------------------------------------------------------------------ reply on behalf
 def sends_today():
     with db.connect() as con:
@@ -407,9 +553,17 @@ def build_app(bot_token, app_token, owner_id, user_token=None, cfg=None):
             client.reactions_add(channel=channel, timestamp=ts, name='eyes')
         except Exception:
             pass
+        text = strip_mentions(event.get('text'))
+        thread_key = f'{channel}:{thread_ts}'
+        prior = history(client, channel, event.get('thread_ts'), ts)
+        from . import coco_agent
+        if coco_agent.enabled():
+            # Agent turns can run for many minutes; keep Bolt's small worker pool free.
+            threading.Thread(target=agent_turn, args=(client, channel, thread_ts, thread_key, text, prior),
+                             daemon=True, name='coco-turn').start()
+            return
         try:
-            reply = handle_request(strip_mentions(event.get('text')), f'{channel}:{thread_ts}',
-                                   history(client, channel, event.get('thread_ts'), ts))
+            reply = handle_request(text, thread_key, prior)
         except Exception as exc:
             log.exception('request failed')
             reply = f'Something went wrong: {exc}'
@@ -470,6 +624,30 @@ def build_app(bot_token, app_token, owner_id, user_token=None, cfg=None):
             log.info('sent on behalf: draft=%s channel=%s', did, row['channel'])
         client.chat_update(channel=body['channel']['id'], ts=body['message']['ts'],
                            text='Sent.' if row else 'Already handled.', blocks=[])
+
+    def on_agent_decision(body, client, state):
+        if not owner_only(body):
+            return
+        row = decide_approval(body['actions'][0]['value'], state)
+        icon, verb = (':white_check_mark:', 'Approved') if state == 'approved' else (':no_entry_sign:', 'Denied')
+        summary = row['summary'] if row else ''
+        try:
+            client.chat_update(channel=body['channel']['id'], ts=body['message']['ts'],
+                               text=f'{verb}.' if row else 'Already decided.',
+                               blocks=[{'type': 'section', 'text': {'type': 'mrkdwn',
+                                        'text': (f'{icon} {verb}.\n' + summary[:2800]) if row else 'Already decided.'}}])
+        except Exception:
+            pass
+
+    @app.action('mn_agent_ok')
+    def on_agent_ok(ack, body, client):
+        ack()
+        on_agent_decision(body, client, 'approved')
+
+    @app.action('mn_agent_no')
+    def on_agent_no(ack, body, client):
+        ack()
+        on_agent_decision(body, client, 'denied')
 
     @app.action('mn_out_pick')
     def on_out_pick(ack, body, client):
